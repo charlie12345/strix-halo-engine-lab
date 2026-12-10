@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1989. Undocumented: 956. Unreferenced candidates: 203.
+Switches: 1989. Undocumented: 952. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -49,7 +49,6 @@ Removal candidates, not proven dead.
 - `STRIX_DFLASH_BATCH_SAMPLED`
 - `STRIX_DFLASH_GRAPH_TRACE`
 - `STRIX_DFLASH_PINNED_REPLY`
-- `STRIX_DFLASH_SPLIT_KV`
 - `STRIX_DFLASH_STAGED_LANE_GRAPH`
 - `STRIX_DIST_LATENCY_TRACE`
 - `STRIX_DRAFT_SELECTOR_W6`
@@ -370,12 +369,12 @@ Removal candidates, not proven dead.
 | `STRIX_DFLASH_EMBEDDED` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_GRAPH_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DFLASH_PINNED_REPLY` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_DFLASH_RAGGED_HEAD` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_DFLASH_RAGGED_HEAD` | text | site | profile | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_ROW_WEIGHT_GRAPH` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_ROW_WINDOW` | flag | off | unclassified | `docs/models/inkling2-mini/README.md` |
-| `STRIX_DFLASH_SHORTLIST_HEAD` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_DFLASH_SPLIT_HALF` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_DFLASH_SPLIT_KV` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_DFLASH_SHORTLIST_HEAD` | text | site | profile | `docs/engine/speculative/block-drafter-levers.md` |
+| `STRIX_DFLASH_SPLIT_HALF` | text | site | profile | `docs/engine/speculative/block-drafter-levers.md` |
+| `STRIX_DFLASH_SPLIT_KV` | flag | on | unclassified | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_STAGED_LANE_GRAPH` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_TOPK_ONEPASS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DISPATCH_FUSE` | flag | off | unclassified | `docs/engine/optimization-table.md` |

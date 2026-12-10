@@ -2956,8 +2956,10 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-verify-width-optimizer-tests)
     add_test(NAME strix-verify-width-optimizer-tests COMMAND strix-verify-width-optimizer-tests)
     # Block drafter: split-half attention over the clean ring, the shortlist head (hot-rare table, fallback policy,
-    # fused top-k), the width planner on the drafter's lanes and the target tap contract. Host oracles, bitwise.
-    foreach(block_drafter_test IN ITEMS dflash_split_half_attention dflash_shortlist_head dflash_width_planner spec_target_tap)
+    # fused top-k), the width planner on the drafter's lanes, the target tap contract and the drafter's lever rows
+    # (split-half, shortlist head, ragged head). Host oracles, bitwise.
+    foreach(block_drafter_test IN ITEMS dflash_split_half_attention dflash_shortlist_head dflash_width_planner spec_target_tap
+                                         dflash_drafter_levers)
         string(REPLACE "_" "-" block_drafter_target "strix-${block_drafter_test}-tests")
         add_executable(${block_drafter_target} tests/${block_drafter_test}_tests.cpp)
         target_include_directories(${block_drafter_target} PRIVATE include src)

@@ -1,33 +1,37 @@
 #pragma once
 
-// Shortlist LM head of the block drafter: device bodies (HIP kernels below; the same bodies run on the host in
-// tests/dflash_shortlist_head_tests.cpp). Home: shared (strix::spec::dflash::shortlist). Policy and the hot-rare table:
-// include/strix/spec/dflash/shortlist_head.hpp.
+// Shortlist LM head of the block drafter: the packed candidate image and the scalar reference scorer. Home: shared
+// (strix::spec::dflash::shortlist). Policy and the hot-rare table: include/strix/spec/dflash/shortlist_head.hpp. The
+// top-k epilogue (register lists, workgroup tournament, segment merge) and the score policy contract it consumes:
+// shortlist_top_epilogue.hpp.
 //
-// One launch scores a proposal row against the candidates [static | control | dynamic slots] and keeps the top-k
-// without a logit plane: each thread holds a canonical top-k list in registers (row_ops::RegTopList) while it scans
-// its candidates, then the workgroup plays the lists off pairwise through LDS (the tournament of the one-pass top-k,
-// row_ops::TopOnePass) until thread 0 holds the row's list. The only device memory written is the k (value, id)
-// pairs per (row, segment).
+// Image: two contiguous candidate ranges.
+//   static  candidate index i < static_rows is token i; its row is row i of the target's BF16 head table, in place.
+//   tail    candidate index static_rows + t is tail row t of one packed BF16 image: the control rows first (gathered
+//           once at bind), then the dynamic slots (gathered as the hot-rare table changes). tail_ids[t] is the row's
+//           token, kNoToken for an empty slot.
+// A 16-candidate tile is therefore 16 consecutive weight rows of one buffer, except a tile that straddles the
+// static / tail boundary (a GEMM policy aligns static_rows to its tile or splits that one tile).
 //
-// Statement (the bits): logit(row, id) = fma_dot(hidden[row], W[id]) with W the BF16 head rows and a fixed FP32
-// reduction (eight fma lanes, tail into lane zero, a fixed tree), identical on the host and the device. The order of
-// the list is row_ops::better (value descending, then the lower id), a strict total order over distinct ids, so every
-// segmentation and merge tree yields the same k pairs: the fused result equals the canonical top-k of the candidates'
-// logits bit for bit, and equals the full-vocabulary top-k of the same statement whenever that top-k is covered.
-// A non-finite logit raises the failure word and never enters.
-//
-// This body is the scalar reference form of the epilogue. Binding the tournament to the shared LM-head GEMM family
-// (and to a packed shortlist image) is that family's trait, outside this file.
+// ScalarReferenceScore is the scalar reference of the score policy contract, not the production scorer:
+//   logit(row, id) = fma_dot(hidden[row], W[id]), W the BF16 head rows, a fixed FP32 reduction (eight fma lanes, tail
+//   into lane zero, a fixed tree), identical on the host and the device.
+// With it the fused result equals the canonical top-k of the candidates' fma_dot logits bit for bit, and equals the
+// full-vocabulary top-k of the same statement whenever that top-k is covered. It is not the arithmetic of the
+// engine's full head (the target's head or the low-bit selector head), so proposals of a shortlist pass and of a
+// full-head pass can differ even when every id is covered; the verifier still decides every emitted token.
+// A second LM-head scoring body does not belong here for good: the shared LM-head family supplies the score policy
+// over this image (its own bit statement and host oracle), and this file then keeps the image and the reference.
+// Until then the head is a default-off prototype and is not benchmarked as the final head.
 
 #include "dflash_rows.hpp"
+#include "shortlist_top_epilogue.hpp"
 #include "strix/spec/dflash/shortlist_head.hpp"
 
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <math.h>
-#include <utility>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_SHORTLIST_KERNEL_HD __host__ __device__
@@ -37,30 +41,21 @@
 
 namespace strix::spec::dflash::shortlist {
 
-// The head rows a pass reads. Static and control ids read the target's BF16 head table in place; a dynamic slot reads
-// its gathered row.
+// The head rows a pass reads: the target's BF16 head table for the static ids and the packed tail image.
 struct Image {
     Geometry geometry;
-    const std::uint16_t* table;     // BF16 [vocab][hidden], the target's head rows
-    const std::uint16_t* hot_rows;  // BF16 [dynamic_rows][hidden], gathered
-    const std::uint32_t* hot_ids;   // [dynamic_rows], kNoToken = empty slot
+    const std::uint16_t* table;      // BF16 [vocab][hidden], the target's head rows
+    const std::uint16_t* tail_rows;  // BF16 [geometry.tail_rows()][hidden]: control rows, then dynamic slots
+    const std::uint32_t* tail_ids;   // [geometry.tail_rows()], kNoToken = empty slot
     unsigned hidden;
 
-    struct Candidate {
-        std::uint32_t id;
-        const std::uint16_t* row;  // null: an empty dynamic slot
-    };
-    [[nodiscard]] STRIX_SHORTLIST_KERNEL_HD Candidate candidate(std::uint32_t index) const {
-        if (index < geometry.static_rows) return {index, table + std::size_t{index} * hidden};
-        index -= geometry.static_rows;
-        const std::uint32_t control = geometry.control_rows();
-        if (index < control) {
-            const std::uint32_t id = geometry.control_id(index);
-            return {id, table + std::size_t{id} * hidden};
-        }
-        index -= control;
-        const std::uint32_t id = hot_ids[index];
-        return {id, id == kNoToken ? nullptr : hot_rows + std::size_t{index} * hidden};
+    [[nodiscard]] STRIX_SHORTLIST_KERNEL_HD std::uint32_t id(std::uint32_t index) const {
+        return index < geometry.static_rows ? index : tail_ids[index - geometry.static_rows];
+    }
+    // The candidate's weight row (meaningful only when id(index) != kNoToken).
+    [[nodiscard]] STRIX_SHORTLIST_KERNEL_HD const std::uint16_t* row(std::uint32_t index) const {
+        return index < geometry.static_rows ? table + std::size_t{index} * hidden
+                                            : tail_rows + std::size_t{index - geometry.static_rows} * hidden;
     }
 };
 
@@ -87,126 +82,70 @@ struct Image {
            ((partials[4] + partials[5]) + (partials[6] + partials[7]));
 }
 
-// Bring the device image up to the table: element i copies one BF16 of one updated slot's head row.
-struct GatherHotRows {
-    const SlotUpdate* updates;  // [count], distinct slots (HotRareTable::drain_updates)
+// Scalar reference of the score policy contract (shortlist_top_epilogue.hpp): fma_dot per candidate.
+struct ScalarReferenceScore {
+    static constexpr unsigned tile = 16U;
+    Image image;
+    const float* hidden;  // [rows][image.hidden] proposal rows
+
+    [[nodiscard]] STRIX_SHORTLIST_KERNEL_HD std::uint32_t candidates() const { return image.geometry.candidates(); }
+    [[nodiscard]] STRIX_SHORTLIST_KERNEL_HD std::uint32_t id(std::uint32_t index) const { return image.id(index); }
+    STRIX_SHORTLIST_KERNEL_HD void score_tile(unsigned row, std::uint32_t first, float* values) const {
+        const float* h = hidden + std::size_t{row} * image.hidden;
+        const std::uint32_t total = candidates();
+        for (unsigned c = 0U; c < tile; ++c) {
+            const std::uint32_t index = first + c;
+            // An empty slot's row is never read: its bytes are whatever the buffer held.
+            values[c] = index < total && image.id(index) != kNoToken ? fma_dot(h, image.row(index), image.hidden)
+                                                                    : 0.0F;
+        }
+    }
+};
+
+// The shortlist head's fused score + top-k with the scalar reference scorer.
+using FusedTop = TopEpilogue<ScalarReferenceScore>;
+
+[[nodiscard]] inline FusedTop fused_top(const Image& image, const float* hidden, unsigned segments, float* out_values,
+                                        std::uint32_t* out_ids, unsigned* failure) {
+    return {ScalarReferenceScore{image, hidden}, segments, out_values, out_ids, failure};
+}
+
+// One tail row to rewrite: gather the head row of `token` into tail row `row` (kNoToken: empty the row).
+struct TailUpdate {
+    std::uint32_t row, token;
+};
+// The tail row of a hot-rare slot update (HotRareTable::drain_updates).
+[[nodiscard]] constexpr TailUpdate tail_update(const Geometry& geometry, const SlotUpdate& update) {
+    return {geometry.tail_index(update.slot), update.token};
+}
+// The control rows of the tail image, gathered once when the image is built: out[i] = {i, control id i}.
+template <class Out>
+inline void control_updates(const Geometry& geometry, Out& out) {
+    for (std::uint32_t i = 0U; i < geometry.control_rows(); ++i) out.push_back(TailUpdate{i, geometry.control_id(i)});
+}
+
+// Bring the tail image up to the table: element i copies one BF16 of one updated tail row's head row.
+struct GatherTailRows {
+    const TailUpdate* updates;  // [count], distinct tail rows
     const std::uint16_t* table;
-    std::uint16_t* hot_rows;
-    std::uint32_t* hot_ids;
+    std::uint16_t* tail_rows;
+    std::uint32_t* tail_ids;
     unsigned hidden;
     STRIX_SHORTLIST_KERNEL_HD void operator()(std::size_t i) const {
-        const SlotUpdate update = updates[i / hidden];
+        const TailUpdate update = updates[i / hidden];
         const auto column = i % hidden;
-        if (column == 0U) hot_ids[update.slot] = update.token;
+        if (column == 0U) tail_ids[update.row] = update.token;
         if (update.token != kNoToken)
-            hot_rows[std::size_t{update.slot} * hidden + column] = table[std::size_t{update.token} * hidden + column];
+            tail_rows[std::size_t{update.row} * hidden + column] = table[std::size_t{update.token} * hidden + column];
     }
 };
-
-// Fused score + top-k of the shortlist candidates. One workgroup of `threads` per (proposal row, segment).
-struct FusedTop {
-    static constexpr unsigned threads = 256U;
-    Image image;
-    const float* hidden;     // [rows][image.hidden] proposal rows
-    unsigned segments;       // candidate segments per row (>= 1)
-    float* out_values;       // [rows][segments][K]
-    std::uint32_t* out_ids;
-    unsigned* failure;
-
-    struct Span {
-        std::uint32_t begin, end;
-    };
-    [[nodiscard]] STRIX_SHORTLIST_KERNEL_HD Span segment(unsigned index) const {
-        const std::uint32_t total = image.geometry.candidates();
-        const std::uint32_t per = (total + segments - 1U) / segments;
-        const std::uint32_t begin = index * per < total ? index * per : total;
-        return {begin, total - begin < per ? total : begin + per};
-    }
-
-    // Thread t of (row, segment): candidates begin + t, begin + t + threads, ... into its register list.
-    template <unsigned K>
-    STRIX_SHORTLIST_KERNEL_HD void scan(unsigned row, unsigned segment_index, unsigned t,
-                                         row_ops::RegTopList<K>& list) const {
-        list.clear();
-        const Span span = segment(segment_index);
-        const float* h = hidden + std::size_t{row} * image.hidden;
-        bool bad = false;
-        for (std::uint32_t at = span.begin + t; at < span.end; at += threads) {
-            const Image::Candidate candidate = image.candidate(at);
-            if (candidate.row == nullptr) continue;
-            const float value = fma_dot(h, candidate.row, image.hidden);
-            if (!row_ops::finite(value)) {
-                bad = true;
-                continue;
-            }
-            list.offer(value, candidate.id);
-        }
-        if (bad) row_ops::reject(failure);
-    }
-
-    [[nodiscard]] STRIX_SHORTLIST_KERNEL_HD std::size_t out_offset(unsigned row, unsigned segment_index,
-                                                                    unsigned k) const {
-        return (std::size_t{row} * segments + segment_index) * k;
-    }
-
-    // The segments' lists of a row into the row's list (one element per row; identity when segments == 1).
-    [[nodiscard]] row_ops::MergeTop merge(unsigned k, float* values, std::uint32_t* ids) const {
-        return {out_values, out_ids, segments, segments, k, values, ids};
-    }
-};
-
-// The workgroup tournament on the host: the lists of threads [s, 2 s) are absorbed by threads [0, s), s halving, as
-// the kernel does across its barriers. lists holds FusedTop::threads entries; entry 0 is the result.
-template <unsigned K>
-inline void host_tournament(row_ops::RegTopList<K>* lists) {
-    for (unsigned s = FusedTop::threads / 2U; s > 0U; s >>= 1U)
-        for (unsigned t = 0U; t < s; ++t)
-            row_ops::TopOnePass::absorb(lists[t], lists[t + s].value, lists[t + s].id);
-}
 
 #if defined(__HIPCC__)
-template <unsigned K>
-__global__ __launch_bounds__(FusedTop::threads) void fused_top_kernel(FusedTop top) {
-    constexpr unsigned T = FusedTop::threads;
-    __shared__ float values[T * K];
-    __shared__ std::uint32_t ids[T * K];
-    const unsigned t = threadIdx.x, row = blockIdx.x, segment = blockIdx.y;
-    row_ops::RegTopList<K> list;
-    top.scan(row, segment, t, list);
-    // Writers [s, 2s) publish, readers [0, s) absorb; a level's writes never touch slots read at an earlier level.
-    for (unsigned s = T / 2U; s > 0U; s >>= 1U) {
-        if (t >= s && t < 2U * s) row_ops::TopOnePass::store(list, values + t * K, ids + t * K);
-        __syncthreads();
-        if (t < s) row_ops::TopOnePass::absorb(list, values + (t + s) * K, ids + (t + s) * K);
-    }
-    if (t == 0U) {
-        const auto at = top.out_offset(row, segment, K);
-        row_ops::TopOnePass::store(list, top.out_values + at, top.out_ids + at);
-    }
-}
-
-namespace detail {
-template <unsigned K>
-inline bool launch_fused_top_if(unsigned k, unsigned rows, const FusedTop& top, hipStream_t stream) {
-    if (k != K) return false;
-    hipLaunchKernelGGL((fused_top_kernel<K>), dim3(rows, top.segments), dim3(FusedTop::threads), 0, stream, top);
-    return true;
-}
-
-template <unsigned... I>
-inline hipError_t launch_fused_top(std::integer_sequence<unsigned, I...>, unsigned k, unsigned rows,
-                                   const FusedTop& top, hipStream_t stream) {
-    const bool launched = (launch_fused_top_if<I + 1U>(k, rows, top, stream) || ...);
-    return launched ? hipGetLastError() : hipErrorInvalidValue;
-}
-}  // namespace detail
-
 // k in [1, row_ops::kMaxTopK]. Output layout [rows][top.segments][k]; a caller with segments > 1 runs top.merge
 // over `rows` elements afterwards.
 inline hipError_t launch_fused_top(unsigned k, unsigned rows, const FusedTop& top, hipStream_t stream) {
-    if (rows == 0U) return hipSuccess;
-    if (top.segments == 0U || !top.image.geometry.valid() || top.image.hidden == 0U) return hipErrorInvalidValue;
-    return detail::launch_fused_top(std::make_integer_sequence<unsigned, row_ops::kMaxTopK>{}, k, rows, top, stream);
+    if (!top.score.image.geometry.valid() || top.score.image.hidden == 0U) return hipErrorInvalidValue;
+    return launch_top_epilogue(k, rows, top, stream);
 }
 #endif
 

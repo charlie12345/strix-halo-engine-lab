@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -47,29 +48,80 @@ bool throws(Fn&& fn) {
     return false;
 }
 
+// Every field is set here: the planner has no compiled-in threshold, cost or row cap. The burst hold threshold is
+// below its promote threshold (the non-oscillating form the controller requires).
 WidthPlannerConfig config(std::uint32_t block, std::uint32_t lanes) {
     WidthPlannerConfig c;
     c.block = block;
     c.lanes = lanes;
+    c.max_total_rows = kVerifyOptMaxTotalRows;
+    c.solo_verify_rows = kVerifyOptMaxBlock;
+    c.context_block_tokens = 1024U;
+    c.burst.b8_to_b16_promote = 6U;
+    c.burst.b16_hold_min = 5U;
+    c.burst.b4_enter_ema = 1.8;
+    c.burst.b4_recover_min = 3U;
+    c.burst.ema_alpha = 0.30;
+    c.burst.initial_ema = 3.0;
+    c.micro_tree.max_total_rows = kVerifyOptMaxBlock;
+    c.micro_tree.min_free_rows = 2U;
+    c.micro_tree.max_branch_rows = 3U;
+    c.micro_tree.max_log_margin = 1.4;
+    c.micro_tree.min_top2_mass = 0.65;
     // A verify curve with a real per-row price, so the cut is interior: 1 ms + 0.08 ms per extra row, 0.3 ms draft.
-    c.cost.prior_base_ms = 1.0;
-    c.cost.prior_per_row_ms = 0.08;
-    c.cost.prior_draft_ms = 0.3;
+    c.cost.ema_alpha = 0.05;
+    c.cost.width_bucket_count = 11U;
+    c.cost.width_buckets = {1U, 2U, 4U, 8U, 12U, 16U, 20U, 24U, 32U, 48U, 64U, 0U};
+    c.cost.ctx_anchor_count = 5U;
+    c.cost.ctx_anchors = {0U, 4U, 16U, 64U, 256U, 0U};
+    c.cost.shape_base_ms = 1.0;
+    c.cost.shape_per_row_ms = 0.08;
+    c.cost.shape_per_ctx_block_ms = 0.0;
+    c.cost.draft_ms = 0.3;
+    c.cost.overhead_ms = 0.0;
     return c;
+}
+
+// Rounds of `accepted` until the lane reaches `block` (bounded).
+void drive(ResidentWidthPlanner& planner, std::uint32_t slot, std::uint32_t accepted, std::uint32_t block) {
+    for (unsigned i = 0U; i < 12U && planner.gear(slot).block_size() != block; ++i)
+        (void)planner.observe_round(slot, accepted);
 }
 
 void gear_cases() {
     ResidentWidthPlanner wide(config(16U, 2U));
     expect(wide.gear_block(0U) == 8U && wide.draft_depth(0U) == 7U, "a lane starts in the B = 8 gear");
-    expect(wide.observe_round(0U, 5U) == 8U, "r_prev = 5 stays in B = 8");
-    expect(wide.observe_round(0U, 6U) == 16U && wide.draft_depth(0U) == 15U, "r_prev >= 6 promotes to B = 16");
-    expect(wide.observe_round(0U, 7U) == 16U, "r_prev = 7 holds B = 16");
-    expect(wide.observe_round(0U, 6U) == 8U, "r_prev = 6 leaves B = 16");
+    // The gears move at the planner's own thresholds (the model's drafter policy), never at literals of this test.
+    const BurstHysteresisConfig burst = wide.config().burst;
+    const std::uint32_t promote = burst.b8_to_b16_promote, hold = burst.b16_hold_min, recover = burst.b4_recover_min;
+    expect(hold <= promote && recover <= hold && recover > 1U && hold > 1U,
+           "the hold threshold is not above the promote threshold", hold, promote);
+    expect(wide.observe_round(0U, promote - 1U) == 8U, "one below the promote threshold stays in B = 8");
+    expect(wide.observe_round(0U, promote) == 16U && wide.draft_depth(0U) == 15U,
+           "the promote threshold enters B = 16");
+    // No oscillation: the count that promoted into B = 16 also holds it, round after round.
+    unsigned changes = 0U;
+    for (unsigned round = 0U; round < 32U; ++round) {
+        const auto before = wide.gear_block(0U);
+        changes += wide.observe_round(0U, promote) != before ? 1U : 0U;
+    }
+    expect(changes == 0U && wide.gear_block(0U) == 16U, "a steady count at the promote threshold holds B = 16", changes);
+    expect(wide.observe_round(0U, hold) == 16U, "the hold threshold holds B = 16");
+    expect(wide.observe_round(0U, hold - 1U) == 8U, "one below the hold threshold leaves B = 16");
+    // Every steady accepted count settles on one gear, from the B = 8 start.
+    for (std::uint32_t steady = 1U; steady <= 16U; ++steady) {
+        ResidentWidthPlanner lane(config(16U, 1U));
+        for (unsigned round = 0U; round < 64U; ++round) (void)lane.observe_round(0U, steady);
+        const auto settled = lane.gear_block(0U);
+        unsigned moves = 0U;
+        for (unsigned round = 0U; round < 32U; ++round) moves += lane.observe_round(0U, steady) != settled ? 1U : 0U;
+        expect(moves == 0U, "a steady accepted count settles on one gear", steady, moves);
+    }
     expect(wide.gear_block(1U) == 8U, "gears are per lane");
-    for (unsigned i = 0U; i < 12U && wide.gear_block(0U) != 4U; ++i) (void)wide.observe_round(0U, 1U);
+    drive(wide, 0U, 1U, 4U);
     expect(wide.gear_block(0U) == 4U && wide.draft_depth(0U) == 3U, "an entropy spike enters B = 4");
     expect(wide.observe_round(0U, 0U) == 4U, "a round emits at least the target's token (0 is read as 1)");
-    expect(wide.observe_round(0U, 3U) == 8U, "r_prev >= 3 recovers to B = 8");
+    expect(wide.observe_round(0U, recover) == 8U, "the recovery threshold returns to B = 8");
     (void)wide.observe_round(1U, 8U);
     wide.reset_lane(1U);
     expect(wide.gear_block(1U) == 8U, "a lane reset returns to B = 8");
@@ -83,11 +135,27 @@ void gear_cases() {
 
     expect(throws([] { ResidentWidthPlanner bad(config(1U, 1U)); }) &&
            throws([] { ResidentWidthPlanner bad(config(8U, 0U)); }), "an invalid configuration is refused");
+    expect(throws([] { ResidentWidthPlanner bad(WidthPlannerConfig{}); }), "an unset configuration is refused");
+    expect(throws([] {
+               auto unset = config(8U, 1U);
+               unset.burst = {};
+               ResidentWidthPlanner bad(unset);
+           }) && throws([] {
+               auto unset = config(8U, 1U);
+               unset.solo_verify_rows = 0U;
+               ResidentWidthPlanner bad(unset);
+           }), "unset burst thresholds or solo rows are refused");
+    expect(throws([] {
+               auto inverted = config(8U, 1U);
+               inverted.burst.b16_hold_min = inverted.burst.b8_to_b16_promote + 1U;
+               ResidentWidthPlanner bad(inverted);
+           }), "a hold threshold above the promote threshold is refused");
     expect(throws([&] { (void)wide.gear_block(2U); }), "an unknown lane is refused");
 }
 
 void solo_cases() {
-    const ResidentWidthPlanner planner(config(16U, 1U));
+    ResidentWidthPlanner planner(config(16U, 1U));
+    drive(planner, 0U, planner.config().burst.b8_to_b16_promote, 16U);  // the B = 16 gear admits 15 drafts
     const std::array<float, 15U> sure{0.99F, 0.99F, 0.98F, 0.98F, 0.97F, 0.97F, 0.96F, 0.96F,
                                       0.95F, 0.95F, 0.94F, 0.94F, 0.93F, 0.93F, 0.92F};
     const std::array<float, 15U> runner{0.005F, 0.005F, 0.01F, 0.01F, 0.02F, 0.02F, 0.03F, 0.03F,
@@ -120,16 +188,37 @@ void solo_cases() {
     const auto bound = ResidentWidthPlanner::make_candidates(sure, {}, 15U, b2);
     expect(b2 && bound.p2[0] == std::min(sure[0], 1.0F - sure[0]), "the bound is min(p1, 1 - p1)");
 
-    // A near-tie in a short chain: the free tile rows take the runner-up branch.
-    const std::array<float, 5U> pivot_p1{0.97F, 0.96F, 0.50F, 0.95F, 0.94F};
-    const std::array<float, 5U> pivot_p2{0.01F, 0.01F, 0.40F, 0.02F, 0.02F};
-    // The chain is cut at the near-tie (its survival ends there): 3 drafts, 4 rows, 4 free rows in the 8-row tile.
+    // A near-tie at the end of a short chain. The branch may only use rows the priced width bucket already pays
+    // for: 5 drafts = 6 rows are priced by the 8-row bucket, so 2 rows are free and the branch takes both.
+    const std::array<float, 5U> pivot_p1{0.99F, 0.99F, 0.99F, 0.99F, 0.50F};
+    const std::array<float, 5U> pivot_p2{0.004F, 0.004F, 0.004F, 0.004F, 0.40F};
     const auto branch = planner.plan_solo(0U, pivot_p1, pivot_p2, 0U);
-    expect(branch.width.draft_count == 3U && branch.tree.active && branch.tree.pivot_step == 2U,
+    expect(branch.width.draft_count == 5U && branch.tree.active && branch.tree.pivot_step == 4U,
            "the micro-tree forks at the highest-entropy pivot", branch.width.draft_count, branch.tree.pivot_step);
-    expect(branch.tree.main_rows == 4U && branch.tree.branch_rows == 3U && branch.tree.total_rows == 7U &&
-           branch.tree.parent_row[4] == 2U && branch.tree.parent_row[5] == 4U && branch.tree.parent_row[6] == 5U,
-           "the branch takes the tile's free rows and hangs off the pivot's row");
+    expect(branch.tree.main_rows == 6U && branch.tree.priced_rows == 8U && branch.tree.free_rows == 2U &&
+           branch.tree.branch_rows == 2U && branch.tree.total_rows == 8U && branch.tree.parent_row[6] == 4U &&
+           branch.tree.parent_row[7] == 6U,
+           "the branch takes the priced bucket's free rows and hangs off the pivot's row", branch.tree.total_rows);
+    // A chain that fills its bucket (3 drafts = 4 rows, the 4-row bucket) has no free row: no branch is planned.
+    const std::array<float, 5U> full_p1{0.97F, 0.96F, 0.50F, 0.95F, 0.94F};
+    const std::array<float, 5U> full_p2{0.01F, 0.01F, 0.40F, 0.02F, 0.02F};
+    const auto full = planner.plan_solo(0U, full_p1, full_p2, 0U);
+    expect(full.width.draft_count == 3U && !full.tree.active && full.tree.free_rows == 0U &&
+           full.tree.total_rows == 4U, "a chain that fills its priced bucket plans no branch", full.tree.total_rows);
+
+    // The lane's gear and the route's solo verify rows bound the cut, whatever the caller hands in.
+    ResidentWidthPlanner geared(config(16U, 1U));
+    expect(geared.solo_draft_cap(0U) == 7U && geared.plan_solo(0U, sure, runner, 0U).width.draft_count <= 7U,
+           "a lane in the B = 8 gear verifies at most 8 rows");
+    drive(geared, 0U, geared.config().burst.b8_to_b16_promote, 16U);
+    expect(geared.solo_draft_cap(0U) == 15U, "the B = 16 gear admits 15 drafts");
+    auto capped_config = config(16U, 1U);
+    capped_config.solo_verify_rows = 8U;
+    ResidentWidthPlanner capped(capped_config);
+    drive(capped, 0U, capped.config().burst.b8_to_b16_promote, 16U);
+    expect(capped.gear_block(0U) == 16U && capped.solo_draft_cap(0U) == 7U &&
+           capped.plan_solo(0U, sure, runner, 0U).width.draft_count <= 7U,
+           "the route's solo verify rows cap the cut below the gear");
 
     // Clamping: a runner-up above the pick, probabilities outside [0, 1] and NaN.
     const std::array<float, 4U> odd_p1{0.4F, 1.5F, -0.2F, std::numeric_limits<float>::quiet_NaN()};
@@ -316,6 +405,10 @@ Pass run_pass(bool ragged, std::span<const unsigned> counts) {
     const row_ops::BatchPaths<false> paths{edges.data(), cand_u.data(), inputs.data(), depth, K, vocab,
                                            out.picks.data(), out.confidence.data(), &out.failure};
     for (std::size_t lane = 0U; lane < lanes; ++lane) paths(lane);
+    if (ragged) {
+        const row_ops::ClearDeadRows clear{out.picks.data(), out.confidence.data(), layout, depth};
+        for (std::size_t i = 0U; i < out.picks.size(); ++i) clear(i);
+    }
     return out;
 }
 
@@ -353,6 +446,13 @@ void ragged_cases() {
                        std::memcmp(&uniform.confidence[at], &ragged.confidence[at], sizeof(float)) == 0,
                        "ragged pick and confidence == uniform, bitwise", lane, step);
                 expect(ragged.picks[at] < 96U, "a live pick is a vocabulary id", lane, step);
+            }
+        // Rows past a lane's count are dead: pick 0, confidence 0 (never the fill candidate's 1 / K).
+        for (std::size_t lane = 0U; lane < lanes.size(); ++lane)
+            for (unsigned step = lanes[lane]; step < 7U; ++step) {
+                const auto at = lane * 7U + step;
+                expect(ragged.picks[at] == 0U && ragged.confidence[at] == 0.0F &&
+                       !std::signbit(ragged.confidence[at]), "a dead ragged row has zero confidence", lane, step);
             }
     }
 }

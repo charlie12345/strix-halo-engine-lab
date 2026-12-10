@@ -1,7 +1,8 @@
-// No-model HIP fixture: the shortlist head's device path (shortlist::GatherHotRows, fused_top_kernel, the segment
-// merge) equals the same functors run on the host bit for bit: ids, value bits, tie order and the failure word, for
-// every k in 1..kMaxTopK, one and several segments, a dynamic table that is partly empty, refilled and evicted, and a
-// non-finite score. The device writes no logit plane: its only outputs are the [rows][segments][k] lists.
+// No-model HIP fixture: the shortlist head's device path (shortlist::GatherTailRows over the packed tail image, the
+// top-k epilogue kernel with the scalar reference scorer, the segment merge) equals the same functors run on the host
+// bit for bit: ids, value bits, tie order and the failure word, for every k in 1..kMaxTopK, one and several segments,
+// a dynamic table that is partly empty, refilled and evicted, and a non-finite score. The device writes no logit
+// plane: its only outputs are the [rows][segments][k] lists.
 // --bench VOCAB HIDDEN ROWS K times one pass of the scalar reference form (us per call, no model).
 #include <hip/hip_runtime.h>
 
@@ -75,14 +76,15 @@ sl::Geometry geometry(std::uint32_t vocab, std::uint32_t static_rows, std::uint3
 struct Fixture {
     sl::Geometry g;
     unsigned hidden;
-    std::vector<std::uint16_t> table, hot_rows;
-    std::vector<std::uint32_t> hot_ids;
-    std::uint16_t *d_table = nullptr, *d_hot_rows = nullptr;
-    std::uint32_t* d_hot_ids = nullptr;
+    std::vector<std::uint16_t> table, tail_rows;  // tail image: the control rows, then the dynamic slots
+    std::vector<std::uint32_t> tail_ids;
+    std::uint16_t *d_table = nullptr, *d_tail_rows = nullptr;
+    std::uint32_t* d_tail_ids = nullptr;
 
     Fixture(const sl::Geometry& geo, unsigned width, std::uint32_t seed, bool ties)
         : g(geo), hidden(width), table(std::size_t{geo.vocab} * width),
-          hot_rows(std::size_t{geo.dynamic_rows} * width, std::uint16_t{0x7fc0U}), hot_ids(geo.dynamic_rows, sl::kNoToken) {
+          tail_rows(std::size_t{geo.tail_rows()} * width, std::uint16_t{0x7fc0U}),
+          tail_ids(geo.tail_rows(), sl::kNoToken) {
         std::mt19937 rng(seed);
         std::normal_distribution<float> normal(0.0F, 1.0F);
         for (auto& w : table) w = strix::attn::cache_rows::encode(normal(rng));
@@ -91,40 +93,52 @@ struct Fixture {
                 std::memcpy(&table[std::size_t{id} * width], &table[std::size_t{id - 1U} * width],
                             width * sizeof(std::uint16_t));
         d_table = upload(table);
-        d_hot_rows = upload(hot_rows);
-        d_hot_ids = upload(hot_ids);
+        d_tail_rows = upload(tail_rows);
+        d_tail_ids = upload(tail_ids);
+        // The control rows are gathered once, when the image is built.
+        std::vector<sl::TailUpdate> control;
+        sl::control_updates(g, control);
+        apply(control);
     }
     ~Fixture() {
         (void)hipFree(d_table);
-        (void)hipFree(d_hot_rows);
-        (void)hipFree(d_hot_ids);
+        (void)hipFree(d_tail_rows);
+        (void)hipFree(d_tail_ids);
     }
     Fixture(const Fixture&) = delete;
     Fixture& operator=(const Fixture&) = delete;
 
-    [[nodiscard]] sl::Image host_image() const { return {g, table.data(), hot_rows.data(), hot_ids.data(), hidden}; }
-    [[nodiscard]] sl::Image device_image() const { return {g, d_table, d_hot_rows, d_hot_ids, hidden}; }
+    [[nodiscard]] sl::Image host_image() const {
+        return {g, table.data(), tail_rows.data(), tail_ids.data(), hidden};
+    }
+    [[nodiscard]] sl::Image device_image() const { return {g, d_table, d_tail_rows, d_tail_ids, hidden}; }
 
-    // The table's pending slots into both images, with the same functor.
-    void gather(sl::HotRareTable& hot) {
-        std::vector<sl::SlotUpdate> updates;
-        (void)hot.drain_updates(updates);
+    // Tail rows into both images, with the same functor.
+    void apply(const std::vector<sl::TailUpdate>& updates) {
         if (updates.empty()) return;
-        const sl::GatherHotRows host{updates.data(), table.data(), hot_rows.data(), hot_ids.data(), hidden};
+        const sl::GatherTailRows host{updates.data(), table.data(), tail_rows.data(), tail_ids.data(), hidden};
         for (std::size_t i = 0U; i < updates.size() * hidden; ++i) host(i);
         auto* d_updates = upload(updates);
-        run(updates.size() * hidden, sl::GatherHotRows{d_updates, d_table, d_hot_rows, d_hot_ids, hidden});
+        run(updates.size() * hidden, sl::GatherTailRows{d_updates, d_table, d_tail_rows, d_tail_ids, hidden});
         hip_ok(hipDeviceSynchronize(), "gather");
         (void)hipFree(d_updates);
     }
+    // The table's pending slots, at their tail rows.
+    void gather(sl::HotRareTable& hot) {
+        std::vector<sl::SlotUpdate> slots;
+        (void)hot.drain_updates(slots);
+        std::vector<sl::TailUpdate> updates;
+        for (const auto& slot : slots) updates.push_back(sl::tail_update(g, slot));
+        apply(updates);
+    }
     void check_image(const char* what) const {
-        const auto ids = download(d_hot_ids, hot_ids.size());
-        const auto rows = download(d_hot_rows, hot_rows.size());
-        expect(ids == hot_ids, what, 0U);
+        const auto ids = download(d_tail_ids, tail_ids.size());
+        const auto rows = download(d_tail_rows, tail_rows.size());
+        expect(ids == tail_ids, what, 0U);
         bool same = true;
-        for (std::size_t slot = 0U; slot < hot_ids.size(); ++slot)
-            if (hot_ids[slot] != sl::kNoToken)
-                same = same && std::memcmp(&rows[slot * hidden], &hot_rows[slot * hidden],
+        for (std::size_t row = 0U; row < tail_ids.size(); ++row)
+            if (tail_ids[row] != sl::kNoToken)
+                same = same && std::memcmp(&rows[row * hidden], &tail_rows[row * hidden],
                                            hidden * sizeof(std::uint16_t)) == 0;
         expect(same, what, 1U);
     }
@@ -145,7 +159,8 @@ Lists host_pass(const Fixture& f, const std::vector<float>& h, unsigned rows, un
     std::vector<float> part_values(std::size_t{rows} * segments * K);
     std::vector<std::uint32_t> part_ids(part_values.size());
     Lists out{std::vector<float>(std::size_t{rows} * K), std::vector<std::uint32_t>(std::size_t{rows} * K), 0U};
-    const sl::FusedTop top{f.host_image(), h.data(), segments, part_values.data(), part_ids.data(), &out.failure};
+    const sl::FusedTop top = sl::fused_top(f.host_image(), h.data(), segments, part_values.data(), part_ids.data(),
+                                           &out.failure);
     std::vector<row_ops::RegTopList<K>> lists(sl::FusedTop::threads);
     for (unsigned row = 0U; row < rows; ++row)
         for (unsigned segment = 0U; segment < segments; ++segment) {
@@ -189,7 +204,7 @@ struct DevicePass {
     DevicePass& operator=(const DevicePass&) = delete;
 
     void launch(const Fixture& f) const {
-        const sl::FusedTop top{f.device_image(), hidden, segments, part_values, part_ids, failure};
+        const sl::FusedTop top = sl::fused_top(f.device_image(), hidden, segments, part_values, part_ids, failure);
         hip_ok(sl::launch_fused_top(k, rows, top, nullptr), "fused top");
         run(rows, top.merge(k, values, ids));
     }

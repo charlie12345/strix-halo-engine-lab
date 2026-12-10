@@ -50,6 +50,8 @@ std::uint16_t to_bf16(float x) { return strix::attn::cache_rows::encode(x); }
 sl::Geometry qwen_geometry() {
     sl::Geometry g;
     g.vocab = 248320U;
+    g.static_rows = 98304U;  // the row counts are the model's drafter policy: nothing is compiled into the head
+    g.dynamic_rows = 4096U;
     g.control[0] = {248044U, 248320U};
     g.control_ranges = 1U;
     return g;
@@ -59,6 +61,8 @@ void geometry_cases() {
     constexpr sl::Geometry g = [] {
         sl::Geometry out;
         out.vocab = 248320U;
+        out.static_rows = 98304U;
+        out.dynamic_rows = 4096U;
         out.control[0] = {151643U, 151669U};
         out.control[1] = {248044U, 248320U};
         out.control_ranges = 2U;
@@ -67,6 +71,18 @@ void geometry_cases() {
     static_assert(g.valid() && g.static_rows == 98304U && g.dynamic_rows == 4096U);
     static_assert(g.control_rows() == 26U + 276U && g.candidates() == 98304U + 302U + 4096U);
     static_assert(g.is_static(0U) && g.is_static(98303U) && !g.is_static(98304U) && g.is_rare(98304U));
+    // The packed tail image: the control rows, then the dynamic slots; two contiguous candidate ranges.
+    static_assert(g.tail_rows() == 302U + 4096U && g.tail_index(0U) == 302U && g.tail_index(4095U) == 4397U &&
+                  g.candidates() == g.static_rows + g.tail_rows());
+    // Nothing of a model is compiled in: a geometry with unset row counts is refused.
+    static_assert(!sl::Geometry{}.valid());
+    {
+        sl::Geometry unset;
+        unset.vocab = 248320U;
+        expect(!unset.valid() && throws([&] { sl::HotRareTable table(unset); }),
+               "a geometry with unset static and dynamic rows is refused");
+        expect(throws([] { sl::RareMissPressure pressure(sl::PressureConfig{}); }), "an unset miss window is refused");
+    }
     static_assert(g.is_control(151643U) && g.is_static(151668U) && !g.is_rare(151668U) && g.is_rare(151669U));
     static_assert(g.is_control(248319U) && !g.is_rare(248320U) && !g.is_static(248320U));
     static_assert(g.control_id(0U) == 151643U && g.control_id(25U) == 151668U && g.control_id(26U) == 248044U &&
@@ -209,6 +225,16 @@ void policy_cases() {
 
     head.reset_lane(0U);
     expect(!head.pressure(0U).anchor_missed() && head.pressure(0U).window_misses() == 0U, "a lane reset clears it");
+
+    // A lane whose committed ids were not reported holds the full head: counted, and its ids are no shortlist outcome.
+    const auto before = head.stats();
+    const auto held = head.hold_full(0U);
+    expect(held.head == sl::HeadKind::full && held.reason == sl::FallbackReason::unfed &&
+           head.stats().full_steps == before.full_steps + 1U && head.stats().fallback_unfed == before.fallback_unfed + 1U &&
+           head.stats().shortlist_steps == before.shortlist_steps, "an unfed lane takes the full head");
+    const std::array late{11U};
+    head.commit(0U, late);
+    expect(head.stats().shortlist_tokens == before.shortlist_tokens, "ids after a held pass are not shortlist outcomes");
 }
 
 // ---- fused score + top-k ------------------------------------------------------------------------------------------
@@ -217,26 +243,40 @@ struct Model {
     sl::Geometry geometry;
     unsigned hidden;
     std::vector<std::uint16_t> table;     // [vocab][hidden]
-    std::vector<std::uint16_t> hot_rows;  // [dynamic][hidden]
-    std::vector<std::uint32_t> hot_ids;
+    std::vector<std::uint16_t> tail_rows;  // [control + dynamic][hidden], the packed tail image
+    std::vector<std::uint32_t> tail_ids;
 
     Model(const sl::Geometry& g, unsigned width, std::uint32_t seed)
         : geometry(g), hidden(width), table(std::size_t{g.vocab} * width),
-          hot_rows(std::size_t{g.dynamic_rows} * width, std::uint16_t{0x7fc0U}),  // NaN until gathered
-          hot_ids(g.dynamic_rows, sl::kNoToken) {
+          tail_rows(std::size_t{g.tail_rows()} * width, std::uint16_t{0x7fc0U}),  // NaN until gathered
+          tail_ids(g.tail_rows(), sl::kNoToken) {
         std::mt19937 rng(seed);
         std::normal_distribution<float> normal(0.0F, 1.0F);
         for (auto& w : table) w = to_bf16(normal(rng));
+        // The control rows are gathered once, when the image is built.
+        std::vector<sl::TailUpdate> control;
+        sl::control_updates(geometry, control);
+        apply(control);
     }
 
-    [[nodiscard]] sl::Image image() const { return {geometry, table.data(), hot_rows.data(), hot_ids.data(), hidden}; }
+    [[nodiscard]] sl::Image image() const {
+        return {geometry, table.data(), tail_rows.data(), tail_ids.data(), hidden};
+    }
 
     // The device gather, element by element.
+    void apply(std::span<const sl::TailUpdate> updates) {
+        const sl::GatherTailRows body{updates.data(), table.data(), tail_rows.data(), tail_ids.data(), hidden};
+        for (std::size_t i = 0U; i < updates.size() * hidden; ++i) body(i);
+    }
+    void apply(std::span<const sl::SlotUpdate> slots) {
+        std::vector<sl::TailUpdate> updates;
+        for (const auto& slot : slots) updates.push_back(sl::tail_update(geometry, slot));
+        apply(updates);
+    }
     void gather(sl::HotRareTable& hot) {
         std::vector<sl::SlotUpdate> updates;
         (void)hot.drain_updates(updates);
-        const sl::GatherHotRows body{updates.data(), table.data(), hot_rows.data(), hot_ids.data(), hidden};
-        for (std::size_t i = 0U; i < updates.size() * hidden; ++i) body(i);
+        apply(updates);
     }
 
     [[nodiscard]] float logit(const float* h, std::uint32_t id) const {
@@ -275,7 +315,8 @@ std::vector<Pair> fused_top(const Model& m, const std::vector<float>& rows, unsi
                             unsigned& failure) {
     std::vector<float> part_values(std::size_t{row_count} * segments * K), values(std::size_t{row_count} * K);
     std::vector<std::uint32_t> part_ids(part_values.size()), ids(values.size());
-    const sl::FusedTop top{m.image(), rows.data(), segments, part_values.data(), part_ids.data(), &failure};
+    const sl::FusedTop top = sl::fused_top(m.image(), rows.data(), segments, part_values.data(), part_ids.data(),
+                                           &failure);
     std::vector<row_ops::RegTopList<K>> lists(sl::FusedTop::threads);
     for (unsigned row = 0U; row < row_count; ++row)
         for (unsigned segment = 0U; segment < segments; ++segment) {
@@ -322,12 +363,26 @@ void fused_top_cases() {
     std::mt19937 rng(5U);
     for (unsigned i = 0U; i < 40U; ++i) (void)hot.observe(1024U + static_cast<std::uint32_t>(rng() % 1876U));
     m.gather(hot);
-    expect(hot.synced() && std::ranges::count(m.hot_ids, sl::kNoToken) == 64 - static_cast<int>(hot.size()),
+    const auto dynamic_ids = std::span(m.tail_ids).subspan(g.control_rows());
+    expect(hot.synced() && std::ranges::count(dynamic_ids, sl::kNoToken) == 64 - static_cast<int>(hot.size()),
            "the gather fills exactly the table's slots");
     for (std::uint32_t slot = 0U; slot < hot.size(); ++slot)
-        expect(std::memcmp(m.hot_rows.data() + std::size_t{slot} * m.hidden,
+        expect(m.tail_ids[g.tail_index(slot)] == hot.ids()[slot] &&
+               std::memcmp(m.tail_rows.data() + std::size_t{g.tail_index(slot)} * m.hidden,
                            m.table.data() + std::size_t{hot.ids()[slot]} * m.hidden,
                            m.hidden * sizeof(std::uint16_t)) == 0, "a gathered row is the id's head row", slot);
+    // The tail image leads with the control rows, gathered when the image was built.
+    for (std::uint32_t i = 0U; i < g.control_rows(); ++i)
+        expect(m.tail_ids[i] == g.control_id(i) &&
+               std::memcmp(m.tail_rows.data() + std::size_t{i} * m.hidden,
+                           m.table.data() + std::size_t{g.control_id(i)} * m.hidden,
+                           m.hidden * sizeof(std::uint16_t)) == 0, "a control row is packed at its tail index", i);
+    // Candidate index -> (id, row): the static range in the table, then the tail image, with no other case.
+    const sl::Image image = m.image();
+    expect(image.id(0U) == 0U && image.row(1023U) == m.table.data() + std::size_t{1023U} * m.hidden &&
+           image.id(1024U) == 2900U && image.row(1024U) == m.tail_rows.data() &&
+           image.id(1024U + g.tail_index(3U)) == hot.ids()[3] &&
+           image.id(g.candidates() - 1U) == sl::kNoToken, "the image is two contiguous candidate ranges");
 
     // Ties across the three candidate classes and -0: equal rows give equal logits, the lower id leads.
     const std::uint32_t rare_a = hot.ids()[3], rare_b = hot.ids()[9];
@@ -337,9 +392,10 @@ void fused_top_cases() {
         m.table[std::size_t{33U} * m.hidden + c] = to_bf16(0.0F);
         m.table[std::size_t{34U} * m.hidden + c] = to_bf16(-0.0F);
     }
-    for (std::uint32_t slot : {3U, 9U})  // regather the two edited rows
-        std::memcpy(m.hot_rows.data() + std::size_t{slot} * m.hidden,
-                    m.table.data() + std::size_t{hot.ids()[slot]} * m.hidden, m.hidden * sizeof(std::uint16_t));
+    // Regather the edited rows of the tail image: the control row and the two slots.
+    const std::array edited{sl::TailUpdate{2905U - 2900U, 2905U}, sl::TailUpdate{g.tail_index(3U), rare_a},
+                            sl::TailUpdate{g.tail_index(9U), rare_b}};
+    m.apply(std::span<const sl::TailUpdate>(edited));
 
     constexpr unsigned row_count = 6U;
     std::vector<float> rows(std::size_t{row_count} * m.hidden);
@@ -446,11 +502,7 @@ StressResult run_stream(sl::Head& head, Oracle& oracle, std::span<const std::uin
         updates.clear();
         (void)head.table().drain_updates(updates);
         for (const auto& update : updates) oracle.gather(update);
-        if (model != nullptr && !updates.empty()) {
-            const sl::GatherHotRows body{updates.data(), model->table.data(), model->hot_rows.data(),
-                                         model->hot_ids.data(), model->hidden};
-            for (std::size_t i = 0U; i < updates.size() * model->hidden; ++i) body(i);
-        }
+        if (model != nullptr && !updates.empty()) model->apply(updates);
 
         const bool pressure = oracle.pressure() || !oracle.covers(anchor);
         const auto decision = head.decide(0U, anchor);
@@ -490,7 +542,7 @@ StressResult run_stream(sl::Head& head, Oracle& oracle, std::span<const std::uin
 void rare_stress_cases() {
     const sl::Geometry g = qwen_geometry();
     constexpr unsigned kRare = 100U;
-    const sl::PressureConfig pressure{};  // the default window, two misses
+    const sl::PressureConfig pressure{.window = 16U, .window_miss_trigger = 2U};  // the model's drafter policy
 
     // 100 distinct rare identifiers >= 98,304, spread over the rare range.
     std::vector<std::uint32_t> rare(kRare);

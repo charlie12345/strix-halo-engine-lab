@@ -8,9 +8,14 @@
 // or full vocabulary) never changes the output ids.
 //
 // Candidates of one shortlist pass:
-//   static    ids [0, static_rows)                    (98,304 by default)
+//   static    ids [0, static_rows)
 //   control   the declared control ranges             (ids >= static_rows the model always needs: template, EOS)
-//   dynamic   the hot-rare table, dynamic_rows slots  (4,096 by default)
+//   dynamic   the hot-rare table, dynamic_rows slots
+// Nothing of one model is compiled in: the static and dynamic row counts, the control ranges and the miss window are
+// the model's drafter policy (the family adapter supplies them); an unset Geometry or PressureConfig is refused.
+// The device image is two contiguous ranges: the static ids read the target's head table in place, and the control
+// rows followed by the dynamic slots are one packed tail image (tail_rows() rows, tail index = control row, or
+// control_rows() + slot).
 // The hot-rare table is filled from the token stream itself: every id >= static_rows outside the control ranges that
 // appears in the prompt or is committed during decode takes a slot, and the device image gathers that id's head row
 // into the slot before the next shortlist pass. A slot is reused by second chance (CLOCK) when the table is full.
@@ -20,8 +25,10 @@
 // or an id whose slot is still pending is not covered. A committed id that was not covered is a miss
 // (rare_miss_pressure). The next pass of a lane runs the full-vocabulary head when
 //   - its anchor (the lane's last committed id) was a miss, or is not covered now, or
-//   - the lane's last `window` committed ids hold window_miss_trigger (2) or more misses, or
-//   - the device image is behind the table.
+//   - the lane's last `window` committed ids hold window_miss_trigger or more misses, or
+//   - the device image is behind the table, or
+//   - the lane's committed ids since its last decided pass were not reported (Head::hold_full, FallbackReason::unfed):
+//     without the feed the table and the miss window do not follow the stream, so the head cannot be trusted.
 // A shortlist pass therefore never follows a miss, and a rare id the lane has seen is either scored by the head or
 // routed to the full head: there is no id the policy calls known while the head cannot score it.
 
@@ -39,8 +46,6 @@
 
 namespace strix::spec::dflash::shortlist {
 
-inline constexpr std::uint32_t kStaticRows = 98304U;
-inline constexpr std::uint32_t kDynamicRows = 4096U;
 inline constexpr std::uint32_t kNoToken = 0xffffffffU;
 inline constexpr unsigned kMaxControlRanges = 4U;
 
@@ -51,8 +56,8 @@ struct ControlRange {
 // Passed by value to the device bodies.
 struct Geometry {
     std::uint32_t vocab = 0U;                 // the head's output vocabulary
-    std::uint32_t static_rows = kStaticRows;
-    std::uint32_t dynamic_rows = kDynamicRows;
+    std::uint32_t static_rows = 0U;           // model drafter policy; 0 = unset (refused)
+    std::uint32_t dynamic_rows = 0U;          // model drafter policy; 0 = unset (refused)
     ControlRange control[kMaxControlRanges]{};  // ascending, disjoint, inside [static_rows, vocab)
     unsigned control_ranges = 0U;
 
@@ -94,10 +99,16 @@ struct Geometry {
         }
         return kNoToken;
     }
-    // Candidate indices of one pass: [static | control | dynamic slots].
-    [[nodiscard]] STRIX_SHORTLIST_HD constexpr std::uint32_t candidates() const {
-        return static_rows + control_rows() + dynamic_rows;
+    // Rows of the packed tail image: [control rows | dynamic slots].
+    [[nodiscard]] STRIX_SHORTLIST_HD constexpr std::uint32_t tail_rows() const {
+        return control_rows() + dynamic_rows;
     }
+    // Tail row of dynamic slot `slot` (slot < dynamic_rows).
+    [[nodiscard]] STRIX_SHORTLIST_HD constexpr std::uint32_t tail_index(std::uint32_t slot) const {
+        return control_rows() + slot;
+    }
+    // Candidate indices of one pass: [static | tail], two contiguous ranges.
+    [[nodiscard]] STRIX_SHORTLIST_HD constexpr std::uint32_t candidates() const { return static_rows + tail_rows(); }
 };
 
 // One slot of the device image to rewrite: gather the head row of `token` into `slot` (kNoToken: empty the slot).
@@ -231,17 +242,18 @@ private:
     std::uint64_t evictions_ = 0U;
 };
 
+// The miss window of a lane, from the model's drafter policy. No field has a usable default.
 struct PressureConfig {
-    unsigned window = 16U;              // committed ids of a lane the miss window spans (two 8-row blocks)
-    unsigned window_miss_trigger = 2U;  // misses inside the window that hold the full head
+    unsigned window = 0U;               // committed ids of a lane the miss window spans (>= 1)
+    unsigned window_miss_trigger = 0U;  // misses inside the window that hold the full head (>= 1)
 };
 
 // Misses of one lane's committed stream.
 class RareMissPressure {
 public:
-    explicit RareMissPressure(PressureConfig config = {}) : config_(config), ring_(config.window, 0U) {
+    explicit RareMissPressure(PressureConfig config) : config_(config), ring_(config.window, 0U) {
         if (config.window == 0U || config.window_miss_trigger == 0U)
-            throw std::invalid_argument("shortlist head: invalid miss window");
+            throw std::invalid_argument("shortlist head: unset or invalid miss window");
     }
 
     // One committed id, in stream order: `covered` is the table's answer before the id was observed.
@@ -276,7 +288,7 @@ private:
 };
 
 enum class HeadKind : std::uint8_t { shortlist, full };
-enum class FallbackReason : std::uint8_t { none, uncovered_anchor, window_misses, unsynced_image };
+enum class FallbackReason : std::uint8_t { none, uncovered_anchor, window_misses, unsynced_image, unfed };
 
 struct Decision {
     HeadKind head = HeadKind::full;
@@ -285,7 +297,7 @@ struct Decision {
 
 struct Stats {
     std::uint64_t shortlist_steps = 0U, full_steps = 0U;
-    std::uint64_t fallback_anchor = 0U, fallback_window = 0U, fallback_unsynced = 0U;
+    std::uint64_t fallback_anchor = 0U, fallback_window = 0U, fallback_unsynced = 0U, fallback_unfed = 0U;
     std::uint64_t committed = 0U;         // ids committed after any pass
     std::uint64_t shortlist_tokens = 0U;  // ids committed after a shortlist pass
     std::uint64_t shortlist_hits = 0U;    // of those, ids the head could score
@@ -301,7 +313,7 @@ struct Stats {
 // One cohort's shortlist head state: a shared hot-rare table and a miss window per lane.
 class Head {
 public:
-    Head(const Geometry& geometry, unsigned lanes, PressureConfig config = {})
+    Head(const Geometry& geometry, unsigned lanes, PressureConfig config)
         : table_(geometry), lanes_(lanes == 0U ? 1U : lanes, Lane{RareMissPressure(config), HeadKind::full}) {}
 
     [[nodiscard]] HotRareTable& table() noexcept { return table_; }
@@ -334,6 +346,16 @@ public:
         state.last = out.head;
         ++(out.head == HeadKind::shortlist ? stats_.shortlist_steps : stats_.full_steps);
         return out;
+    }
+
+    // The lane's next pass runs the full head because its committed ids were not reported since its last decided
+    // pass (the caller tracks the feed). Counted as a full step; the lane's later ids are not shortlist outcomes.
+    Decision hold_full(unsigned lane) {
+        auto& state = lanes_.at(lane);
+        state.last = HeadKind::full;
+        ++stats_.full_steps;
+        ++stats_.fallback_unfed;
+        return {HeadKind::full, FallbackReason::unfed};
     }
 
     // One pass over several lanes shares its head launch: the full head when any lane needs it.

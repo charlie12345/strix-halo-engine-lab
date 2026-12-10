@@ -5,8 +5,11 @@
 
 #include <array>
 #include <cstdint>
+#include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -78,6 +81,9 @@ void copy_cases() {
     constexpr std::uint16_t untouched = 0xbeefU;
     std::mt19937 rng(3U);
     std::normal_distribution<float> normal(0.0F, 1.0F);
+    const std::array<std::uint32_t, taps> layers{19U, 23U, 27U, 31U, 35U};
+    const auto contract = TargetTapContract::post_mix_stream0(hidden, streams, layers);
+    constexpr std::uint32_t target_layers = 36U;
 
     // Each tapped layer has its own post-mix rows [row][stream][hidden].
     std::vector<std::vector<std::uint16_t>> mixed(taps, std::vector<std::uint16_t>(std::size_t{rows_n} * streams * hidden));
@@ -87,11 +93,13 @@ void copy_cases() {
     for (const unsigned ring : {0U, slots}) {
         const std::uint64_t first = ring == 0U ? 3U : 29U;  // the ring case wraps: slots 13, 14, 15, 0, 1, 2
         std::vector<std::uint16_t> plane(std::size_t{ring == 0U ? first + rows_n : slots} * taps * hidden, untouched);
-        // Layers 1 and 3 are copied; the others' column blocks must stay as they were.
+        unsigned failure = 0U;
+        // Layers 23 and 31 (taps 1 and 3) are copied; the others' column blocks must stay as they were.
         for (const unsigned index : {1U, 3U}) {
-            const tap::CopyPostMixStream0<std::uint16_t> copy{mixed[index].data(), plane.data(), hidden, streams, index,
-                                                              taps, first, ring};
-            for (std::size_t i = 0U; i < std::size_t{rows_n} * hidden; ++i) copy(i);
+            const auto launch = tap::copy_post_mix_stream0(contract, target_layers, layers[index], mixed[index].data(),
+                                                           rows_n, plane.data(), first, ring, &failure);
+            expect(launch.elements == std::size_t{rows_n} * hidden, "one element per BF16 of stream 0");
+            for (std::size_t i = 0U; i < launch.elements; ++i) launch.copy(i);
         }
         bool exact = true, others = true;
         std::size_t written = 0U;
@@ -110,20 +118,92 @@ void copy_cases() {
         }
         expect(exact, "the tap is stream 0 of the post-mix row, bit for bit", ring);
         expect(others && written == std::size_t{2U} * rows_n * hidden, "no other stream, tap or slot is written", ring);
+        expect(failure == 0U, "finite rows raise no failure", ring);
     }
 
     // FP32 post-mix rows round to nearest even (the cache-row encoding).
     std::vector<float> wide(std::size_t{rows_n} * streams * hidden);
     for (auto& x : wide) x = normal(rng);
     std::vector<std::uint16_t> plane(std::size_t{rows_n} * taps * hidden, untouched);
-    const tap::CopyPostMixStream0<float> copy{wide.data(), plane.data(), hidden, streams, 4U, taps, 0U, 0U};
-    for (std::size_t i = 0U; i < std::size_t{rows_n} * hidden; ++i) copy(i);
+    unsigned failure = 0U;
+    const auto launch = tap::copy_post_mix_stream0(contract, target_layers, 35U, wide.data(), rows_n, plane.data(), 0U,
+                                                   0U, &failure);
+    for (std::size_t i = 0U; i < launch.elements; ++i) launch.copy(i);
     bool rounded = true;
     for (unsigned row = 0U; row < rows_n; ++row)
         for (unsigned column = 0U; column < hidden; ++column)
             rounded = rounded && plane[(std::size_t{row} * taps + 4U) * hidden + column] ==
                                      rows::encode(wide[std::size_t{row} * streams * hidden + column]);
-    expect(rounded, "FP32 rows are stored BF16 round-to-nearest-even");
+    expect(rounded && failure == 0U, "FP32 rows are stored BF16 round-to-nearest-even");
+
+    // FP32 values that do not store finite raise the failure word, each alone: a NaN, an infinity and a finite value
+    // that rounds to a BF16 infinity. A value in another stream never does. The stored bits are still the encoding.
+    const float huge = std::numeric_limits<float>::max();
+    expect(!rows::finite(rows::encode(huge)), "the largest float rounds to a BF16 infinity");
+    for (const float poison : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                               -std::numeric_limits<float>::infinity(), huge, -huge}) {
+        auto bad = wide;
+        bad[std::size_t{2U} * streams * hidden + 5U] = poison;  // row 2, stream 0
+        failure = 0U;
+        const auto flagged = tap::copy_post_mix_stream0(contract, target_layers, 35U, bad.data(), rows_n, plane.data(),
+                                                        0U, 0U, &failure);
+        for (std::size_t i = 0U; i < flagged.elements; ++i) flagged.copy(i);
+        expect(failure == 1U, "a value that does not store finite raises the failure word");
+        expect(plane[(std::size_t{2U} * taps + 4U) * hidden + 5U] == rows::encode(poison),
+               "the stored bits are the value's encoding");
+        bad = wide;
+        bad[std::size_t{2U} * streams * hidden + hidden + 5U] = poison;  // row 2, stream 1: not tapped
+        failure = 0U;
+        const auto clean = tap::copy_post_mix_stream0(contract, target_layers, 35U, bad.data(), rows_n, plane.data(), 0U,
+                                                      0U, &failure);
+        for (std::size_t i = 0U; i < clean.elements; ++i) clean.copy(i);
+        expect(failure == 0U, "a value of another stream is not read");
+    }
+    // A non-finite BF16 source is flagged under the same rule.
+    {
+        auto bad = mixed[0];
+        bad[7U] = 0x7f80U;  // +Inf, row 0 stream 0
+        failure = 0U;
+        const auto flagged = tap::copy_post_mix_stream0(contract, target_layers, 19U, bad.data(), rows_n, plane.data(),
+                                                        0U, 0U, &failure);
+        for (std::size_t i = 0U; i < flagged.elements; ++i) flagged.copy(i);
+        expect(failure == 1U, "a non-finite BF16 row raises the failure word");
+    }
+
+    // The factory is the only way to build the copy: it refuses what the contract does not cover.
+    std::vector<std::uint16_t> ring_plane(std::size_t{slots} * taps * hidden, untouched);
+    expect(tap::launch_rows_fit(slots, slots) && !tap::launch_rows_fit(slots + 1U, slots) &&
+           tap::launch_rows_fit(1000U, 0U) && !tap::launch_rows_fit(0U, slots), "a launch fits its ring");
+    std::vector<std::uint16_t> many(std::size_t{slots + 1U} * streams * hidden, std::uint16_t{0});
+    expect(throws([&] {
+               (void)tap::copy_post_mix_stream0(contract, target_layers, 19U, many.data(), slots + 1U,
+                                                ring_plane.data(), 0U, slots, &failure);
+           }), "a launch over more rows than the ring holds is refused");
+    (void)tap::copy_post_mix_stream0(contract, target_layers, 19U, many.data(), slots, ring_plane.data(), 5U, slots,
+                                     &failure);  // exactly one ring of rows: every slot once
+    expect(std::ranges::all_of(ring_plane, [&](std::uint16_t x) { return x == untouched; }),
+           "building a launch writes nothing");
+    expect(throws([&] {
+               (void)tap::copy_post_mix_stream0(contract, target_layers, 20U, many.data(), 1U, ring_plane.data(), 0U,
+                                                slots, &failure);
+           }), "a layer the contract does not tap is refused");
+    expect(throws([&] {
+               (void)tap::copy_post_mix_stream0(contract, 35U, 19U, many.data(), 1U, ring_plane.data(), 0U, slots,
+                                                &failure);
+           }), "a contract that names a layer the target does not have is refused");
+    expect(throws([&] {
+               (void)tap::copy_post_mix_stream0(contract, target_layers, 19U, many.data(), 0U, ring_plane.data(), 0U,
+                                                slots, &failure);
+           }) && throws([&] {
+               (void)tap::copy_post_mix_stream0(contract, target_layers, 19U, many.data(), 1U, ring_plane.data(), 0U,
+                                                slots, static_cast<unsigned*>(nullptr));
+           }), "an empty launch or a missing failure word is refused");
+    auto adapter = contract;
+    adapter.point = TargetTapPoint::adapter_plane;
+    expect(throws([&] {
+               (void)tap::copy_post_mix_stream0(adapter, target_layers, 19U, many.data(), 1U, ring_plane.data(), 0U,
+                                                slots, &failure);
+           }), "an adapter-plane contract has no post-mix copy");
 }
 
 }  // namespace

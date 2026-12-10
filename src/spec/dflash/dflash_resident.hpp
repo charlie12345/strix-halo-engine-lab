@@ -940,12 +940,12 @@ private:
         device_ops::gpu::synchronize(stream_);
         reserve_solo_reply();
         tap_contract_ = bind_tap_contract();
-        WidthPlannerConfig widths;
-        widths.block = c_.block;
-        widths.lanes = lane_slots_;
-        width_planner_.emplace(widths);
-        split_half_ = resolve_split_half();
-        if (envcfg::flag("STRIX_DFLASH_SHORTLIST_HEAD", false, EnvFlagMatch::exact)) bind_shortlist_head();
+        bind_width_planner();
+        // The block drafter levers resolve through the shared profile resolver (strix/profile/drafter.hpp) over the
+        // entry point's lookup; an explicit 1 the tier, backend or sibling lever does not admit is refused there.
+        split_half_ = resolve_split_half(tier, env);
+        ragged_head_ = profile::drafter::ragged_head(tier, env);
+        if (profile::drafter::shortlist_head(tier, kHipDrafter, env)) bind_shortlist_head();
 #if defined(__HIPCC__)
         if (tier == profile::Name::fast || tier == profile::Name::turbo) {
             static const bool fused = envcfg::flag("STRIX_HIP_DFLASH_TOPK_FUSED", true, EnvFlagMatch::exact);
@@ -1012,22 +1012,39 @@ public:
     // Width planning (strix/spec/dflash/width_planner.hpp): burst gears per lane slot, the solo and joint cohort
     // verify cuts and the online cost model. Policy only: the caller applies a plan and reports each round back
     // (observe_round, observe_verify_ms, observe_draft_ms).
-    [[nodiscard]] ResidentWidthPlanner& width_planner() noexcept { return *width_planner_; }
-    [[nodiscard]] const ResidentWidthPlanner& width_planner() const noexcept { return *width_planner_; }
-    // The solo pass's verify width (and micro-tree) from the selector probabilities of the last submitted draft.
-    // The reply carries p1 only, so the plan is p2-bounded.
+    // The planner is bound only when the target adapter supplies the model's drafter policy
+    // (width_planner_config(): burst and micro-tree thresholds, the cost shape, the route's row caps); nothing of
+    // one model is compiled in. The accessors throw while it is unbound.
+    [[nodiscard]] bool width_planner_bound() const noexcept { return width_planner_.has_value(); }
+    [[nodiscard]] ResidentWidthPlanner& width_planner() { return bound_width_planner(); }
+    [[nodiscard]] const ResidentWidthPlanner& width_planner() const { return bound_width_planner(); }
+    // The solo pass's verify width (and micro-tree) from the selector probabilities of the last submitted draft, for
+    // the solo slot. The reply carries p1 only, so the plan is p2-bounded.
     [[nodiscard]] SoloWidthPlan solo_width_plan() const {
-        return width_planner_->plan_solo(0U, std::span(solo_confidence_).first(solo_drafts_), {}, solo_position_);
+        return bound_width_planner().plan_solo(solo_slot_, std::span(solo_confidence_).first(solo_drafts_), {},
+                                               solo_position_);
     }
     // Proposal counts of a cohort's next pass from each lane's gear under the verify row budget, for
     // LaneRequest::count. A pass whose lanes differ in count packs only the live head rows when
     // STRIX_DFLASH_RAGGED_HEAD is on. Returns the packed head rows.
     std::uint32_t plan_lane_depths(std::span<const std::uint32_t> slots, std::span<std::uint32_t> depths) const {
-        return width_planner_->head_depths(slots, depths);
+        return bound_width_planner().head_depths(slots, depths);
     }
+
+    // The lane slot the solo path (submit_draft) drafts for: its shortlist decision and miss window, and its gear
+    // in solo_width_plan(). 0 until the serve layer binds another.
+    void bind_solo_slot(unsigned slot) {
+        if (slot >= lane_slots_) throw std::out_of_range("DFlash device drafter: solo slot outside the lane slots");
+        solo_slot_ = slot;
+    }
+    [[nodiscard]] unsigned solo_slot() const noexcept { return solo_slot_; }
 
     // Shortlist head (STRIX_DFLASH_SHORTLIST_HEAD, HIP): the prompt and every committed id feed the hot-rare table
     // and the lane's miss window (strix/spec/dflash/shortlist_head.hpp). No-ops while the head is not bound.
+    // The feed is part of the contract: a lane's pass runs the shortlist head only when its prompt or its committed
+    // ids since its previous decided pass were reported here. Without that report the pass holds the full head
+    // (shortlist::FallbackReason::unfed), so a serve layer that never calls these hooks never drafts from a table
+    // that does not follow its stream.
     [[nodiscard]] bool shortlist_head_bound() const noexcept {
 #if defined(__HIPCC__)
         return shortlist_.has_value();
@@ -1037,14 +1054,18 @@ public:
     }
     void observe_prompt_tokens([[maybe_unused]] unsigned slot, [[maybe_unused]] std::span<const std::uint32_t> ids) {
 #if defined(__HIPCC__)
-        if (shortlist_) shortlist_->head.observe_prompt(slot, ids);
+        if (!shortlist_) return;
+        shortlist_->head.observe_prompt(slot, ids);
+        shortlist_->fed.at(slot) = 1U;
 #endif
     }
     // ids: what the target committed for the slot since its last draft pass, in stream order.
     void observe_committed_tokens([[maybe_unused]] unsigned slot,
                                   [[maybe_unused]] std::span<const std::uint32_t> ids) {
 #if defined(__HIPCC__)
-        if (shortlist_) shortlist_->head.commit(slot, ids);
+        if (!shortlist_) return;
+        shortlist_->head.commit(slot, ids);
+        shortlist_->fed.at(slot) = 1U;
 #endif
     }
     [[nodiscard]] shortlist::Stats shortlist_stats() const {
@@ -2853,6 +2874,10 @@ private:
             score_block_rows(t_.data(), ragged.total());
             scatter_ragged_head(ragged, depth);
             enqueue_lane_paths(inputs, blocks, depth, sampled);
+            // Rows past a lane's count carry no proposal: pick 0, confidence 0 (not the fill candidate's 1 / K).
+            device_ops::transform(std::size_t{blocks} * depth,
+                device_ops::ClearDeadRows{picks_.data(), confidence_.data(), ragged, depth}, stream_,
+                "clear dead ragged DFlash rows");
             return;
         }
         if (blocks > 1U && inputs) {
@@ -2887,7 +2912,8 @@ private:
     }
 
     // The packed rows' candidate lists and selector projections back into the uniform [lane][depth] layout the
-    // selector scores and the paths read. Rows past a lane's count take finite scores and a valid id; they are
+    // selector scores and the paths read. Rows past a lane's count take finite scores and a valid id so the selector
+    // and the paths stay finite; after the paths they are cleared to pick 0 / confidence 0 (ClearDeadRows) and are
     // never returned (LaneRequest::count live picks).
     void scatter_ragged_head(const device_ops::RaggedHeadLayout& layout, unsigned depth) {
         const auto K = plan_.top_k;
@@ -3424,11 +3450,45 @@ private:
         return graphs_;
     }
 
+#if defined(__HIPCC__)
+    static constexpr bool kHipDrafter = true;
+#else
+    static constexpr bool kHipDrafter = false;
+#endif
+
+    // The width planner from the model's drafter policy (the adapter's width_planner_config()); the block and the
+    // lane slots are the drafter's own. Unbound without an adapter policy: no default thresholds exist.
+    void bind_width_planner() {
+        if constexpr (requires(const Target& target) {
+                          { target.width_planner_config() } -> std::convertible_to<WidthPlannerConfig>;
+                      }) {
+            WidthPlannerConfig config = target_.width_planner_config();
+            config.block = c_.block;
+            config.lanes = lane_slots_;
+            width_planner_.emplace(config);
+        }
+    }
+    [[nodiscard]] ResidentWidthPlanner& bound_width_planner() {
+        if (!width_planner_)
+            throw std::logic_error("DFlash device drafter: no width planner (the adapter supplies no drafter policy)");
+        return *width_planner_;
+    }
+    [[nodiscard]] const ResidentWidthPlanner& bound_width_planner() const {
+        if (!width_planner_)
+            throw std::logic_error("DFlash device drafter: no width planner (the adapter supplies no drafter policy)");
+        return *width_planner_;
+    }
+
     [[nodiscard]] TargetTapContract bind_tap_contract() const {
         if constexpr (requires(const Target& target) {
                           { target.tap_contract() } -> std::convertible_to<TargetTapContract>;
                       }) {
             TargetTapContract target = target_.tap_contract();
+            // Structural check of the declaration (a row, a stream, distinct layers, a plane row that fits); the
+            // layer bound is the deepest tap the drafter itself reads, which serves() then pins layer for layer.
+            std::uint32_t layers = 0U;
+            for (const auto layer : c_.target_layers) layers = std::max(layers, static_cast<std::uint32_t>(layer) + 1U);
+            target.validate(layers);
             if (!target.serves(ResidentPlan::tap_contract(c_, target.point)))
                 throw std::invalid_argument("DFlash device drafter: the target's tap contract does not serve the "
                                             "drafter's tap layers and row width");
@@ -3437,10 +3497,12 @@ private:
         return ResidentPlan::tap_contract(c_);
     }
 
-    // STRIX_DFLASH_SPLIT_HALF (default off): split-half attention over the clean ring. It runs the split-KV window
-    // records (STRIX_DRAFT_SPLITKV_WINDOW must be admitted: its workspace and its tier), for B in {4, 8, 16}.
-    [[nodiscard]] bool resolve_split_half() const {
-        if (!envcfg::flag("STRIX_DFLASH_SPLIT_HALF", false, EnvFlagMatch::exact)) return false;
+    // STRIX_DFLASH_SPLIT_HALF (draft.split-half, TURBO schedule of draft.split-kv-window, default off): split-half
+    // attention over the clean ring. It runs the split-KV window records (STRIX_DRAFT_SPLITKV_WINDOW must be
+    // admitted: its workspace and its tier), for B in {4, 8, 16}. The resolver refuses an explicit 1 outside TURBO,
+    // off HIP or without the window lever; the shape checks below refuse what it cannot see.
+    [[nodiscard]] bool resolve_split_half(profile::Name tier, const profile::Lookup& env) const {
+        if (!profile::drafter::split_half(tier, kHipDrafter, !window_workspace_.span().empty(), env)) return false;
 #if defined(__HIPCC__)
         namespace skw = attn_core::split_kv_window;
         if (window_workspace_.span().empty() || !split_workspace_.span().empty() ||
@@ -3460,26 +3522,38 @@ private:
 #if defined(__HIPCC__)
         if constexpr (requires(Target& target) {
                           { target.shortlist_geometry() } -> std::convertible_to<shortlist::Geometry>;
+                          { target.shortlist_pressure() } -> std::convertible_to<shortlist::PressureConfig>;
                           { target.shortlist_head_table() } -> std::convertible_to<const std::uint16_t*>;
                       }) {
+            // The row counts, control ranges and miss window are the model's drafter policy (the adapter's).
             const shortlist::Geometry geometry = target_.shortlist_geometry();
+            const shortlist::PressureConfig pressure = target_.shortlist_pressure();
             const std::uint16_t* table = target_.shortlist_head_table();
             if (table == nullptr || !geometry.valid() || geometry.vocab != vocab_out_)
                 throw std::invalid_argument("STRIX_DFLASH_SHORTLIST_HEAD=1: the target's shortlist geometry does not "
                                             "cover its head vocabulary");
-            shortlist_.emplace(geometry, lane_slots_, table, c_.hidden, proposal_rows(), plan_.top_k, stream_);
+            shortlist_.emplace(geometry, pressure, lane_slots_, table, c_.hidden, proposal_rows(), plan_.top_k,
+                               stream_);
             return;
         }
 #endif
         throw std::invalid_argument("STRIX_DFLASH_SHORTLIST_HEAD=1: the target adapter supplies no shortlist head "
-                                    "(shortlist_geometry, shortlist_head_table; HIP drafter)");
+                                    "(shortlist_geometry, shortlist_pressure, shortlist_head_table; HIP drafter)");
     }
 
-    // Decide the head of the solo pass anchored at `anchor` (the slot's last committed id). True: the pass runs the
-    // shortlist head, with the device image brought up to the hot-rare table first.
+    // Decide the head of the solo pass anchored at `anchor` (the solo slot's last committed id). True: the pass runs
+    // the shortlist head, with the device image brought up to the hot-rare table first. A slot whose prompt or
+    // committed ids were not reported since its previous decided pass holds the full head (unfed).
     [[nodiscard]] bool shortlist_solo_pass([[maybe_unused]] std::uint32_t anchor) {
 #if defined(__HIPCC__)
         if (!shortlist_) return false;
+        const unsigned slot = solo_slot_;
+        auto& fed = shortlist_->fed.at(slot);
+        if (fed == 0U) {
+            (void)shortlist_->head.hold_full(slot);
+            return false;
+        }
+        fed = 0U;
         try {
             sync_shortlist_image();
         } catch (...) {
@@ -3488,7 +3562,7 @@ private:
             shortlist_.reset();
             throw;
         }
-        return shortlist_->head.decide(0U, anchor).head == shortlist::HeadKind::shortlist;
+        return shortlist_->head.decide(slot, anchor).head == shortlist::HeadKind::shortlist;
 #else
         return false;
 #endif
@@ -3499,24 +3573,21 @@ private:
         auto& state = *shortlist_;
         state.pending.clear();
         if (state.head.table().drain_updates(state.pending) == 0U) return;
-        device_ops::gpu::copy(state.updates.data(), state.pending.data(),
-                              state.pending.size() * sizeof(shortlist::SlotUpdate), device_ops::gpu::host_to_device,
-                              stream_);
-        device_ops::transform(state.pending.size() * c_.hidden,
-            shortlist::GatherHotRows{state.updates.data(), state.table, state.hot_rows.data(), state.hot_ids.data(),
-                                     c_.hidden}, stream_, "gather DFlash hot-rare head rows");
-        // The update list is pageable host memory: drain before it is reused. New rare ids are infrequent.
-        device_ops::gpu::synchronize(stream_);
+        state.tail.clear();
+        const auto& geometry = state.head.table().geometry();
+        for (const auto& update : state.pending) state.tail.push_back(shortlist::tail_update(geometry, update));
+        state.gather(state.tail, c_.hidden, stream_, "gather DFlash hot-rare head rows");
     }
 
     // Fused score + top-k of the shortlist candidates into unary_ / cand_ (the layout top_k writes).
     void score_shortlist_rows(const float* rows, unsigned k) {
         auto& state = *shortlist_;
         const auto K = plan_.top_k;
-        const shortlist::Image image{state.head.table().geometry(), state.table, state.hot_rows.data(),
-                                     state.hot_ids.data(), c_.hidden};
-        const shortlist::FusedTop top{image, rows, ShortlistState::segments, state.part_values.data(),
-                                      state.part_ids.data(), failure_.data()};
+        const shortlist::Image image{state.head.table().geometry(), state.table, state.tail_rows.data(),
+                                     state.tail_ids.data(), c_.hidden};
+        const shortlist::FusedTop top = shortlist::fused_top(image, rows, ShortlistState::segments,
+                                                             state.part_values.data(), state.part_ids.data(),
+                                                             failure_.data());
         device_ops::check(shortlist::launch_fused_top(K, k, top, stream_), "DFlash shortlist head");
         device_ops::transform<true>(k, top.merge(K, unary_.data(), cand_.data()), stream_,
                                     "DFlash shortlist top-k merge");
@@ -3721,33 +3792,56 @@ private:
     std::optional<ResidentWidthPlanner> width_planner_;
     std::array<float, kVerifyOptMaxDepth> solo_confidence_{};
     std::uint32_t solo_drafts_ = 0U, solo_position_ = 0U;
-    // Scheduling switches, default off (see resolve_split_half, ragged_head_layout, bind_shortlist_head).
+    unsigned solo_slot_ = 0U;
+    // Block drafter levers of strix/profile/drafter.hpp, default off (see resolve_split_half, ragged_head_layout,
+    // bind_shortlist_head).
     bool split_half_ = false;
-    const bool ragged_head_ = envcfg::flag("STRIX_DFLASH_RAGGED_HEAD", false, EnvFlagMatch::exact);
+    bool ragged_head_ = false;
     bool shortlist_pass_ = false;  // the pass being enqueued runs the shortlist head (HIP)
 #if defined(__HIPCC__)
     struct ShortlistState {
         static constexpr unsigned segments = 8U;  // candidate segments per proposal row
-        ShortlistState(const shortlist::Geometry& geometry, unsigned lanes, const std::uint16_t* head_table,
-                       unsigned hidden, std::size_t rows, unsigned top_k, device_ops::gpu::Stream stream)
-            : head(geometry, lanes), table(head_table), hot_rows(std::size_t{geometry.dynamic_rows} * hidden),
-              hot_ids(geometry.dynamic_rows), updates(geometry.dynamic_rows),
-              part_values(rows * segments * top_k), part_ids(part_values.span().size()) {
+        ShortlistState(const shortlist::Geometry& geometry, const shortlist::PressureConfig& pressure, unsigned lanes,
+                       const std::uint16_t* head_table, unsigned hidden, std::size_t rows, unsigned top_k,
+                       device_ops::gpu::Stream stream)
+            : head(geometry, lanes, pressure), table(head_table),
+              tail_rows(std::size_t{geometry.tail_rows()} * hidden), tail_ids(geometry.tail_rows()),
+              updates(geometry.tail_rows()), part_values(rows * segments * top_k), part_ids(part_values.span().size()),
+              fed(std::max(lanes, 1U), 0U) {
             pending.reserve(geometry.dynamic_rows);
-            // Every slot starts empty.
-            const std::vector<std::uint32_t> empty(geometry.dynamic_rows, shortlist::kNoToken);
-            device_ops::gpu::copy(hot_ids.data(), empty.data(), empty.size() * sizeof(std::uint32_t),
+            tail.reserve(geometry.tail_rows());
+            // Every dynamic slot starts empty; the control rows are gathered once, here.
+            const std::vector<std::uint32_t> empty(geometry.tail_rows(), shortlist::kNoToken);
+            device_ops::gpu::copy(tail_ids.data(), empty.data(), empty.size() * sizeof(std::uint32_t),
                                   device_ops::gpu::host_to_device, stream);
+            shortlist::control_updates(geometry, tail);
+            gather(tail, hidden, stream, "gather DFlash shortlist control rows");
+        }
+        // Tail rows of the packed image to rewrite (distinct rows): the head rows of their tokens.
+        void gather(const std::vector<shortlist::TailUpdate>& rows, unsigned hidden, device_ops::gpu::Stream stream,
+                    const char* what) {
+            if (rows.empty()) {
+                device_ops::gpu::synchronize(stream);
+                return;
+            }
+            device_ops::gpu::copy(updates.data(), rows.data(), rows.size() * sizeof(shortlist::TailUpdate),
+                                  device_ops::gpu::host_to_device, stream);
+            device_ops::transform(rows.size() * hidden,
+                shortlist::GatherTailRows{updates.data(), table, tail_rows.data(), tail_ids.data(), hidden}, stream,
+                what);
+            // The update list is pageable host memory: drain before it is reused. New rare ids are infrequent.
             device_ops::gpu::synchronize(stream);
         }
         shortlist::Head head;
         const std::uint16_t* table;  // the target's BF16 head rows
-        device_ops::gpu::Buffer<std::uint16_t> hot_rows;
-        device_ops::gpu::Buffer<std::uint32_t> hot_ids;
-        device_ops::gpu::Buffer<shortlist::SlotUpdate> updates;
+        device_ops::gpu::Buffer<std::uint16_t> tail_rows;  // packed tail image: control rows, then dynamic slots
+        device_ops::gpu::Buffer<std::uint32_t> tail_ids;
+        device_ops::gpu::Buffer<shortlist::TailUpdate> updates;
         device_ops::gpu::Buffer<float> part_values;
         device_ops::gpu::Buffer<std::uint32_t> part_ids;
         std::vector<shortlist::SlotUpdate> pending;
+        std::vector<shortlist::TailUpdate> tail;
+        std::vector<std::uint8_t> fed;  // per lane: prompt or committed ids reported since its last decided pass
     };
     std::optional<ShortlistState> shortlist_;
 #endif

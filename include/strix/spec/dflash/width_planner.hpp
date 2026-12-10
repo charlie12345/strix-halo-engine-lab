@@ -15,6 +15,11 @@
 //      plan_cohort() cuts every lane jointly (rag-packed d_i, C = 1..8).
 //   4. observe_round() moves the lane's gear from the round's accepted count; observe_*_ms() feed the cost model.
 //
+// Nothing of one model or one machine is compiled in: WidthPlannerConfig has no usable default. The burst thresholds
+// and the micro-tree thresholds come from the model's drafter policy, the cost shape from a load-time calibration and
+// the row caps from the route; an unset or inverted configuration is refused (the burst hold threshold is never above
+// its promote threshold, so a steady accepted count settles on one gear).
+//
 // A reply that carries only p1 leaves p2 unknown. The planner then uses the largest runner-up the pick admits,
 // p2 = min(p1, 1 - p1), and marks the plan `p2_bounded`: the margin term of the survival model is a bound there, not
 // a measurement, and the micro-tree (which needs a measured runner-up) is not planned.
@@ -30,14 +35,16 @@
 
 namespace strix::spec::dflash {
 
+// No field has a usable default: an unset configuration is refused.
 struct WidthPlannerConfig {
-    std::uint32_t block = 8U;             // the drafter's block rows; a lane drafts at most block - 1 proposals
-    std::uint32_t lanes = 1U;             // lane slots
-    std::uint32_t max_total_rows = kVerifyOptMaxTotalRows;  // verify rows of one cohort round
-    std::uint32_t context_block_tokens = 1024U;             // tokens per context block of the cost model
-    BurstHysteresisConfig burst{};
-    MicroTreeConfig micro_tree{};
-    OnlineStepCostModel::Config cost{};
+    std::uint32_t block = 0U;                 // the drafter's block rows (>= 2); a lane drafts at most block - 1
+    std::uint32_t lanes = 0U;                 // lane slots (>= 1)
+    std::uint32_t max_total_rows = 0U;        // verify rows of one cohort round (>= 1)
+    std::uint32_t solo_verify_rows = 0U;      // widest solo verify launch of the route, anchor included (>= 1)
+    std::uint32_t context_block_tokens = 0U;  // tokens per context block of the cost model (>= 1)
+    BurstHysteresisConfig burst{};            // model drafter policy; hold <= promote or the planner refuses it
+    MicroTreeConfig micro_tree{};             // model drafter policy
+    OnlineStepCostModel::Config cost{};       // load-time calibration shape
     LogisticSurvivalModel survival{};
 };
 
@@ -103,12 +110,17 @@ public:
         return total;
     }
 
-    // Solo verify width from the pass's own proposal probabilities.
+    // Drafts a solo round of the lane may verify: its gear and the route's solo verify rows, less the anchor.
+    [[nodiscard]] std::uint32_t solo_draft_cap(std::uint32_t slot) const {
+        return std::min(gear_block(slot), config_.solo_verify_rows) - 1U;
+    }
+
+    // Solo verify width from the pass's own proposal probabilities, bounded by solo_draft_cap(slot).
     [[nodiscard]] SoloWidthPlan plan_solo(std::uint32_t slot, std::span<const float> p1, std::span<const float> p2,
                                           std::uint32_t position) const {
         SoloWidthPlan out;
         out.gear_block = gear_block(slot);
-        const auto candidates = make_candidates(p1, p2, config_.block - 1U, out.p2_bounded);
+        const auto candidates = make_candidates(p1, p2, solo_draft_cap(slot), out.p2_bounded);
         out.drafted = candidates.count;
         out.width = optimizer_.optimize_solo(candidates, context_blocks(position));
         out.tree = out.p2_bounded ? chain_only(out.width.draft_count)
@@ -196,8 +208,8 @@ public:
 private:
     [[nodiscard]] static const WidthPlannerConfig& checked(const WidthPlannerConfig& config) {
         if (config.block < 2U || config.lanes == 0U || config.context_block_tokens == 0U ||
-            config.max_total_rows == 0U)
-            throw std::invalid_argument("DFlash width planner: invalid configuration");
+            config.max_total_rows == 0U || config.solo_verify_rows == 0U)
+            throw std::invalid_argument("DFlash width planner: unset or invalid configuration");
         return config;
     }
     [[nodiscard]] static float clamp01(float value) noexcept {

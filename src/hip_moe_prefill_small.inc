@@ -13,14 +13,14 @@
 // split. Gate/up only (one launch, as the base): VGPR = max of the two bodies (core 17 at tune 82: 178/192 with launch bounds
 // 8 waves/SIMD, the residency of the base; scratch 0); same LDS image (static_assert). The down keeps the base kernel: its
 // depth-3 form spills 36 B for Q8_0 (emit e3) and the down is memory-bound, not latency-bound by the attribution.
-inline int& prefill_small_override(){static int v=-1;return v;}
+STRIX_MOE_PREFILL_SHARED_STATE(inline int& prefill_small_override(){static int v=-1;return v;})
 inline unsigned prefill_small() {
     static const unsigned env=[]{const char* v=::strix::levers::raw("STRIX_QPF2K_MOE_SMALL");const int n=v?std::atoi(v):0;
         return n>=1&&n<=128?static_cast<unsigned>(n):0U;}();
     const int o=prefill_small_override();
     return o<0?env:(o>=1&&o<=128?static_cast<unsigned>(o):0U);
 }
-inline bool& prefill_small_flag(){static thread_local bool v=false;return v;} // test hook: last call took SMALL
+STRIX_MOE_PREFILL_SHARED_STATE(inline bool& prefill_small_flag(){static thread_local bool v=false;return v;}) // test hook: last call took SMALL
 constexpr unsigned small_core=17U; // core2 bit 0 + bit 4: prefetch depth 3
 template<bool Q5K,unsigned Tune>
 __global__ __launch_bounds__((F16TileX<Tune,0U>::Threads),(Tune==82U?8U:1U)) void project_quantized_prefill_f16x_small(const unsigned char* gate,

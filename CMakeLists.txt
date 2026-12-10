@@ -5887,6 +5887,11 @@ int main() { return 0; }"
     # launch (strix/q4k_a8_runtime.hpp) and the CMake option of the same name is only its default.
     # Only these isolated arithmetic TUs receive the strict experimental flags.
     add_library(strix_q4k_a8_hip_probe STATIC src/hip_moe_q4k_a8_probe.hip src/hip_moe_q4k_a8_known_rows.hip)
+    # Build time only: src/hip_moe_q4k_a8_known_rows.hip compiles as seven TUs of this target (parts 0..6 of
+    # STRIX_Q4K_KNOWN_ROWS_PART; the head of that file lists them). Same flags, same kernels, one owner part per kernel.
+    # A TU without the macro (tests/wfmt/hip_gsq.hip) still gets the whole file.
+    include(cmake/StrixTuParts.cmake)
+    strix_tu_parts(strix_q4k_a8_hip_probe src/hip_moe_q4k_a8_known_rows.hip STRIX_Q4K_KNOWN_ROWS_PART 6)
     target_compile_definitions(strix_q4k_a8_hip_probe PUBLIC STRIX_DPP_REDUCE=$<BOOL:${STRIX_DPP_REDUCE}>)
     target_link_libraries(strix_q4k_a8_hip_probe PUBLIC strix_q4k_a8_contract "${STRIX_HIP_RUNTIME_LIBRARY}")
     foreach(target strix_q4k_a8_hip_probe)

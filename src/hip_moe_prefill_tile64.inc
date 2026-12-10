@@ -259,10 +259,12 @@ __device__ __forceinline__ void moe_tile64_project_entry(const unsigned char* ga
     }
 }
 
+#if STRIX_KR_PART(4)  // not a template: defined by the part that launches it (hip_moe_q4k_a8_known_rows.hip)
 __global__ __launch_bounds__(256) void project_quantized_prefill_da16_tile64(const unsigned char* g,const unsigned char* u,PrefillRows v,unsigned h,unsigned o,const uint4* a,unsigned* c,uint4* image) {
  if(v.csr.summary[2]<=blockIdx.y||v.csr.begins[blockIdx.y+1U]-v.csr.begins[blockIdx.y]!=128U)return;
  moe_tile64_project_entry<false,82U,true>(g,u,v,h,o,a,c,image);
 }
+#endif
 template<bool Q51,bool RouteBF16>
 __global__ __launch_bounds__(256) void down_prefill_da16_tile64(const unsigned char* weights,PrefillRows view,unsigned hidden,unsigned width,const uint4* image) {
  if(view.csr.summary[0]||blockIdx.y>=view.csr.summary[2]||view.csr.begins[blockIdx.y+1U]-view.csr.begins[blockIdx.y]!=128U)return;
@@ -330,9 +332,9 @@ __global__ __launch_bounds__(512) void down_prefill_da16_tile64_remainder(
 #undef STRIX_DA16_GUARD
 #undef STRIX_DA16_LDS
 }
-inline int& prefill_tile64_override(){static int v=-1;return v;}
-inline bool& prefill_tile64_flag(){static thread_local bool v=false;return v;}
-inline hipEvent_t*& prefill_test_events(){static thread_local hipEvent_t* v=nullptr;return v;}
+STRIX_MOE_PREFILL_SHARED_STATE(inline int& prefill_tile64_override(){static int v=-1;return v;})
+STRIX_MOE_PREFILL_SHARED_STATE(inline bool& prefill_tile64_flag(){static thread_local bool v=false;return v;})
+STRIX_MOE_PREFILL_SHARED_STATE(inline hipEvent_t*& prefill_test_events(){static thread_local hipEvent_t* v=nullptr;return v;})
 // Bit 0: TILE64 gate/up, bit 1: TILE64 down. STRIX_QPF2K_MOE_TILE64=1 selects both; unset or any other value, neither.
 // The test override (1 both, 2 gate/up only, 3 down only) lets the byte gate check each kernel against today's other one.
 inline unsigned prefill_tile64() {
@@ -345,12 +347,17 @@ inline unsigned prefill_tile64() {
 
 // The full and remainder grids are disjoint in CSR batch space. No new stream or merge order.
 inline void launch_tile64_project(const unsigned char* g,const unsigned char* u,PrefillRows v,
-    unsigned h,unsigned o,const uint4* a,unsigned* c,uint4* image,unsigned batches,hipStream_t stream,bool reuse) {
+    unsigned h,unsigned o,const uint4* a,unsigned* c,uint4* image,unsigned batches,hipStream_t stream,bool reuse)
+#if !STRIX_KR_PART(4)
+;  // names kernel instantiations: defined by the part that owns them
+#else
+{
     const dim3 grid(o/128U,batches);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, project_quantized_prefill_da16_tile64,grid,dim3(256),0,stream,g,u,v,h,o,a,c,image);
     if(reuse)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, project_quantized_prefill_da16_tile64_remainder<true>,grid,dim3(512),0,stream,g,u,v,h,o,a,c,image);
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, project_quantized_prefill_da16_tile64_remainder<false>,grid,dim3(512),0,stream,g,u,v,h,o,a,c,image);
 }
+#endif
 template<bool Q51,bool BF16,bool Certificate>
 inline void launch_tile64_down(const unsigned char* w,PrefillRows v,unsigned h,unsigned o,
     const uint4* image,unsigned batches,hipStream_t stream) {
@@ -361,7 +368,11 @@ inline void launch_tile64_down(const unsigned char* w,PrefillRows v,unsigned h,u
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_da16_tile64_remainder<Q51,BF16,Certificate>),grid,dim3(512),0,stream,w,v,h,o,image);
 }
 inline void launch_tile64_down_mode(bool q51,bool certificate,const unsigned char* w,PrefillRows v,
-    unsigned h,unsigned o,const uint4* image,unsigned batches,hipStream_t stream) {
+    unsigned h,unsigned o,const uint4* image,unsigned batches,hipStream_t stream)
+#if !STRIX_KR_PART(4)
+;  // names kernel instantiations: defined by the part that owns them
+#else
+{
     const auto run=[&]<bool Q51>() {
         if(!certificate)launch_tile64_down<Q51,false,false>(w,v,h,o,image,batches,stream);
         else if(v.route_bf16)launch_tile64_down<Q51,true,true>(w,v,h,o,image,batches,stream);
@@ -369,3 +380,4 @@ inline void launch_tile64_down_mode(bool q51,bool certificate,const unsigned cha
     };
     if(q51)run.template operator()<true>();else run.template operator()<false>();
 }
+#endif

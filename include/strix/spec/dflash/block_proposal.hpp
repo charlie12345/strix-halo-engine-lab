@@ -41,6 +41,15 @@
 //     the faster arm then keeps the cycles and the other is probed again at a doubling interval. A text the block
 //     drafter follows badly is therefore decoded by the owner's drafts instead of by wide, mostly rejected windows.
 //
+// Pass carry (BlockAdaptation::carry, block-pass-carry-v1; off unless the binding enables it, and only with the gears).
+// The gear bounds the ids of one drafter pass and the route bounds the ids of one verify window; where the gear is
+// wider than the route's window (B16 on a route whose widest window has 8 rows) the pass drafts the gear's ids, the
+// window takes the route's and the rest waits. The rest is offered to the next cycle, with no drafter pass, only
+// when the window verified and accepted every id it was given and the target's own next id is the id the pass
+// drafted at that row: then the waiting ids are exactly what the pass proposed after the new pending id. Any other
+// outcome (a rejected or unevaluated row, another id, a foreign, declined or abandoned cycle, a restart) drops them
+// and the next cycle drafts again. One B16 pass therefore serves up to two 8-row windows: 16 ids for one pass.
+//
 // EXACT: a proposal only sets how many rows a verify window commits; the emitted ids are the target's selections.
 // Home: shared (strix::spec::dflash).
 #include "strix/spec/verify/block_proposer.hpp"
@@ -78,11 +87,16 @@ struct BlockProposalStats {
     bool failed = false;              // the drafter threw: no further proposal
     // Adaptive width (BlockAdaptation); all zero when it is off.
     bool adaptive = false;
-    std::uint64_t gear_rounds[3]{};   // proposals drafted in B4, B8, B16
+    std::uint64_t gear_rounds[3]{};   // B4 / B8 / B16 passes; a shortened B16 pass counts as B8
     std::uint64_t gear_limited = 0U;  // proposals the gear shortened below the route's depth
     std::uint64_t yielded = 0U;       // cycles the arbiter left to the owner's drafts (also counted in `declined`)
     std::uint64_t switches = 0U;      // arbiter decisions that moved the cycles to the other arm
     std::uint64_t probes = 0U;        // probes of the arm that does not hold the cycles
+    // Pass carry (BlockAdaptation::carry); zero when it is off.
+    bool carry = false;
+    std::uint64_t carried = 0U;       // cycles served from the ids a previous pass drafted past its window (no pass)
+    std::uint64_t carried_ids = 0U;   // ids proposed in those cycles (also counted in `proposed`)
+    std::uint64_t carry_dropped = 0U; // passes whose waiting ids were dropped before a cycle took them all
     double block_tokens_per_ms = 0.0, owner_tokens_per_ms = 0.0;  // the arbiter's estimates (0: not measured)
     std::string_view arm = "block";   // the arm that holds the cycles
 
@@ -109,7 +123,11 @@ struct BlockProposalStats {
                    std::to_string(gear_rounds[1]) + "," + std::to_string(gear_rounds[2]) + "],\"gear_limited\":" +
                    std::to_string(gear_limited) + ",\"arm\":\"" + std::string(arm) + "\",\"yielded\":" +
                    std::to_string(yielded) + ",\"switches\":" + std::to_string(switches) + ",\"probes\":" +
-                   std::to_string(probes) + "," + rates + "}";
+                   std::to_string(probes) + "," + rates;
+            if (carry)
+                out += ",\"carry\":{\"cycles\":" + std::to_string(carried) + ",\"ids\":" +
+                       std::to_string(carried_ids) + ",\"dropped\":" + std::to_string(carry_dropped) + "}";
+            out += "}";
         }
         out += "}";
         return out;
@@ -141,8 +159,9 @@ public:
         std::fill(accepted_.begin(), accepted_.end(), 0.0);
         sum_reached_ = sum_accepted_ = 0.0;
     }
-    // `verified` rows were evaluated and the leading `accepted` of them matched.
-    void observe(std::uint32_t verified, std::uint32_t accepted) noexcept {
+    // `verified` rows were evaluated and the leading `accepted` of them matched. `first`: the row of the pass the
+    // first evaluated row was drafted at (0 unless the cycle carried the ids a pass drafted past its window).
+    void observe(std::uint32_t verified, std::uint32_t accepted, std::uint32_t first = 0U) noexcept {
         if (keep_ < 1.0) {
             for (std::size_t j = 0U; j < reached_.size(); ++j) {
                 reached_[j] *= keep_;
@@ -151,11 +170,12 @@ public:
             sum_reached_ *= keep_;
             sum_accepted_ *= keep_;
         }
-        const auto rows = std::min<std::size_t>(verified, reached_.size());
-        for (std::size_t j = 0U; j < rows; ++j) {
+        const auto begin = std::min<std::size_t>(first, reached_.size());
+        const auto rows = std::min<std::size_t>(std::size_t{first} + verified, reached_.size());
+        for (std::size_t j = begin; j < rows; ++j) {
             reached_[j] += 1.0;
             sum_reached_ += 1.0;
-            if (j < accepted) {
+            if (j - begin < accepted) {
                 accepted_[j] += 1.0;
                 sum_accepted_ += 1.0;
             } else {
@@ -172,6 +192,7 @@ private:
 };
 
 inline constexpr std::string_view block_width_adapt_identity = "block-width-adapt-v1";
+inline constexpr std::string_view block_pass_carry_identity = "block-pass-carry-v1";
 
 // Adaptive width of a block proposal source (see the header). Off by default: a controller built without it keeps
 // the fixed prior, the route's depth and every cycle. The thresholds are scheduling constants of the shared
@@ -180,7 +201,8 @@ struct BlockAdaptation {
     bool enabled = false;
     // The model's burst gears ([drafter.policy.burst]); unset: the proposals keep the depth the route asks for.
     std::optional<BurstHysteresisConfig> burst;
-    std::uint32_t max_block = kVerifyOptMaxBlock;  // largest gear the model's drafter is trained for
+    std::uint32_t max_block = kVerifyOptMaxBlock;  // largest block the verify route admits
+    std::uint32_t pass_max_block = 0U;  // largest drafter/model pass block; 0 inherits max_block (carry only)
     double acceptance_keep = 0.75;   // RowAcceptance keep
     bool arbitrate = true;           // SourceArbiter
     double rate_alpha = 0.34;        // EMA of an arm's tokens and ms per cycle
@@ -189,6 +211,9 @@ struct BlockAdaptation {
     std::uint32_t hold_rounds = 24U; // cycles the faster arm keeps before the other is probed again
     std::uint32_t hold_max = 192U;   // the interval doubles up to this while the probe keeps losing
     double margin = 1.05;            // the owner's arm takes the cycles only when it is this much faster
+    // Pass carry (see the header): one pass drafts the gear's ids and the ids past the route's window wait for the
+    // next cycle. Needs `enabled` and `burst`; off: a pass drafts what one window takes, as before.
+    bool carry = false;
 };
 
 // Which draft source runs the cycles of a lane: this block source or the window owner's own drafts. Both arms are
@@ -320,23 +345,38 @@ public:
         stats_.accepted_histogram.assign(std::size_t{ops_.max_depth()} + 1U, 0U);
         stats_.adaptive = adaptation_.enabled;
         if (adaptation_.enabled && adaptation_.burst) gear_.emplace(*adaptation_.burst);
+        carry_ = gear_.has_value() && adaptation_.carry;
+        stats_.carry = carry_;
         if (adaptation_.enabled && adaptation_.arbitrate) arbiter_.emplace(adaptation_);
     }
 
     // The wall clock of the arbiter's cycle samples in ms (tests supply their own).
     void set_clock(std::function<double()> now_ms) { now_ms_ = std::move(now_ms); }
     [[nodiscard]] const SourceArbiter* arbiter() const noexcept { return arbiter_ ? &*arbiter_ : nullptr; }
-    // B of the lane's gear, bounded by the model's largest block (0: no gear is bound).
+    // B of the lane's gear, bounded by the pass when carrying, otherwise by the verify route (0: no gear).
     [[nodiscard]] std::uint32_t gear_block() const noexcept {
+        return carry_ ? pass_block() : window_block();
+    }
+    [[nodiscard]] std::uint32_t window_block() const noexcept {
         return gear_ ? std::min(gear_->block_size(), std::max(adaptation_.max_block, 2U)) : 0U;
     }
+    [[nodiscard]] std::uint32_t pass_block() const noexcept {
+        const auto limit = carry_ && adaptation_.pass_max_block != 0U
+            ? adaptation_.pass_max_block : adaptation_.max_block;
+        return gear_ ? std::min(gear_->block_size(), std::max(limit, 2U)) : 0U;
+    }
     [[nodiscard]] const RowAcceptance& row_acceptance() const noexcept { return rows_; }
+    // Ids of the last pass that wait for the next cycle (0: none; the next cycle drafts).
+    [[nodiscard]] std::size_t carry_waiting() const noexcept { return tail_armed_ ? tail_.size() : 0U; }
 
     void propose(std::uint32_t pending, std::uint64_t position, std::uint32_t depth,
                  spec::BlockProposal& out) override {
         out.clear();
         drafted_ = false;
-        if (stats_.failed || depth == 0U) return decline({});
+        if (stats_.failed || depth == 0U) {
+            drop_carry();
+            return decline({});
+        }
         // Reset before arbitration and depth selection: a new request must not inherit the previous
         // request's owner arm, B4 gear or acceptance history even for its first proposal. The owner states a new
         // request (begin_sequence) and an abandoned one (abandoned); the position test covers an owner that does not.
@@ -344,15 +384,40 @@ public:
         bool gear_limited = false;
         // The owner's arm holds the cycles (or is being probed): its own drafts run this one.
         if (arbiter_ && !arbiter_->block_turn()) {
+            drop_carry();
             ++stats_.yielded;
             return decline({});
         }
-        // The gear bounds the pass: B - 1 ids, inside the drafter's block and the route's depth.
+        // The gear bounds the pass: B - 1 ids, inside the drafter's block and the route's depth. With the pass carry
+        // the route's depth bounds the window only: the pass keeps the gear's ids and the rest waits (below).
+        std::uint32_t pass = depth;
         if (gear_) {
-            const auto bound = gear_block() - 1U;
-            gear_limited = bound < std::min(depth, ops_.max_depth());
-            depth = std::min(depth, bound);
+            const auto bound = pass_block() - 1U;
+            const auto window_bound = window_block() - 1U;
+            gear_limited = window_bound < std::min(depth, ops_.max_depth());
+            depth = std::min(depth, window_bound);
+            pass = carry_ ? std::max(depth, std::min(bound, ops_.max_depth())) : depth;
         }
+        // The ids the previous pass drafted after this pending id: the cycle's candidates, with no pass. The drafter
+        // is in step (the previous commit accepted through this position) and reads nothing here.
+        if (tail_armed_ && !tail_.empty() && synced_ && anchor_ == position && tail_position_ == position &&
+            tail_pending_ == pending) {
+            const auto count = std::min<std::size_t>(depth, tail_.size());
+            out.tokens.assign(tail_.begin(), tail_.begin() + static_cast<std::ptrdiff_t>(count));
+            tail_.erase(tail_.begin(), tail_.begin() + static_cast<std::ptrdiff_t>(count));
+            tail_armed_ = false;  // armed again by this cycle's commit, when ids still wait
+            row_base_ = tail_row_;
+            out.acceptance.resize(out.tokens.size());
+            for (std::uint32_t j = 0U; j < out.tokens.size(); ++j) out.acceptance[j] = rows_.at(row_base_ + j);
+            ++stats_.carried;
+            stats_.carried_ids += count;
+            drafted_ = true;
+            drafted_rows_ = static_cast<std::uint32_t>(count);
+            proposed_at_ = std::chrono::steady_clock::now();
+            return;
+        }
+        drop_carry();
+        row_base_ = 0U;
         try {
             if (!ops_.commit_through(position)) return decline(ops_.closed());
             if (!synced_ || anchor_ != position) {
@@ -361,16 +426,22 @@ public:
                 synced_ = true;
                 anchor_ = position;
             }
-            ops_.draft(std::min(depth, ops_.max_depth()), out.tokens);
+            ops_.draft(std::min(pass, ops_.max_depth()), out.tokens);
         } catch (const std::exception& error) {
             return fail(error.what(), out);
         } catch (...) {
             return fail("the drafter failed", out);
         }
-        if (out.tokens.size() > depth) out.tokens.resize(depth);
+        if (out.tokens.size() > pass) out.tokens.resize(pass);
         if (out.tokens.empty()) return decline("the drafter proposed nothing");
+        // The ids past the window wait: the first of them is the id the pass expects as the next pending id.
+        if (out.tokens.size() > depth) {
+            tail_.assign(out.tokens.begin() + static_cast<std::ptrdiff_t>(depth), out.tokens.end());
+            out.tokens.resize(depth);
+        }
         if (gear_) {
-            ++stats_.gear_rounds[gear_->gear() == BurstGear::b4 ? 0U : gear_->gear() == BurstGear::b8 ? 1U : 2U];
+            const auto drafted = std::min(pass, ops_.max_depth());
+            ++stats_.gear_rounds[gear_->gear() == BurstGear::b4 ? 0U : drafted >= 15U ? 2U : 1U];
             if (gear_limited) ++stats_.gear_limited;
         }
         out.acceptance.resize(out.tokens.size());
@@ -389,6 +460,7 @@ public:
         if (!ours) {
             ++stats_.foreign;
             synced_ = false;
+            drop_carry();
             return;
         }
         ++stats_.rounds;
@@ -397,11 +469,12 @@ public:
         stats_.accepted += cycle.accepted;
         stats_.emitted += cycle.emitted.size();
         ++stats_.accepted_histogram[std::min<std::size_t>(cycle.accepted, stats_.accepted_histogram.size() - 1U)];
-        rows_.observe(cycle.verified, cycle.accepted);
+        rows_.observe(cycle.verified, cycle.accepted, row_base_);
         if (gear_ && !cycle.emitted.empty())
             (void)gear_->observe_round(static_cast<std::uint32_t>(std::min<std::size_t>(cycle.emitted.size(), 0xffffU)));
         if (!synced_ || anchor_ != cycle.position || cycle.emitted.empty()) {
             synced_ = false;
+            drop_carry();
             return;
         }
         const auto end = cycle.position + cycle.emitted.size();
@@ -409,6 +482,7 @@ public:
             if (!ops_.commit_through(end)) {
                 stats_.closed = ops_.closed();
                 synced_ = false;
+                drop_carry();
                 return;
             }
             ops_.accept(cycle.emitted);
@@ -417,17 +491,23 @@ public:
             stats_.failed = true;
             stats_.closed = error.what();
             synced_ = false;
+            drop_carry();
+            return;
         } catch (...) {
             stats_.failed = true;
             stats_.closed = "the drafter failed";
             synced_ = false;
+            drop_carry();
+            return;
         }
+        arm_carry(cycle, end);
     }
 
     // The owner's request ends with an abandoned cycle (a failed cycle, a refused selection), so the next proposal
     // belongs to another sequence wherever it starts: the arm, the gear and the acceptance are forgotten here, not
     // left to the position test of propose(), which an abandoned cycle (no commit to compare against) cannot arm.
     void abandoned() noexcept override {
+        drop_carry();
         drafted_ = false;
         synced_ = false;
         timed_ = false;
@@ -448,7 +528,31 @@ public:
     [[nodiscard]] Ops& ops() noexcept { return ops_; }
 
 private:
+    // The waiting ids of the last pass are no longer what a pass would propose after the pending id.
+    void drop_carry() noexcept {
+        if (!tail_.empty()) ++stats_.carry_dropped;
+        tail_.clear();
+        tail_armed_ = false;
+    }
+    // After a cycle of this source committed and the drafter accepted through `end`: the ids the pass drafted past
+    // the window stay candidates only when the window verified and accepted every id it was given, published the
+    // target's next id as well, and that id is the one the pass drafted at that row. The row is then consumed as the
+    // pending id and the ids after it wait for the next cycle.
+    void arm_carry(const spec::BlockCycle& cycle, std::uint64_t end) noexcept {
+        tail_armed_ = false;
+        if (tail_.empty()) return;
+        if (cycle.verified != drafted_rows_ || cycle.accepted != drafted_rows_ ||
+            cycle.emitted.size() != std::size_t{drafted_rows_} + 1U || cycle.emitted.back() != tail_.front() ||
+            tail_.size() < 2U)
+            return drop_carry();
+        tail_.erase(tail_.begin());
+        tail_row_ = row_base_ + drafted_rows_ + 1U;
+        tail_position_ = end;
+        tail_pending_ = cycle.emitted.back();
+        tail_armed_ = true;
+    }
     void restart_adaptation() noexcept {
+        drop_carry();
         if (gear_) gear_->reset();
         if (arbiter_) {
             arbiter_->restart();
@@ -521,6 +625,7 @@ private:
     }
     void fail(const char* reason, spec::BlockProposal& out) {
         out.clear();
+        drop_carry();
         stats_.failed = true;
         stats_.closed = reason;
         synced_ = false;
@@ -541,6 +646,12 @@ private:
     std::uint64_t anchor_ = 0U;
     std::uint32_t drafted_rows_ = 0U;
     std::chrono::steady_clock::time_point proposed_at_{};
+    // Pass carry: the ids of the last pass past its window. Armed: tail_ follows `tail_pending_` at `tail_position_`
+    // and its first id was drafted at row `tail_row_` of the pass. row_base_: the pass row of this cycle's first id.
+    bool carry_ = false, tail_armed_ = false;
+    std::vector<std::uint32_t> tail_;
+    std::uint64_t tail_position_ = 0U;
+    std::uint32_t tail_pending_ = 0U, tail_row_ = 0U, row_base_ = 0U;
 };
 
 }  // namespace strix::spec::dflash

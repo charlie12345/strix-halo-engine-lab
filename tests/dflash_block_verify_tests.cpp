@@ -13,7 +13,10 @@
 //     closes. Every commit also checks that the plane holds exactly the serial taps of the committed rows;
 //   - the adaptive width (BlockAdaptation, block-width-adapt-v1): recent row acceptance, the burst gears B4 / B8 / B16
 //     bounding one pass, the arbitration between the block source and the owner's own drafts on a test clock, and
-//     the same greedy token identity with all of it on, through windows of 4, 8 and 16 rows.
+//     the same greedy token identity with all of it on, through windows of 4, 8 and 16 rows;
+//   - the pass carry (BlockAdaptation::carry, block-pass-carry-v1): a pass wider than the route's window serves the
+//     next windows without a second pass only after a fully accepted window whose next id is the drafted one; every
+//     other outcome drops the waiting ids; the same greedy token identity on 4- and 8-row routes with a block of 16.
 #include "strix/spec/dflash/block_proposal.hpp"
 #include "strix/spec/dflash/post_mix_ledger.hpp"
 #include "strix/spec/verify/block_proposer.hpp"
@@ -299,6 +302,7 @@ struct RunResult {
     std::uint64_t restarts = 0U;
     std::uint64_t cycles = 0U, widest = 0U;  // committed cycles; the most candidates one window verified
     double ms = 0.0;                         // test clock at the end (adaptive runs)
+    std::uint64_t passes = 0U;               // drafter passes (Ops::draft calls)
 };
 
 // The adaptive width of a run: the controller's configuration, the drafter's depth (block - 1) and the drafts the
@@ -348,7 +352,9 @@ RunResult run_speculative(std::span<const std::uint32_t> prompt, std::size_t gen
             plane.drop_next = true;
             drop_tap_at.reset();
         }
+        const auto passes_before = script.next;
         proposer.propose(pending, position, depth, proposal);
+        const bool passed = script.next != passes_before;  // a carried cycle proposes without a drafter pass
         if (proposal.tokens.size() > depth || proposal.acceptance.size() != proposal.tokens.size())
             check(false, "loop: a proposal exceeds its depth or misses its acceptance");
         const bool proposed = !proposal.tokens.empty();
@@ -371,7 +377,7 @@ RunResult run_speculative(std::span<const std::uint32_t> prompt, std::size_t gen
         std::uint32_t accepted = 0U;
         auto emitted = owner.verify(pending, candidates, budget, accepted);
         now += 28.0 + 2.0 * static_cast<double>(1U + candidates.size()) +
-               (proposed ? 6.0 : 3.0 * static_cast<double>(candidates.size()));
+               (proposed ? (passed ? 6.0 : 0.0) : 3.0 * static_cast<double>(candidates.size()));
         proposer.committed(BlockCycle{pending, position, emitted,
                                       static_cast<std::uint32_t>(candidates.size()), accepted, proposed});
         stream.insert(stream.end(), emitted.begin(), emitted.end());
@@ -379,7 +385,7 @@ RunResult run_speculative(std::span<const std::uint32_t> prompt, std::size_t gen
     }
     // The pending id is never computed: the reference stream ends at the same id.
     return {stream, owner.target.forwards, proposer.stats(), plane.mismatches, proposer.ops().restarts,
-            owner.cycles, widest, now - 1000.0};
+            owner.cycles, widest, now - 1000.0, script.next};
 }
 
 std::vector<std::uint32_t> prompt_ids() {
@@ -604,8 +610,8 @@ void adaptive_identity() {
         wide.depth = 15U;
         const auto run = run_speculative(prompt, generate, Script{}, false, false, std::nullopt, 16U, &wide);
         check(run.stream == reference && run.mismatches == 0U, "burst: B16 windows equal target-only greedy");
-        check(run.stats.gear_rounds[1] == 1U && run.stats.gear_rounds[0] == 0U && run.stats.gear_rounds[2] >= 11U,
-              "burst: one B8 pass, then B16");
+        check(run.stats.gear_rounds[1] >= 1U && run.stats.gear_rounds[0] == 0U && run.stats.gear_rounds[2] >= 11U,
+              "burst: B8 first and for shortened passes, otherwise B16");
         check(run.widest == 15U && run.stats.tokens_per_round() > 12.0, "burst: 1 + 15 ids per window");
         check(run.stats.accepted_histogram.size() == 16U && run.stats.accepted_histogram[15] >= 10U,
               "burst: full blocks of 15 accepted proposals");
@@ -613,11 +619,13 @@ void adaptive_identity() {
         const auto route = run_speculative(prompt, generate, Script{}, false, false, std::nullopt, 8U, &wide);
         check(route.stream == reference && route.widest == 7U && route.stats.gear_limited == 0U,
               "burst: the route bounds the pass");
+        check(route.stats.gear_rounds[2] == 0U && route.stats.gear_rounds[1] == route.stats.rounds,
+              "burst: 7-id passes never count as B16");
         check(run.ms < 0.70 * route.ms, "burst: the 16-row route spends under 0.70x the 8-row time on the same text");
         // Off: the proposals keep the route depth and nothing adaptive is recorded.
         const auto off = run_speculative(prompt, generate, Script{}, false, false);
         check(off.stream == reference && !off.stats.adaptive && off.stats.json().find("adaptive") == std::string::npos &&
-                  run.stats.json().find("\"adaptive\":{\"gear_rounds\":[0,1,") != std::string::npos,
+                  run.stats.json().find("\"adaptive\":{\"gear_rounds\":[0,") != std::string::npos,
               "burst: the record names the gears only when the adaptive width is on");
         // Low acceptance: the moving average drops the gear to B4 (3 proposals a pass) on the fourth round.
         Script hard;
@@ -699,6 +707,290 @@ void adaptive_identity() {
                 check(run.mismatches == 0U && run.stats.closed.empty() && !run.stats.failed,
                       "adaptive: committed taps are the serial taps");
                 check(run.widest < rows, "adaptive: no window exceeds its route");
+            }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pass carry (BlockAdaptation::carry)
+struct CarryOps {
+    std::uint32_t depth = 15U;
+    std::uint32_t next_id = 100U;  // a pass drafts next_id, next_id + 1, ...
+    std::uint32_t last_k = 0U;
+    unsigned drafts = 0U, accepts = 0U, restarts = 0U;
+    [[nodiscard]] bool commit_through(std::uint64_t) { return true; }
+    [[nodiscard]] std::string closed() const { return {}; }
+    void restart(std::uint32_t, std::uint64_t) { ++restarts; }
+    void draft(std::uint32_t k, std::vector<std::uint32_t>& out) {
+        ++drafts;
+        last_k = k;
+        for (std::uint32_t j = 0U; j < k; ++j) out.push_back(next_id + j);
+    }
+    void accept(std::span<const std::uint32_t>) { ++accepts; }
+    [[nodiscard]] std::uint32_t max_depth() const { return depth; }
+};
+
+// ids first, first + 1, ..., first + count - 1.
+std::vector<std::uint32_t> run_of(std::uint32_t first, std::uint32_t count) {
+    std::vector<std::uint32_t> ids;
+    for (std::uint32_t j = 0U; j < count; ++j) ids.push_back(first + j);
+    return ids;
+}
+
+strix::spec::dflash::BlockAdaptation carry_adaptation(bool carry) {
+    strix::spec::dflash::BlockAdaptation a;
+    a.enabled = true;
+    a.arbitrate = false;
+    a.burst = burst_policy();
+    a.carry = carry;
+    return a;
+}
+
+// A controller on a 7-id route whose gear a first full window promoted to B16; the next pending id is 107 at 18.
+void promote(BlockProposalController<CarryOps>& c) {
+    BlockProposal out;
+    c.propose(1U, 10U, 7U, out);
+    check(out.tokens == run_of(100U, 7U) && c.ops().last_k == 7U && c.carry_waiting() == 0U,
+          "carry: a B8 pass drafts what the window takes");
+    const auto emitted = run_of(100U, 8U);
+    c.committed(BlockCycle{1U, 10U, emitted, 7U, 7U, true});
+    check(c.gear_block() == 16U, "carry: a full window promotes the gear to B16");
+}
+
+void pass_carry_route_bound() {
+    auto adaptation = carry_adaptation(true);
+    adaptation.max_block = 8U;
+    adaptation.pass_max_block = 16U;
+    BlockProposalController<CarryOps> c(CarryOps{}, adaptation);
+    promote(c);
+    check(c.window_block() == 8U && c.pass_block() == 16U,
+          "carry route: the R8 cap leaves the B16 pass available");
+    BlockProposal out;
+    c.ops().next_id = 200U;
+    const auto passes = c.ops().drafts;
+    // Even an over-wide request cannot widen this route beyond seven candidates.
+    c.propose(107U, 18U, 15U, out);
+    check(c.ops().last_k == 15U && c.ops().drafts == passes + 1U && out.tokens == run_of(200U, 7U) &&
+              c.stats().gear_rounds[2] == 1U,
+          "carry route: one pass drafts 15 ids and cycle one serves only 7");
+    auto emitted = run_of(200U, 8U);
+    c.committed(BlockCycle{107U, 18U, emitted, 7U, 7U, true});
+    check(c.carry_waiting() == 7U, "carry route: the committed first window arms a nonempty tail");
+    c.propose(207U, 26U, 7U, out);
+    check(out.tokens == run_of(208U, 7U) && c.stats().carried == 1U && c.stats().carried_ids == 7U &&
+              c.ops().drafts == passes + 1U && c.stats().gear_rounds[2] == 1U,
+          "carry route: cycle two serves the tail with zero extra drafter passes");
+    emitted = run_of(208U, 8U);
+    c.committed(BlockCycle{207U, 26U, emitted, 7U, 7U, true});
+    check(c.carry_waiting() == 0U && c.stats().carry_dropped == 0U,
+          "carry route: both windows consume the pass without dropping ids");
+
+    // A separate pass cap has no effect when carry is off.
+    adaptation.carry = false;
+    BlockProposalController<CarryOps> off(CarryOps{}, adaptation);
+    off.propose(1U, 10U, 15U, out);
+    check(out.tokens.size() == 7U && off.ops().last_k == 7U && off.gear_block() == 8U,
+          "carry route: off retains the R8 pass bound");
+
+    adaptation.carry = true;
+    for (const auto cap : {0U, 8U}) {
+        adaptation.pass_max_block = cap;
+        BlockProposalController<CarryOps> capped(CarryOps{}, adaptation);
+        capped.propose(1U, 10U, 7U, out);
+        emitted = run_of(100U, 8U);
+        capped.committed(BlockCycle{1U, 10U, emitted, 7U, 7U, true});
+        capped.propose(107U, 18U, 7U, out);
+        check(capped.gear_block() == 8U && capped.ops().last_k == 7U && capped.carry_waiting() == 0U &&
+                  capped.stats().gear_rounds[2] == 0U,
+              "carry route: inherited and explicit B8 pass caps cannot draft or count B16");
+    }
+}
+
+void pass_carry_rules() {
+    using strix::spec::dflash::RowAcceptance;
+    {
+        // The rows of a carried cycle are counted at the rows of the pass they were drafted at.
+        RowAcceptance rows(15U);
+        rows.observe(7U, 2U, 8U);
+        check(rows.at(0U) == 0.6 && rows.at(7U) == 0.6 && rows.at(8U) > 0.7 && rows.at(9U) > 0.7 &&
+                  rows.at(10U) < 0.5 && rows.at(11U) == 0.6,
+              "carry: carried rows are observed at their pass rows");
+        rows.observe(7U, 7U, 12U);
+        check(rows.at(12U) > 0.7 && rows.at(14U) > 0.7, "carry: rows past the pass are not counted");
+    }
+    BlockProposal out;
+    {
+        BlockProposalController<CarryOps> c(CarryOps{}, carry_adaptation(true));
+        promote(c);
+        // The B16 pass: 15 ids, 7 for the window, 8 waiting (not offered before the window commits).
+        c.ops().next_id = 200U;
+        c.propose(107U, 18U, 7U, out);
+        check(out.tokens == run_of(200U, 7U) && out.acceptance.size() == 7U && c.ops().last_k == 15U &&
+                  c.ops().drafts == 2U && c.carry_waiting() == 0U,
+              "carry: a B16 pass drafts 15 ids and the window takes 7");
+        // Fully accepted and the target's next id is the drafted one: 7 ids wait after it.
+        auto emitted = run_of(200U, 8U);
+        c.committed(BlockCycle{107U, 18U, emitted, 7U, 7U, true});
+        check(c.carry_waiting() == 7U, "carry: a fully accepted window keeps the ids after its next id");
+        c.propose(207U, 26U, 7U, out);
+        check(out.tokens == run_of(208U, 7U) && out.acceptance.size() == 7U && c.ops().drafts == 2U &&
+                  c.ops().restarts == 1U && c.stats().carried == 1U && c.stats().carried_ids == 7U &&
+                  c.carry_waiting() == 0U,
+              "carry: the next window takes them with no pass and no restart");
+        emitted = run_of(208U, 7U);
+        emitted.push_back(300U);
+        c.committed(BlockCycle{207U, 26U, emitted, 7U, 7U, true});
+        check(c.stats().rounds == 3U && c.ops().accepts == 3U && c.stats().proposed == 21U &&
+                  c.stats().carry_dropped == 0U && c.carry_waiting() == 0U,
+              "carry: the carried cycle is a round of this source and the drafter follows it");
+        // The target's next id is not the drafted one: the waiting ids are dropped and the next cycle drafts.
+        c.ops().next_id = 400U;
+        c.propose(300U, 34U, 7U, out);
+        check(c.ops().drafts == 3U && c.ops().last_k == 15U, "carry: the pass after a carried window drafts again");
+        emitted = run_of(400U, 7U);
+        emitted.push_back(999U);
+        c.committed(BlockCycle{300U, 34U, emitted, 7U, 7U, true});
+        check(c.carry_waiting() == 0U && c.stats().carry_dropped == 1U, "carry: another next id drops the waiting ids");
+        // Another pending id than the one the commit published, and an abandoned cycle: dropped.
+        c.ops().next_id = 500U;
+        c.propose(999U, 42U, 7U, out);
+        emitted = run_of(500U, 8U);
+        c.committed(BlockCycle{999U, 42U, emitted, 7U, 7U, true});
+        check(c.carry_waiting() == 7U && c.ops().drafts == 4U, "carry: armed again");
+        c.ops().next_id = 600U;
+        c.propose(5U, 50U, 7U, out);
+        check(out.tokens == run_of(600U, 7U) && c.ops().drafts == 5U && c.stats().carry_dropped == 2U &&
+                  c.stats().carried == 1U,
+              "carry: another pending id drafts again");
+        c.abandoned();
+        check(c.carry_waiting() == 0U && c.stats().carry_dropped == 3U, "carry: an abandoned cycle drops the waiting ids");
+    }
+    {
+        // A window that did not evaluate or accept every id, and a foreign cycle: dropped.
+        for (const int outcome : {0, 1, 2}) {
+            BlockProposalController<CarryOps> c(CarryOps{}, carry_adaptation(true));
+            promote(c);
+            c.ops().next_id = 200U;
+            c.propose(107U, 18U, 7U, out);
+            if (outcome == 0) {
+                const auto emitted = run_of(200U, 4U);  // 3 of 3 evaluated rows accepted: rows 3 .. 6 unverified
+                c.committed(BlockCycle{107U, 18U, emitted, 3U, 3U, true});
+            } else if (outcome == 1) {
+                auto emitted = run_of(200U, 5U);
+                emitted.push_back(77U);  // rejected at row 5
+                c.committed(BlockCycle{107U, 18U, emitted, 7U, 5U, true});
+            } else {
+                const auto emitted = run_of(200U, 8U);
+                c.committed(BlockCycle{107U, 18U, emitted, 7U, 7U, false});  // not this source's cycle
+            }
+            check(c.carry_waiting() == 0U && c.stats().carry_dropped == 1U && c.stats().carried == 0U,
+                  "carry: only a fully verified and accepted window of this source keeps the waiting ids");
+        }
+    }
+    {
+        // A narrower cycle takes part of the waiting ids; the rest waits under the same rule.
+        BlockProposalController<CarryOps> c(CarryOps{}, carry_adaptation(true));
+        promote(c);
+        c.ops().next_id = 200U;
+        c.propose(107U, 18U, 7U, out);
+        auto emitted = run_of(200U, 8U);
+        c.committed(BlockCycle{107U, 18U, emitted, 7U, 7U, true});
+        c.propose(207U, 26U, 3U, out);
+        check(out.tokens == run_of(208U, 3U) && c.carry_waiting() == 0U, "carry: a narrower cycle takes the leading ids");
+        emitted = run_of(208U, 4U);
+        c.committed(BlockCycle{207U, 26U, emitted, 3U, 3U, true});
+        check(c.carry_waiting() == 3U, "carry: the ids after its next id still wait");
+        c.propose(211U, 30U, 7U, out);
+        check(out.tokens == run_of(212U, 3U) && c.ops().drafts == 2U && c.stats().carried == 2U &&
+                  c.stats().carried_ids == 6U,
+              "carry: one pass served three windows");
+        check(c.stats().json().find("\"carry\":{\"cycles\":2,\"ids\":6,\"dropped\":0}") != std::string::npos,
+              "carry: the record counts the carried cycles");
+    }
+    {
+        // Off (the default), and without the gears: every pass drafts what one window takes.
+        BlockProposalController<CarryOps> off(CarryOps{}, carry_adaptation(false));
+        promote(off);
+        off.propose(107U, 18U, 7U, out);
+        check(off.ops().last_k == 7U && out.tokens.size() == 7U && !off.stats().carry &&
+                  off.stats().json().find("\"carry\"") == std::string::npos,
+              "carry: off, a B16 pass on a 7-id route drafts 7 ids");
+        auto ungeared = carry_adaptation(true);
+        ungeared.burst.reset();
+        BlockProposalController<CarryOps> plain(CarryOps{}, ungeared);
+        plain.propose(1U, 10U, 7U, out);
+        check(plain.ops().last_k == 7U && !plain.stats().carry, "carry: no gears, no carry");
+    }
+}
+
+void pass_carry_identity() {
+    const auto prompt = prompt_ids();
+    Adaptive carry;
+    carry.adaptation = carry_adaptation(true);
+    carry.depth = 15U;
+    Adaptive single = carry;
+    single.adaptation.carry = false;
+    {
+        // A text the drafter follows on the 8-row route: after the B8 pass every B16 pass serves two windows.
+        constexpr std::size_t generate = 256U;
+        const auto reference = greedy_reference(prompt, generate, false);
+        const auto run = run_speculative(prompt, generate, Script{}, false, false, std::nullopt, 8U, &carry);
+        const auto route = run_speculative(prompt, generate, Script{}, false, false, std::nullopt, 8U, &single);
+        check(run.stream == reference && run.mismatches == 0U && run.stats.closed.empty() && !run.stats.failed,
+              "carry: two 8-row windows per B16 pass equal target-only greedy");
+        check(run.widest == 7U, "carry: no window exceeds the route");
+        check(run.cycles == route.cycles && run.forwards == route.forwards,
+              "carry: the same windows as the route without it");
+        check(run.stats.carried + 3U >= run.stats.rounds / 2U && run.passes + run.stats.carried == run.stats.rounds &&
+                  2U * run.passes <= route.passes + 4U,
+              "carry: about half the drafter passes");
+        check(run.restarts == 1U && run.stats.foreign == 0U, "carry: the drafter stays in step");
+        check(run.ms < route.ms, "carry: less test-clock time than a pass per window");
+        check(route.stats.carried == 0U && route.passes == route.stats.rounds, "carry: off, one pass per window");
+    }
+    {
+        // The id the pass expects as the next pending id is wrong, then a row of the second window: identity holds,
+        // the first never carries and the second cuts the carried window.
+        constexpr std::size_t generate = 200U;
+        const auto reference = greedy_reference(prompt, generate, false);
+        for (const std::uint32_t wrong : {7U, 9U}) {
+            Script script;
+            for (int i = 0; i < 400; ++i) script.wrong_at.push_back(wrong);
+            const auto run = run_speculative(prompt, generate, script, false, wrong == 9U, std::nullopt, 8U, &carry);
+            check(run.stream == reference && run.mismatches == 0U, "carry: a wrong carried id equals target-only greedy");
+            if (wrong == 7U)
+                check(run.stats.carried == 0U && run.stats.carry_dropped >= 5U,
+                      "carry: a wrong next id never carries");
+            else
+                check(run.stats.carried >= 5U && run.stats.accepted_histogram[1] >= 5U,
+                      "carry: a wrong row of the carried window is rejected by the target");
+        }
+    }
+    {
+        // Everything on through an EOS on 4- and 8-row routes (a 4-row route never emits the six ids that promote
+        // the gear, so there a B8 pass serves two windows): gears, arbitration, owner drafts wrong every third
+        // cycle, mixed rejections, prefix and replayed commits.
+        constexpr std::size_t generate = 400U;
+        const auto reference = greedy_reference(prompt, generate, true);
+        for (const std::uint32_t rows : {4U, 8U})
+            for (const std::uint32_t every : {0U, 2U, 3U, 5U}) {
+                Script script;
+                for (std::uint32_t i = 0U; i < 400U; ++i)
+                    script.wrong_at.push_back(every != 0U && i % every == 0U ? std::optional<std::uint32_t>(i % 11U)
+                                                                             : std::nullopt);
+                Adaptive all;
+                all.adaptation.enabled = true;
+                all.adaptation.burst = burst_policy();
+                all.adaptation.carry = true;
+                all.depth = 15U;
+                all.owner_drafts = 3U;
+                all.owner_wrong_every = 3U;
+                const auto run = run_speculative(prompt, generate, script, true, every == 3U, std::nullopt, rows, &all);
+                check(run.stream == reference, "carry: every gear, arm and route width equals target-only greedy");
+                check(run.mismatches == 0U && run.stats.closed.empty() && !run.stats.failed,
+                      "carry: committed taps are the serial taps");
+                check(run.widest < rows, "carry: no window exceeds its route");
+                if (every == 0U) check(run.stats.carried != 0U, "carry: a followed text carries on every route");
             }
     }
 }
@@ -936,6 +1228,9 @@ int main() {
     adaptive_arbiter();
     adaptive_identity();
     adaptive_sequence_reset();
+    pass_carry_route_bound();
+    pass_carry_rules();
+    pass_carry_identity();
     if (failures != 0) {
         std::fprintf(stderr, "dflash block verify tests: %d failure(s)\n", failures);
         return 1;

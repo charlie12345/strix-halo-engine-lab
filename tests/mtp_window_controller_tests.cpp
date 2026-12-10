@@ -221,7 +221,8 @@ void external_block_width() {
             "burst: one B8 pass, then B16");
         expect(burst.tokens==8U+47U*16U && burst.rate()>1.5*code.rate(),"burst: 1 + 15 ids per cycle, above 1.5x the R8 rate");
         // The same route without a 16-row window drafts B16 as B8 (the route bound).
-        expect(code.stats.gear_rounds[2]>=46U && code.stats.gear_limited==0U,"burst: a route of 8 rows drafts B16 as B8");
+        expect(code.stats.gear_rounds[2]==0U && code.stats.gear_rounds[1]==48U && code.stats.gear_limited==0U,
+            "burst: a route of 8 rows counts its 7-id passes as B8");
         // A B16 text that turns hard falls back: B8 at once, B4 once the moving average is low.
         const auto turn=block_run({2U,4U,8U,16U},seeded,true,true,40U,
             [](std::size_t cycle,std::uint32_t proposed){return cycle<12U?proposed:std::uint32_t{cycle%3U==0U?1U:0U};});

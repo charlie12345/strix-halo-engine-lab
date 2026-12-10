@@ -6,7 +6,7 @@ route without it. All are off by default, admitted by FAST and TURBO only, and d
 (one `strix-decline/v1` record) on any other tier or route. EXACT and baseline runs keep their
 bits: nothing here is read on those paths. The [adaptive width](#adaptive-width-of-a-block-proposal)
 of a block drafter's cycles is a fourth piece with its own rule: it is on by default wherever a
-block drafter is bound and has an off switch.
+block drafter is bound and has an off switch. Its [pass carry](#pass-carry) is opt-in.
 
 | switch | values | default | tiers | needs |
 |---|---|---|---|---|
@@ -14,6 +14,7 @@ block drafter is bound and has an off switch.
 | `STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE` | `0`, `1` | `0` | diagnostic | the lookup bound |
 | `STRIX_MTP_BURST_DEPTH` | `0`, `1` | `0` | FAST, TURBO | `[drafter.policy.burst]` in the model specification |
 | `STRIX_BLOCK_DRAFTER_FILE` / `--block-drafter-file FILE` | a GGUF file | unset | FAST, TURBO | `[drafter.policy.block_contract]` in the model specification |
+| `STRIX_DFLASH_PASS_CARRY` | `0`, `1` | `0` | scheduling only | a bound block drafter with the adaptive width and `[drafter.policy.burst]` |
 
 `--print-effective-config` and `GET /v1/capabilities` report `mtp_paged_lookup`,
 `mtp_burst_depth` and `block_drafter_file` (requested, admitted, reason, identity); the effective
@@ -110,6 +111,37 @@ is on. Host fixtures: `tests/mtp_window_controller_tests.cpp` and
 windows of 4, 8 and 16 rows. The live Qwen verifier still admits 2/4/8-row owners; the fixtures
 do not establish native B16 support. Compiler, native token/logit/state identity and timing
 qualification of the new adaptive default remain pending.
+
+### Pass carry
+
+`STRIX_DFLASH_PASS_CARRY` (flag, default `0`; `block-pass-carry-v1`) separates the two bounds of a
+block cycle: the gear bounds the ids of one drafter pass, the route bounds the ids of one verify
+window. With the switch on, a pass drafts the gear's ids even where the route's widest window is
+narrower, and the ids past the window wait.
+
+`BlockAdaptation::max_block` caps the verify window. Its separate `pass_max_block` caps a carried
+pass (zero inherits `max_block`); the resident binding bounds it by the checkpoint's native block
+and the model's burst policy, independently of the route's widest verify launch. A B16 round is
+counted only for a pass that drafts 15 ids; a B16 gear shortened to one R8 window counts as B8.
+
+- The waiting ids become the next cycle's candidates, with no drafter pass, only when the window
+  verified and accepted every id it was given and the target's own next id equals the id the pass
+  drafted at that row. They are then exactly what the pass proposed after the new pending id.
+- Any other outcome drops them and the next cycle drafts again: a rejected or unevaluated row,
+  another next id, a cycle of another source, a declined or abandoned cycle, a new sequence.
+- On a route whose widest window has 8 rows, one B16 pass (15 ids) serves two windows: 7 ids, the
+  matched next id, 7 ids. The verify launches are the route's own 2/4/8-row owners; no 16-row
+  verify launch exists and none is claimed.
+- The logistic width cut still prices one window. A plan that keeps the whole window leaves the
+  ids past it to the carry; a plan that shortens the window drops them.
+- It needs the adaptive width and `[drafter.policy.burst]`. `STRIX_DFLASH_WIDTH_ADAPT=0`, baseline
+  and an explicit `STRIX_MTP_BURST_DEPTH=0` keep every pass at one window.
+
+The `adaptive` object of `strix-dflash-speculation/v1` then carries `carry` (cycles served without
+a pass, their ids, passes whose waiting ids were dropped). Host fixtures in
+`tests/dflash_block_verify_tests.cpp` state the rule and assert token identity with a synthetic
+target on 4- and 8-row routes. The switch stays opt-in until a device receipt records the emitted
+ids equal to the route without it and a measured gain.
 
 ## Block drafter checkpoint contract
 

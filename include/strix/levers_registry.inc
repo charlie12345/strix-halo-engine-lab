@@ -140,6 +140,7 @@
 {"STRIX_DFLASH_CONTEXT_BF16", "flag", "off", "unclassified", "docs/models/inkling2-mini/README.md"},
 {"STRIX_DFLASH_EMBEDDED", "flag", "off", "unclassified", ""},
 {"STRIX_DFLASH_GRAPH_TRACE", "flag", "off", "diagnostic", ""},
+{"STRIX_DFLASH_PASS_CARRY", "flag", "off", "exact", "docs/engine/speculative/burst-depth-and-block-drafter-contract.md"},
 {"STRIX_DFLASH_PINNED_REPLY", "flag", "on", "unclassified", ""},
 {"STRIX_DFLASH_RAGGED_HEAD", "text", "site", "profile", "docs/engine/speculative/block-drafter-levers.md"},
 {"STRIX_DFLASH_ROW_WEIGHT_GRAPH", "flag", "on", "unclassified", ""},

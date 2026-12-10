@@ -262,6 +262,7 @@ struct Held {
     if (arm(o) == Arm::speculation && o.mtp.window_rows >= 2U)
         if (const auto policy = qwen::drafter::burst_depth_policy(model.name)) {
             b.width_planner = spec::dflash::burst_planner_config(*policy, proposal_route(o));
+            b.pass_max_block = policy->max_block;
             b.width_cut = decode_cli::mtp_burst_depth_admission(o, true) == spec::dflash::BurstDepthAdmission::on;
         }
     // The adaptive width of the speculation arm (STRIX_DFLASH_WIDTH_ADAPT, default on; the same switch as the window
@@ -270,8 +271,14 @@ struct Held {
     b.width_adapt = arm(o) == Arm::speculation && !o.baseline && mtp_external_width_adapt_default();
     // The block arm has already paid for its entire pass. Its own logistic width cut is automatic
     // with adaptation; an explicit burst control (including =0) still owns that decision.
-    if (b.width_adapt && b.width_planner && levers::raw("STRIX_MTP_BURST_DEPTH") == nullptr)
-        b.width_cut = true;
+    const char* const burst_control = levers::raw("STRIX_MTP_BURST_DEPTH");
+    if (b.width_adapt && b.width_planner && burst_control == nullptr) b.width_cut = true;
+    // Pass carry (STRIX_DFLASH_PASS_CARRY=1, opt-in): the B16 gear on a route whose widest verify window has 8 rows.
+    // One pass drafts the gear's 15 ids; the window verifies 7 and, when it accepts them all and the target's next
+    // id is the drafted one, the next window verifies the other 7 with no second pass. It needs the adaptive width
+    // and the gears; an explicit STRIX_MTP_BURST_DEPTH=0 keeps every pass at one window, as does baseline.
+    const bool burst_off = burst_control != nullptr && std::string_view(burst_control) == "0";
+    b.pass_carry = b.width_adapt && b.width_planner.has_value() && !burst_off && mtp_external_pass_carry_default();
     return b;
 }
 

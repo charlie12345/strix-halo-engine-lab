@@ -16,6 +16,10 @@ bool mtp_external_width_adapt_default() {
     static const bool on=envcfg::flag("STRIX_DFLASH_WIDTH_ADAPT",true,EnvFlagMatch::exact);
     return on;
 }
+bool mtp_external_pass_carry_default() {
+    static const bool on=envcfg::flag("STRIX_DFLASH_PASS_CARRY",false,EnvFlagMatch::exact);
+    return on;
+}
 void MtpWindowCostEstimate::add(double ms) {
     if(model_==Model::legacy) {
         constexpr double alpha=0.25;

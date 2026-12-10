@@ -140,6 +140,9 @@ SITE_TIERS = {
     # Same document: default-on width choice of an external block drafter's cycles (=0 off). Scheduling only: the
     # emitted ids are the target's on every tier.
     "STRIX_DFLASH_WIDTH_ADAPT": "exact",
+    # Same document: opt-in pass carry of an external block drafter (default off). A pass wider than the route's
+    # widest verify window keeps its remaining ids for the next cycle. Scheduling only, as above.
+    "STRIX_DFLASH_PASS_CARRY": "exact",
     "STRIX_BLOCK_DRAFTER_FILE": "fast",
     # Compares every device proposal of the paged lookup with the host statement (instrumentation).
     "STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE": "diagnostic",

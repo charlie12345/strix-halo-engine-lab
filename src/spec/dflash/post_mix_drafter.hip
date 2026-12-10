@@ -140,19 +140,22 @@ struct WidthStats {
 
 struct PostMixDrafter::Impl {
     // The adaptive width of the speculation arm: the model's gears on this route when the planner policy is bound.
-    [[nodiscard]] static BlockAdaptation adaptation_of(const PostMixDrafterBinding& b) {
+    [[nodiscard]] static BlockAdaptation adaptation_of(const PostMixDrafterBinding& b, const Config& config) {
         BlockAdaptation out;
         out.enabled = b.width_adapt;
         if (b.width_adapt && b.width_planner) {
             out.burst = b.width_planner->burst;
             out.max_block = b.width_planner->block;
+            out.carry = b.pass_carry;
+            if (out.carry)
+                out.pass_max_block = std::min(config.block, b.pass_max_block != 0U ? b.pass_max_block : config.block);
         }
         return out;
     }
     explicit Impl(const PostMixDrafterBinding& b)
         : config(admitted_config(b)), state(make_state(b, config)),
           drafter(PostMixTarget{state}, b.directory, b.tier, {}, 1U, 0U, 0U, lever_lookup(b)),
-          shadow(config.block - 1U), width_cut(b.width_cut), adaptation(adaptation_of(b)),
+          shadow(config.block - 1U), width_cut(b.width_cut), adaptation(adaptation_of(b, config)),
           head_name(b.head != nullptr ? std::string(b.head->identity())
                                       : std::string(post_mix_table_name(b.head_ggml_type)) + "-in-place") {}
 
@@ -224,7 +227,11 @@ void SpeculationOps::draft(std::uint32_t depth, std::vector<std::uint32_t>& out)
     ++self->width.planned;
     // At least one proposal: a round without one is left to the owner's drafts and costs the drafter its step.
     const auto keep = std::max<std::size_t>(1U, std::min<std::size_t>(plan.width.draft_count, out.size()));
-    if (keep >= out.size()) return;
+    // The plan prices one verify launch of the route, so it never keeps more than the route's widest window. A pass
+    // that drafted past that window (the pass carry of block_proposal.hpp) is cut only when the plan shortens the
+    // window itself; a plan that keeps the whole window leaves the ids past it to the controller.
+    const std::size_t window = planner.config().solo_verify_rows - 1U;
+    if (keep >= std::min(out.size(), std::max<std::size_t>(window, 1U))) return;
     ++self->width.would_cut;
     self->width.rows_cut += out.size() - keep;
     if (!self->width_cut) return;

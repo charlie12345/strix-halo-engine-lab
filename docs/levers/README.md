@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2063. Undocumented: 933. Unreferenced candidates: 197.
+Switches: 2064. Undocumented: 933. Unreferenced candidates: 197.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -365,6 +365,7 @@ Removal candidates, not proven dead.
 | `STRIX_DFLASH_CONTEXT_BF16` | flag | off | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_DFLASH_EMBEDDED` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_GRAPH_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
+| `STRIX_DFLASH_PASS_CARRY` | flag | off | exact | `docs/engine/speculative/burst-depth-and-block-drafter-contract.md` |
 | `STRIX_DFLASH_PINNED_REPLY` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_RAGGED_HEAD` | text | site | profile | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_ROW_WEIGHT_GRAPH` | flag | on | unclassified | **UNDOCUMENTED** |

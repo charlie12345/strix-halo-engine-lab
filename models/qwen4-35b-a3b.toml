@@ -191,20 +191,19 @@ cost_shape = [1.0, 0.12, 0.004, 0.25, 0.05]
 # Contract of a block drafter checkpoint for this target (strix/spec/dflash/block_drafter_contract.hpp,
 # block-drafter-gguf-contract-v1): one GGUF file with the drafter's config.json text under strix.dflash.config and the
 # drafter's tensors. --block-drafter-file FILE (STRIX_BLOCK_DRAFTER_FILE) checks a file against it at startup: a file that
-# differs is refused with every difference named. No block drafter checkpoint is published for this target at the
-# time of writing: the values follow the published DFlash 2 drafter of the Flash Next sibling (five layers, five
-# evenly spaced taps, block 8) on this target's 40 layers, and are the one place to change when a checkpoint ships
-# with other taps. The HIP decode route has no resident block drafter binding yet: an admitted file is reported and
-# declined by name (route-unbound) and the MTP drafter keeps running.
+# differs is refused with every difference named. The taps match the checkpoint declared above; the shortlist
+# geometry matches block_shortlist below. The resident HIP binding uses --dflash DIR with config.json and
+# model.safetensors, reads the checkpoint's capture layers and binds the shortlist policy in apps/qwen_dflash_binding.hpp.
+# --block-drafter-file validates the GGUF contract; it does not select the resident directory binding.
 [drafter.policy.block_contract]
 family = "dflash2"
 layers = 5
-tap_layers = [4, 12, 20, 28, 36]
+tap_layers = [19, 23, 27, 31, 35]
 tap_point = "adapter_plane"
 linear_storage = "q8_0"
 kv_storage = "f16"
 block_rows = [8, 16]
-shortlist_static_rows = 32768
+shortlist_static_rows = 98304
 shortlist_dynamic_rows = 4096
 shortlist_control = [248044, 248320]
 

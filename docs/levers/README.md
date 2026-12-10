@@ -7,13 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-<<<<<<< HEAD
-Switches: 2025. Undocumented: 948. Unreferenced candidates: 202.
-||||||| parent of 0c081451bc (paged levers: STRIX_PAGED_KV_MODE, sink / recent pages and STRIX_PAGED_TRIGRAM_LOOKUP, opt-in and tier gated)
-Switches: 1979. Undocumented: 954. Unreferenced candidates: 203.
-=======
-Switches: 1983. Undocumented: 954. Unreferenced candidates: 203.
->>>>>>> 0c081451bc (paged levers: STRIX_PAGED_KV_MODE, sink / recent pages and STRIX_PAGED_TRIGRAM_LOOKUP, opt-in and tier gated)
+Switches: 2029. Undocumented: 948. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).

@@ -2903,6 +2903,15 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-device-paged-lookup-tests)
     add_test(NAME strix-device-paged-lookup-tests COMMAND strix-device-paged-lookup-tests)
     set_tests_properties(strix-device-paged-lookup-tests PROPERTIES LABELS "cpu;spec;exactness")
+    # Engine binding of the paged KV pool and the paged trigram lookup (strix/paged_levers.hpp,
+    # strix/attn_core/paged_kv_engine_adapter.hpp, strix/spec/lookup/paged_lookup_engine_adapter.hpp): switches and tier
+    # gates, slot lifecycle, lane retirement, and the end-to-end scenario for every bound mode with the lookup on and off.
+    add_executable(strix-paged-engine-binding-tests tests/paged_engine_binding_tests.cpp)
+    target_include_directories(strix-paged-engine-binding-tests PRIVATE include src tests)
+    target_compile_features(strix-paged-engine-binding-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-paged-engine-binding-tests)
+    add_test(NAME strix-paged-engine-binding-tests COMMAND strix-paged-engine-binding-tests)
+    set_tests_properties(strix-paged-engine-binding-tests PROPERTIES LABELS "cpu;session;spec;exactness")
     add_executable(strix-spec-device-window-accept-tests tests/spec_device_window_accept_tests.cpp)
     target_include_directories(strix-spec-device-window-accept-tests PRIVATE include)
     target_compile_features(strix-spec-device-window-accept-tests PRIVATE cxx_std_20)
@@ -5637,12 +5646,14 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         # (src/spec/lookup/device_paged_lookup_hip.hpp) against their host references, byte for byte. Off until their first device build is recorded (-DSTRIX_BUILD_PAGED_KV_LOOKUP_FIXTURES=ON); exit 77 = no device.
         option(STRIX_BUILD_PAGED_KV_LOOKUP_FIXTURES "Build the paged KV / paged lookup HIP device fixtures" OFF)
         if(STRIX_BUILD_PAGED_KV_LOOKUP_FIXTURES)
-            foreach(fixture hip-paged-kv-block-tiled hip-paged-kv-hybrid hip-device-paged-lookup)
+            # hip-paged-engine-binding: the engine binding scenario (tests/attn_core/paged_engine_binding_scenario.hpp)
+            # with every piece of page work and every lookup round repeated on the device.
+            foreach(fixture hip-paged-kv-block-tiled hip-paged-kv-hybrid hip-device-paged-lookup hip-paged-engine-binding)
                 string(REPLACE "-" "_" fixture_source "${fixture}")
                 add_executable(strix-${fixture}-tests tests/${fixture_source}_tests.hip)
                 set_target_properties(strix-${fixture}-tests PROPERTIES
                     HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-                target_include_directories(strix-${fixture}-tests PRIVATE include src "${STRIX_HIP_INCLUDE_DIR}")
+                target_include_directories(strix-${fixture}-tests PRIVATE include src tests "${STRIX_HIP_INCLUDE_DIR}")
                 target_compile_options(strix-${fixture}-tests PRIVATE
                     -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
                 target_link_libraries(strix-${fixture}-tests PRIVATE "${STRIX_HIP_RUNTIME_LIBRARY}")

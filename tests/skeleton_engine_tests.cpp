@@ -209,6 +209,35 @@ void multi_device_parity() {
         if (result) std::cerr << error.str();
         CHECK(result == 0);
         CHECK((seen == std::vector<std::string>{"--devices", "devices.toml"}));
+        // strix-serve --vision FILE: the in-process family receives the engine option once, after its own arguments,
+        // from the command line and from --serve-config alike.
+        const auto serve_with = [&](std::vector<std::string> extra, std::string* refusal = nullptr) {
+            std::vector<std::string> line{"serve", "--registry-root", dir.string(), "--model", "fixture"};
+            line.insert(line.end(), extra.begin(), extra.end());
+            std::vector<char*> raw;
+            for (auto& a : line) raw.push_back(a.data());
+            std::ostringstream o, e;
+            seen.clear();
+            const int code = sv::run(static_cast<int>(raw.size()), raw.data(), family, o, e);
+            if (refusal) *refusal = e.str();
+            return code;
+        };
+        CHECK(serve_with({"--vision", "mmproj.gguf"}) == 0);
+        CHECK((seen == std::vector<std::string>{"--vision", "mmproj.gguf"}));
+        CHECK(serve_with({"--vision", "mmproj.gguf", "--devices", "devices.toml"}) == 0);
+        CHECK((seen == std::vector<std::string>{"--devices", "devices.toml", "--vision", "mmproj.gguf"}));
+        CHECK(serve_with({"--", "--vision", "engine.gguf"}) == 0);   // the engine's own spelling still passes through
+        CHECK((seen == std::vector<std::string>{"--vision", "engine.gguf"}));
+        std::string refusal;
+        CHECK(serve_with({"--vision", "a.gguf", "--", "--vision", "b.gguf"}, &refusal) == 2);
+        CHECK(seen.empty() && refusal.find("duplicate --vision") != std::string::npos);
+        const auto vision_config = dir / "vision.toml";
+        std::ofstream(vision_config) << "vision = \"cfg-mmproj.gguf\"\n";
+#if !defined(_WIN32)
+        ::chmod(vision_config.c_str(), 0600);
+#endif
+        CHECK(serve_with({"--serve-config", vision_config.string()}) == 0);
+        CHECK(seen.size() == 2U && seen[0] == "--vision" && seen[1].ends_with("cfg-mmproj.gguf"));
         // This process serves one worker: --device-count 2 resolves the model's replica default, which only
         // strix-router executes, so the launch is refused before the family sees it (inspection above reports it).
         seen.clear();
@@ -281,6 +310,24 @@ void native_handoff() {
     CHECK(handed && !handed->pair && handed->loop == "off" && handed->loop_exit == "off");
     CHECK(invoke({"--native-profile", "--native-profile"}, handed, error) == 2);
     CHECK(!handed && error.find("duplicate --native-profile") != std::string::npos);
+    // --vision FILE is a shell option: the handoff carries it as its own field (the backend launcher appends the
+    // engine option once), never as a family argument; a second one, a missing value and a pair router refuse it.
+    CHECK(invoke({"--vision", "mmproj.gguf"}, handed, error) == 0);
+    CHECK(handed && handed->vision == "mmproj.gguf" && handed->asset == "w.gguf" && handed->args.empty());
+    CHECK(invoke({"--vision", "mmproj.gguf", "--", "--context", "4096"}, handed, error) == 0);
+    CHECK(handed && handed->vision == "mmproj.gguf" && (handed->args == std::vector<std::string>{"--context", "4096"}));
+    CHECK(invoke({}, handed, error) == 0);
+    CHECK(handed && handed->vision.empty());
+    CHECK(invoke({"--vision", "a.gguf", "--vision", "b.gguf"}, handed, error) == 2);
+    CHECK(!handed && error.find("duplicate --vision") != std::string::npos);
+    CHECK(invoke({"--vision", "a.gguf", "--", "--vision", "b.gguf"}, handed, error) == 2);
+    CHECK(!handed && error.find("duplicate --vision") != std::string::npos);
+    CHECK(invoke({"--vision"}, handed, error) == 2);
+    CHECK(!handed);
+    CHECK(invoke({"--vision", "--print-effective-config"}, handed, error) == 2);
+    CHECK(!handed && error.find("--vision requires the projector file") != std::string::npos);
+    CHECK(invoke({"--pair", "--replica", "a:8080", "--replica", "b:8080", "--vision", "mmproj.gguf"}, handed, error, false) == 2);
+    CHECK(!handed && error.find("--vision is a worker option") != std::string::npos);
     CHECK(invoke({"--pair", "--replica", "a:8080", "--replica", "b:8080",
                   "--profile", "exact", "--print-effective-config"}, handed, error, false) == 0);
     CHECK(handed && handed->pair && handed->pair_replicas.size() == 2U &&

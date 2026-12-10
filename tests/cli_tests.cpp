@@ -81,6 +81,12 @@ void parsing() {
     require(pair.pair && pair.pair_replicas == std::vector<std::string>{"first:8080", "second:8080"} &&
             pair.profile == strix::profile::Name::standard && pair.print_effective_config, "pair serving arguments");
     refuses([] { (void)parse({"run", "fixture-qwen", "--pair"}); }, "unexpected");
+    require(parse({"serve", "fixture-qwen", "--vision", "mmproj.gguf"}).vision == "mmproj.gguf" &&
+            parse({"run", "fixture-qwen", "--vision", "mmproj.gguf"}).vision == "mmproj.gguf" &&
+            parse({"serve", "fixture-qwen"}).vision.empty(), "--vision is a launch option");
+    refuses([] { (void)parse({"serve", "fixture-qwen", "--vision"}); }, "requires a value");
+    refuses([] { (void)parse({"serve", "fixture-qwen", "--vision", "a.gguf", "--vision", "b.gguf"}); }, "unexpected");
+    refuses([] { (void)parse({"inspect", "fixture-qwen", "--vision", "a.gguf"}); }, "unexpected");
     refuses([] { (void)parse({"serve", "fixture-qwen", "--pair", "--pair"}); }, "unexpected");
     require(parse({"plan", "fixture-qwen", "--context", "2048", "--json"}).context == 2048, "context");
     refuses([] { (void)parse({"plan", "fixture-qwen", "--context", "2048"}); }, "--json");
@@ -216,6 +222,17 @@ void launch(const fs::path& data, const ExecutableExists& exists) {
     unknown.hip_archs.clear();
     refuses([&] { (void)resolve(request, entries, cross_arch, unknown, bin, exists); },
             "no support matrix row for qwen/hip/linux/cli-generate");
+    // --vision FILE reaches the engine as its own option, once, after the engine operands, for run and serve.
+    const auto vision_run = resolve_args({"run", "assets/fixture-qwen.gguf", "--vision", "mmproj.gguf", "--dry-run", "--", "1"});
+    require(vision_run.args == std::vector<std::string>{"assets/fixture-qwen.gguf", "1", "--vision", "mmproj.gguf"},
+            "--vision reaches the run engine");
+    const auto vision_serve = resolve_args({"serve", "assets/fixture-qwen.gguf", "--vision", "mmproj.gguf", "--dry-run"});
+    require(std::count(vision_serve.args.begin(), vision_serve.args.end(), "--vision") == 1 &&
+            std::find(vision_serve.args.begin(), vision_serve.args.end(), "mmproj.gguf") ==
+                std::find(vision_serve.args.begin(), vision_serve.args.end(), "--vision") + 1,
+            "--vision reaches the serve engine");
+    refuses([&] { (void)resolve_args({"serve", "assets/fixture-qwen.gguf", "--vision", "a.gguf", "--dry-run", "--", "--vision", "b.gguf"}); },
+            "duplicate --vision");
     const auto pair = resolve_args({"run", "fixture_pair", "--", "pair.gguf", "--rank", "1", "--transport", "usb4auto"});
     require(pair.executable.stem() == "strix-deepseek41-serve" && pair.args[0] == "pair.gguf", "pair production route");
     const auto follower = resolve_args({"serve", "fixture_pair", "--", "pair.gguf", "--rank", "1", "--transport", "usb4auto"});

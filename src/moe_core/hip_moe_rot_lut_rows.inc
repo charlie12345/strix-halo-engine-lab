@@ -1,28 +1,38 @@
 // Shared MoE core: the rot-lut weight-operand trait of the exact window union (hip_moe_exact_rows.inc). A step of a
 // layer whose gate, up and down banks are a bound rot-lut pack (strix/hip_rot_lut_binding.hpp) runs on the union's own
-// plan words (touched list, offsets, pair lists, Summary, status): the plan, the activation and the commit are the
-// family's kernels, and only the weight operand differs.
-//   rot_lut_rows_stage_hidden_kernel  A8 input stage of the step's rows (the pack_a8 block step), once per step;
-//   rot_lut_rows_project_kernel       gate or up of every (row, slot) pair, grouped by touched expert;
-//   rot_lut_rows_stage_slots_kernel   A8 input stage of every pair's activation row;
-//   rot_lut_rows_down_kernel          down of every pair grouped by touched expert, then each row's slot-ordered sum.
-// Single read. A wave owns one output row of one touched expert. It walks that matrix row once per pass of at most
-// kRotLutRowsPass pairs: every tile is decoded once (core::rot_lut_bound::decode_tile) and applied to all the pairs of
-// the pass. Gate and up keep the running sum of pair j in lane j (a register; a pair's row and sum reach the other
-// lanes by a lane permute, no memory); down keeps the pair sums of its row band in LDS words that only lane 0 reads
-// and writes. An expert with at most kRotLutRowsPass pairs (every expert of a step of up to kRotLutRowsPass rows
-// with distinct routes per row) is read exactly once per step and matrix by gate and up, and every touched expert
-// once per row band by down; there is no launch per expert and no walk per pair.
+// plan words (touched list, offsets, pair lists, Summary, status); only the weight operand differs.
+//   rot_lut_rows_stage_hidden_kernel    A8 input stage of the step's rows (the pack_a8 block step), once per step;
+//   rot_lut_rows_glu_kernel             gate, up and the family's activation of every (row, slot) pair, grouped by
+//                                       touched expert: one read of the activation words for both matrices;
+//   rot_lut_rows_stage_slots_kernel     A8 input stage of every pair's activation row;
+//   rot_lut_rows_down_by_expert_kernel  down of every pair, one block per (64 outputs, touched expert): every touched
+//                                       expert is read once per step whatever the row count, no LDS;
+//   rot_lut_rows_accum_commit_kernel    each row's slot-ordered sum of its pairs' down rows and its BF16 commit.
+// The schedule before it stays as the off arm of STRIX_ROT_LUT_ROWS_FUSED (same bits): rot_lut_rows_project_kernel
+// (gate or up alone, the family's activation kernel after both), rot_lut_rows_down_kernel (the touched experts walked
+// inside every block of a row band, pair sums in LDS) and the family's commit kernel.
+// Single read. A wave owns output rows of one touched expert. It walks a matrix row once per pass of at most
+// kRotLutRowsPass pairs: every tile is decoded once and applied to all the pairs of the pass
+// (rot_lut_rows_tile_step). Lane j keeps the running sum of pair j (a register; a pair's row and sum reach the other
+// lanes by a lane permute, no memory). An expert with one pair (most touched experts of a window or a small cohort)
+// runs the per-token chain itself: every lane works on that pair, no permute and no repeated work.
+// Loads ahead. The storage words of the next tiles (kb::load_tile) are issued before the first of them is decoded,
+// so a wave keeps several weight loads in flight; the tiles are then applied in order (same bits).
 // One identity. Each (pair, output) element is the lane schedule of core::rot_lut_bound::routed_valu on the same
-// staged row: tile_dot per tile, fold_tile from +0 in ascending tile order. The value of a row does not depend on the
-// step, the pass or the lane group it ran in, so the plain step, a window and a cohort agree bit for bit.
-// Lane groups. Inside a pass the pairs run in groups of a constant Lane (unrolled); a group position past the pass
-// reads the group's first pair again and stores nothing, so no loop bound of the unrolled body depends on the data.
+// staged row: tile_dot per tile, fold_tile from +0 in ascending tile order; the activation is kb::routed_glu and the
+// accumulation kb::routed_accumulate_step, the statements of the plain step, neither contracted. The value of a row
+// does not depend on the step, the pass or the lane group it ran in, so the plain step, a window and a cohort agree
+// bit for bit.
+// Lane groups. Inside a pass the pairs run in whole groups of a constant Lane (unrolled), then one by one (fused
+// kernels); the kernels of the off arm repeat the group's first pair at a position past the pass and store nothing.
 // Textual fragment included inside the launcher's namespace after hip_moe_exact_rows.inc; the including file provides
-// the Addr forms, q51_known_rows::Summary and core/lowprec_hip/rot_lut_bound_kernels.hpp. Model launchers only bind
-// and launch.
+// the Addr forms, q51_known_rows::Summary, store_activation and core/lowprec_hip/rot_lut_bound_kernels.hpp. Model
+// launchers only bind and launch.
 inline constexpr std::uint32_t kRotLutRowsPass = 32U;  // pairs of one walk of a matrix row (one per lane)
 inline constexpr std::uint32_t kRotLutRowsLane = 4U;   // pairs of one unrolled group
+inline constexpr std::uint32_t kRotLutRowsAhead = 2U;  // gate / up: tiles of each matrix loaded ahead (four loads in flight)
+inline constexpr std::uint32_t kRotLutRowsDownOutputs = 8U;  // down: output rows of one wave (64 outputs per block)
+inline constexpr std::uint32_t kRotLutRowsDownAhead = 4U;    // down: tiles loaded ahead (two rows of a 512-wide bank)
 
 // A bank on the device: experts x outputs rows of `width` columns, each expert with its own level table.
 struct RotLutRowsBank {
@@ -59,6 +69,232 @@ __global__ __launch_bounds__(32) void rot_lut_rows_stage_slots_kernel(Addr<const
         codes + static_cast<std::size_t>(p) * (width / 8U), scales + static_cast<std::size_t>(p) * (width / weight::rot_lut::kTile));
 }
 
+// One decoded tile of each of the N matrices of the wave's expert (gate and up, or down) against the pairs of a pass.
+// Lane j holds the staged input row of pair j of the pass in `input_row` and its N running sums in `sum`; with one
+// pair every lane holds that pair. Each sum advances by fold_tile(tile_dot(tile, row's words), ...): the statement
+// of routed_valu. The activation words and scale of a pair are read once for the N matrices.
+template <unsigned N, unsigned Lane>
+__device__ __forceinline__ void rot_lut_rows_tile_step(const core::rot_lut_bound::DecodedTile (&tile)[N],
+    const float (&row_scale)[N], RotLutRowsInput input, std::uint32_t code_stride, std::uint32_t blocks, std::uint32_t block,
+    std::uint32_t lane, std::uint32_t count, std::uint32_t input_row, float (&sum)[N]) {
+    namespace fmt = weight::rot_lut;
+    namespace kb = core::rot_lut_bound;
+    static_assert(N != 0U && Lane != 0U);
+    if (count == 1U) {  // the per-token chain: no permute, every lane on the one pair
+        const std::size_t r = input_row;
+        const core::iu4r_a8::ActivationWords a = input.codes[r * code_stride + block * 32U + lane];
+        const float scale = input.scales[r * blocks + block];
+#pragma unroll
+        for (unsigned n = 0; n < N; ++n) sum[n] = fmt::fold_tile(kb::tile_dot(tile[n], a), row_scale[n], scale, sum[n]);
+        return;
+    }
+    std::uint32_t base = 0;
+    for (; base + Lane <= count; base += Lane) {
+        float next[Lane][N];
+#pragma unroll
+        for (unsigned l = 0; l < Lane; ++l) {
+            const int owner = static_cast<int>(base + l);
+            const std::size_t r = static_cast<std::uint32_t>(__shfl(static_cast<int>(input_row), owner, 32));
+            const core::iu4r_a8::ActivationWords a = input.codes[r * code_stride + block * 32U + lane];
+            const float scale = input.scales[r * blocks + block];
+#pragma unroll
+            for (unsigned n = 0; n < N; ++n)
+                next[l][n] = fmt::fold_tile(kb::tile_dot(tile[n], a), row_scale[n], scale, __shfl(sum[n], owner, 32));
+        }
+#pragma unroll
+        for (unsigned l = 0; l < Lane; ++l) {
+#pragma unroll
+            for (unsigned n = 0; n < N; ++n)
+                if (lane == base + l) sum[n] = next[l][n];
+        }
+    }
+    for (; base < count; ++base) {
+        const int owner = static_cast<int>(base);
+        const std::size_t r = static_cast<std::uint32_t>(__shfl(static_cast<int>(input_row), owner, 32));
+        const core::iu4r_a8::ActivationWords a = input.codes[r * code_stride + block * 32U + lane];
+        const float scale = input.scales[r * blocks + block];
+#pragma unroll
+        for (unsigned n = 0; n < N; ++n) {
+            const float next = fmt::fold_tile(kb::tile_dot(tile[n], a), row_scale[n], scale, __shfl(sum[n], owner, 32));
+            if (lane == base) sum[n] = next;
+        }
+    }
+}
+
+// f(0), f(1), .., f(Count - 1), each call with a constant argument: the group of loads issued ahead. Written without
+// a loop so that the arrays the calls fill are indexed by constants from the start and stay registers (an unrolled
+// loop is unrolled after the arrays were given memory: the device compiler then keeps them in LDS).
+template <unsigned Count, class F, unsigned C = 0U>
+__device__ __forceinline__ void rot_lut_rows_each(const F& f) {
+    if constexpr (C < Count) {
+        f(C);
+        rot_lut_rows_each<Count, F, C + 1U>(f);
+    }
+}
+// The group of values loaded ahead moves up one place: the tile step always takes element 0, so it exists once in
+// the kernel instead of once per position of the group, and no element is ever addressed by a variable index.
+template <class T, unsigned Ahead>
+__device__ __forceinline__ void rot_lut_rows_ahead_next(T (&group)[Ahead]) {
+    static_assert(Ahead != 0U && Ahead <= 4U);
+    if constexpr (Ahead > 1U) group[0] = group[1];
+    if constexpr (Ahead > 2U) group[1] = group[2];
+    if constexpr (Ahead > 3U) group[2] = group[3];
+}
+
+// Gate, up and the family's activation of the step's pairs in one launch. Grid ((outputs + 7) / 8, touched experts
+// upper bound); wave w of block x owns output 8 x + w of touched expert y in both matrices. `input` holds the step's
+// staged rows (row index = cohort row). Pair p stores, at slots.at(row, slot), the activation of its (gate, up) at
+// [output] and its up at [outputs + output]: the bytes rot_lut_rows_project_kernel(gate), (up) and the family's
+// activation kernel leave there, and the bytes of the plain step's routed_glu_valu.
+template <unsigned GateBits, unsigned UpBits, template <class> class Addr, unsigned Lane = kRotLutRowsLane,
+    unsigned Ahead = kRotLutRowsAhead>
+__global__ __launch_bounds__(256) void rot_lut_rows_glu_kernel(RotLutRowsBank gate, RotLutRowsBank up, RotLutRowsInput input,
+    std::uint32_t width, std::uint32_t outputs, std::uint32_t top_k, const std::uint32_t* touched_list,
+    const q51_known_rows::Summary* summary, const std::uint32_t* offsets, const std::uint32_t* pairs, Addr<float> slots,
+    const std::uint32_t* status) {
+    namespace fmt = weight::rot_lut;
+    namespace kb = core::rot_lut_bound;
+    using SG = fmt::Storage<GateBits>;
+    using SU = fmt::Storage<UpBits>;
+    static_assert(Ahead != 0U && kRotLutRowsPass == 32U);
+    if (*status != 0U || blockIdx.y >= summary->touched) return;
+    const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U, wave = static_cast<std::uint32_t>(threadIdx.x) / 32U;
+    const auto out = static_cast<std::uint32_t>(blockIdx.x) * 8U + wave;
+    if (out >= outputs) return;  // wave-uniform
+    const auto expert = touched_list[blockIdx.y];
+    fmt::DeviceTable<GateBits> gate_table;
+    fmt::DeviceTable<UpBits> up_table;
+    __builtin_memcpy(&gate_table, gate.tables + static_cast<std::size_t>(expert) * kb::kBoundTableWords, sizeof(gate_table));
+    __builtin_memcpy(&up_table, up.tables + static_cast<std::size_t>(expert) * kb::kBoundTableWords, sizeof(up_table));
+    const std::size_t matrix_row = static_cast<std::size_t>(expert) * outputs + out;
+    const std::uint8_t* gate_row = gate.tiles + matrix_row * SG::row_bytes(width);
+    const std::uint8_t* up_row = up.tiles + matrix_row * SU::row_bytes(width);
+    const float row_scale[2] = {gate.row_scale[matrix_row], up.row_scale[matrix_row]};
+    const std::uint32_t blocks = width / fmt::kTile, code_stride = width / 8U;
+    const auto begin = offsets[expert], end = offsets[expert + 1U];
+    for (auto first = begin; first < end; first += kRotLutRowsPass) {
+        const std::uint32_t count = end - first < kRotLutRowsPass ? end - first : kRotLutRowsPass;
+        // Lane j owns pair first + j of the pass: its row, its sums from +0 and its stores. A lane past the pass
+        // holds the first pair and stores nothing; with one pair every lane holds it.
+        const std::uint32_t pair = pairs[first + (lane < count ? lane : 0U)];
+        const std::uint32_t pair_row = pair / top_k;
+        float sum[2] = {0.0F, 0.0F};
+        for (std::uint32_t block = 0; block < blocks; block += Ahead) {
+            kb::TileWords<GateBits> gate_words[Ahead];
+            kb::TileWords<UpBits> up_words[Ahead];
+            rot_lut_rows_each<Ahead>([&](unsigned c) __attribute__((always_inline)) {
+                const std::size_t b = block + c < blocks ? block + c : blocks - 1U;  // past the row: its last tile again
+                gate_words[c] = kb::load_tile<GateBits>(gate_row + b * SG::tile_bytes, lane);
+                up_words[c] = kb::load_tile<UpBits>(up_row + b * SU::tile_bytes, lane);
+            });
+            __builtin_amdgcn_sched_barrier(0);  // every weight load of the group before the first decode
+#pragma nounroll
+            for (unsigned c = 0; c < Ahead && block + c < blocks; ++c) {
+                const kb::DecodedTile tile[2] = {kb::decode_tile<GateBits>(gate_words[0], lane, gate_table),
+                    kb::decode_tile<UpBits>(up_words[0], lane, up_table)};
+                rot_lut_rows_tile_step<2U, Lane>(tile, row_scale, input, code_stride, blocks, block + c, lane, count, pair_row, sum);
+                rot_lut_rows_ahead_next(gate_words);
+                rot_lut_rows_ahead_next(up_words);
+            }
+        }
+        if (lane < count) {
+            float* slot = slots.at(pair_row, pair - pair_row * top_k);
+            slot[out] = kb::routed_glu(sum[0], sum[1]);
+            slot[outputs + out] = sum[1];
+        }
+    }
+}
+
+// Down of the step's pairs, one block per (8 x Outputs outputs, touched expert). Grid
+// ((outputs + 8 Outputs - 1) / (8 Outputs), touched experts upper bound): wave w of block x owns the Outputs output
+// rows 8 Outputs x + w + 8 o of touched expert y, so the eight waves of a block read eight neighbouring matrix rows at
+// a time and every touched expert's bank is read exactly once per step. `input` holds the staged activation rows (row
+// index = pair). The wave walks its rows as one sequence of tiles, Ahead tiles loaded before the first is decoded; a
+// pair's sum starts from +0 at the first tile of each row and is stored at the last, at pair_down[pair * outputs +
+// output]. Every (pair, output) is written by exactly one wave (a pair belongs to one expert); no LDS.
+template <unsigned Bits, unsigned Lane = kRotLutRowsLane, unsigned Outputs = kRotLutRowsDownOutputs,
+    unsigned Ahead = kRotLutRowsDownAhead>
+__global__ __launch_bounds__(256) void rot_lut_rows_down_by_expert_kernel(RotLutRowsBank bank, RotLutRowsInput input,
+    std::uint32_t width, std::uint32_t outputs, const std::uint32_t* touched_list, const q51_known_rows::Summary* summary,
+    const std::uint32_t* offsets, const std::uint32_t* pairs, float* pair_down, const std::uint32_t* status) {
+    namespace fmt = weight::rot_lut;
+    namespace kb = core::rot_lut_bound;
+    using S = fmt::Storage<Bits>;
+    static_assert(Outputs != 0U && Ahead != 0U && kRotLutRowsPass == 32U);
+    if (*status != 0U || blockIdx.y >= summary->touched) return;
+    const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U, wave = static_cast<std::uint32_t>(threadIdx.x) / 32U;
+    const auto first_out = static_cast<std::uint32_t>(blockIdx.x) * (8U * Outputs) + wave;
+    if (first_out >= outputs) return;  // wave-uniform
+    const std::uint32_t left = (outputs - first_out + 7U) / 8U, rows = left < Outputs ? left : Outputs;
+    const auto expert = touched_list[blockIdx.y];
+    fmt::DeviceTable<Bits> table;
+    __builtin_memcpy(&table, bank.tables + static_cast<std::size_t>(expert) * kb::kBoundTableWords, sizeof(table));
+    const std::size_t matrix_row = static_cast<std::size_t>(expert) * outputs + first_out;
+    const std::uint8_t* row = bank.tiles + matrix_row * S::row_bytes(width);
+    const std::size_t row_step = 8U * static_cast<std::size_t>(S::row_bytes(width));
+    const float* row_scale = bank.row_scale + matrix_row;
+    const std::uint32_t blocks = width / fmt::kTile, code_stride = width / 8U, tiles = rows * blocks;
+    const auto begin = offsets[expert], end = offsets[expert + 1U];
+    for (auto first = begin; first < end; first += kRotLutRowsPass) {
+        const std::uint32_t count = end - first < kRotLutRowsPass ? end - first : kRotLutRowsPass;
+        const std::uint32_t pair = pairs[first + (lane < count ? lane : 0U)];  // lane j: pair first + j (see the glu kernel)
+        float sum[1] = {0.0F};
+        std::uint32_t load_row = 0, load_block = 0, apply_row = 0, apply_block = 0;
+        for (std::uint32_t tile0 = 0; tile0 < tiles; tile0 += Ahead) {
+            kb::TileWords<Bits> words[Ahead];
+            float scale[Ahead];
+            rot_lut_rows_each<Ahead>([&](unsigned c) __attribute__((always_inline)) {
+                // A position past the last tile reads the last tile again. The cursor advances by selects: a branch
+                // between two loads would make the wave wait for the first before it issues the second.
+                words[c] = kb::load_tile<Bits>(row + load_row * row_step + static_cast<std::size_t>(load_block) * S::tile_bytes, lane);
+                scale[c] = row_scale[8U * load_row];
+                const bool more = tile0 + c + 1U < tiles, wrap = more && load_block + 1U == blocks;
+                load_block = wrap ? 0U : load_block + (more ? 1U : 0U);
+                load_row += wrap ? 1U : 0U;
+            });
+            __builtin_amdgcn_sched_barrier(0);  // every weight load of the group before the first decode
+#pragma nounroll
+            for (unsigned c = 0; c < Ahead && tile0 + c < tiles; ++c) {
+                if (apply_block == 0U) sum[0] = 0.0F;
+                const kb::DecodedTile tile[1] = {kb::decode_tile<Bits>(words[0], lane, table)};
+                const float tile_scale[1] = {scale[0]};
+                rot_lut_rows_tile_step<1U, Lane>(tile, tile_scale, input, code_stride, blocks, apply_block, lane, count, pair, sum);
+                if (++apply_block == blocks) {
+                    if (lane < count) pair_down[static_cast<std::size_t>(pair) * outputs + first_out + 8U * apply_row] = sum[0];
+                    apply_block = 0U;
+                    ++apply_row;
+                }
+                rot_lut_rows_ahead_next(words);
+                rot_lut_rows_ahead_next(scale);
+            }
+        }
+    }
+}
+
+// Each row's routed output from its pairs' down rows, and its commit. Grid ((outputs + 255) / 256, rows of the
+// step): the chain current = routed_accumulate_step(current, down_s, w_s) over the row's slots in slot order from +0
+// (the family's accumulation, the statement of the plain step's routed_accumulate), stored once in the accumulation
+// row and once as BF16 (the family's commit; a row from `active` on is left out of the union and commits zero).
+template <template <class> class Addr>
+__global__ __launch_bounds__(256) void rot_lut_rows_accum_commit_kernel(const float* pair_down, Addr<const float> route_weights,
+    std::uint32_t top_k, std::uint32_t outputs, std::uint32_t active, Addr<float> accumulation, Addr<std::uint16_t> output,
+    const std::uint32_t* status) {
+    namespace kb = core::rot_lut_bound;
+    if (*status != 0U) return;
+    const auto index = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x, r = static_cast<std::uint32_t>(blockIdx.y);
+    if (index >= outputs) return;
+    float current = 0.0F;
+    if (r < active) {
+        const float* w = route_weights.at(r, 0U);
+        const float* down = pair_down + static_cast<std::size_t>(r) * top_k * outputs + index;
+        for (std::uint32_t s = 0; s < top_k; ++s)
+            current = kb::routed_accumulate_step(current, down[static_cast<std::size_t>(s) * outputs], w[s]);
+        accumulation.at(r, 0U)[index] = current;
+    }
+    store_activation(&output.at(r, 0U)[index], current);
+}
+
+// The schedule before the fused one (the off arm of STRIX_ROT_LUT_ROWS_FUSED), same bits.
 // Gate or up of the step's pairs. Grid ((outputs + 7) / 8, touched experts upper bound); wave w of block x owns output
 // 8 x + w of touched expert y. `input` holds the step's staged rows (row index = cohort row); pair p writes
 // slots.at(row, slot)[role_offset + output].
@@ -116,7 +352,8 @@ __global__ __launch_bounds__(256) void rot_lut_rows_project_kernel(RotLutRowsBan
 // top_k floats: wave w of block x owns output 8 x + w for the rows of band y. `input` holds the staged activation
 // rows (row index = pair). The pair sums wait in LDS (lane 0 owns them; a pair belongs to one expert, so its sum
 // starts from +0 at that expert's first tile); then each row's chain current = current + sum_s * w_s runs over its
-// slots in slot order from +0 and is stored once (the family's accumulation).
+// slots in slot order from +0 and is stored once (the family's accumulation, kb::routed_accumulate_step: a product
+// and a sum, not a fused multiply-add).
 template <unsigned Bits, template <class> class Addr, unsigned Lane = kRotLutRowsLane>
 __global__ __launch_bounds__(256) void rot_lut_rows_down_kernel(RotLutRowsBank bank, RotLutRowsInput input,
     Addr<const float> route_weights, std::uint32_t top_k, std::uint32_t width, std::uint32_t outputs,
@@ -173,7 +410,7 @@ __global__ __launch_bounds__(256) void rot_lut_rows_down_kernel(RotLutRowsBank b
         const float* w = route_weights.at(r, 0U);
         float current = 0.0F;
         for (std::uint32_t s = 0; s < top_k; ++s)
-            current = __fadd_rn(current, __fmul_rn(sums[(r - band_begin) * top_k + s], w[s]));
+            current = kb::routed_accumulate_step(current, sums[(r - band_begin) * top_k + s], w[s]);
         accumulation.at(r, 0U)[out] = current;
     }
 }

@@ -9,7 +9,9 @@
 //                       step writes its activated [gate | up] slots in one launch instead of three;
 //   decode_tile / tile_dot  the tile step of that schedule as device functions, for a family whose own kernel walks
 //                       a matrix row once for several input rows (moe_core/hip_moe_rot_lut_rows.inc);
-//   routed_accumulate   the weighted, slot-ordered sum of the routed down results;
+//   load_tile           the storage words of a tile, for a kernel that issues its loads ahead of the decode;
+//   routed_accumulate   the weighted, slot-ordered sum of the routed down results (routed_accumulate_step: one
+//                       uncontracted step of it, shared with the grouped trait);
 //   scatter_rows        a batched result written back to rows that are not consecutive in memory.
 // No model, no registry: strix/hip_rot_lut_binding.hpp (src/hip_rot_lut_binding.hip) launches them. Every kernel is a
 // template, so this header can sit in a translation unit beside the one that instantiates the evaluations.
@@ -74,6 +76,27 @@ template <unsigned Bits>
 __device__ __forceinline__ DecodedTile decode_tile(const std::uint8_t* tile, unsigned lane, const fmt::DeviceTable<Bits>& table) {
     return {fmt::decode_tile_word(tile, lane, table, LoadWord{}), LoadWord{}(tile + fmt::Storage<Bits>::tier_offset)};
 }
+// The storage words of one tile as a lane reads them, before any decode: a kernel that issues the loads of several
+// tiles ahead of their use (moe_core/hip_moe_rot_lut_rows.inc) keeps these and decodes each tile when it applies it.
+// decode_tile(load_tile(tile, lane), lane, table) is decode_tile(tile, lane, table): the same words through
+// fmt::decode8, the statement fmt::decode_tile_word evaluates.
+template <unsigned Bits>
+struct TileWords {
+    std::uint32_t low;    // the lane's eight low nibbles
+    std::uint32_t high;   // lut6: the word of the high plane that holds the lane's half-word (0 at 4 bits)
+    std::uint32_t tiers;
+};
+template <unsigned Bits>
+__device__ __forceinline__ TileWords<Bits> load_tile(const std::uint8_t* tile, unsigned lane) {
+    TileWords<Bits> w{LoadWord{}(tile + 4U * lane), 0U, LoadWord{}(tile + fmt::Storage<Bits>::tier_offset)};
+    if constexpr (Bits == 6U) w.high = LoadWord{}(tile + fmt::Lut6Storage::low_bytes + 4U * (lane / 2U));
+    return w;
+}
+template <unsigned Bits>
+__device__ __forceinline__ DecodedTile decode_tile(const TileWords<Bits>& w, unsigned lane, const fmt::DeviceTable<Bits>& table) {
+    if constexpr (Bits == 6U) return {fmt::decode8(w.low, (w.high >> (16U * (lane % 2U))) & 0xffffU, table), w.tiers};
+    else return {fmt::decode8(w.low, table), w.tiers};
+}
 // The tile sum of a decoded tile against the lane's activation words of one input row (every lane returns the sum):
 // two 4-byte integer dots, the K32 group sums by two exchanges, then the eight tier folds in ascending group order.
 // The single statement of the lane schedule's tile step for routed_valu and the grouped MoE trait.
@@ -126,9 +149,13 @@ __global__ __launch_bounds__(32) void routed_valu(RoutedArgs p) {
 }
 
 // The routed family's activation of one [gate | up] pair, (g / (1 + expf(-g))) * u: the expression of the MoE
-// launcher's routed_activation_value, evaluated in the same order with no contraction (the binding unit compiles with
-// -ffp-contract=off; the division and the product are single IEEE operations either way).
-__device__ __forceinline__ float routed_glu(float gate, float up) { return (gate / (1.0F + expf(-gate))) * up; }
+// launcher's routed_activation_value, evaluated in the same order with no contraction. The pragma states it for every
+// unit that includes this header: the binding unit compiles with -ffp-contract=off, the MoE launcher (the grouped
+// trait, moe_core/hip_moe_rot_lut_rows.inc) with the HIP default, which contracts.
+__device__ __forceinline__ float routed_glu(float gate, float up) {
+#pragma clang fp contract(off)
+    return (gate / (1.0F + expf(-gate))) * up;
+}
 
 struct RoutedGluArgs {
     const std::uint8_t* gate_tiles;          // experts x expert_rows rows (gate bank)
@@ -180,6 +207,16 @@ __global__ __launch_bounds__(32) void routed_glu_valu(RoutedGluArgs p) {
     }
 }
 
+// One step of the family's accumulation chain, current + down * weight: an IEEE product, then an IEEE sum. Never a
+// fused multiply-add, in any unit: a unit that contracts by default (the MoE launcher) would otherwise round the
+// product and the sum once where the plain step (routed_accumulate, compiled with -ffp-contract=off) rounds twice,
+// and a row would differ between its plain step and its grouped step in the last place.
+__device__ __forceinline__ float routed_accumulate_step(float current, float down, float weight) {
+#pragma clang fp contract(off)
+    const float product = down * weight;
+    return current + product;
+}
+
 // output[h] += down[s * width + h] * route_weights[s], slots in ascending order (the family's accumulation).
 template <unsigned Threads>
 __global__ __launch_bounds__(Threads) void routed_accumulate(const float* down, const float* route_weights, unsigned slots,
@@ -187,7 +224,8 @@ __global__ __launch_bounds__(Threads) void routed_accumulate(const float* down, 
     const unsigned h = blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= width) return;
     float current = output[h];
-    for (unsigned s = 0; s < slots; ++s) current = current + down[static_cast<std::size_t>(s) * width + h] * route_weights[s];
+    for (unsigned s = 0; s < slots; ++s)
+        current = routed_accumulate_step(current, down[static_cast<std::size_t>(s) * width + h], route_weights[s]);
     output[h] = current;
 }
 

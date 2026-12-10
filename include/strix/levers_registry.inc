@@ -1799,6 +1799,7 @@
 {"STRIX_RESIDUAL_BANK_BATCH", "flag", "on", "unclassified", "docs/optimizations.json"},
 {"STRIX_RESIDUAL_CONTROLLER_FUSED", "flag", "on", "unclassified", "docs/models/inkling2-mini/README.md"},
 {"STRIX_ROT_LUT_PACK", "text", "site", "fast", "docs/engine/family-multipliers.md"},
+{"STRIX_ROT_LUT_ROWS_FUSED", "flag", "on", "unclassified", "docs/engine/rot-lut-pack-binding.md"},
 {"STRIX_ROT_LUT_SOURCE", "text", "site", "unclassified", "docs/engine/rot-lut-pack-binding.md"},
 {"STRIX_ROUTER_CHUNK256", "flag", "off", "unclassified", ""},
 {"STRIX_ROUTER_LOADERS16", "flag", "off", "unclassified", ""},

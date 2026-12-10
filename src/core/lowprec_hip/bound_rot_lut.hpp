@@ -38,8 +38,15 @@ __global__ __launch_bounds__(256) void rot_lut_store_kernel(Site site, const flo
         if (s < site.segments.count && out >= site.segments.first[s]) m = s;
     const std::uint32_t first = site.segments.first[m], n = site.segments.first[m + 1U] - first;
     const float* v = values + static_cast<std::size_t>(Site::rows) * first + (out - first);
+    // Up to 8 rows are straight-line stores. A wider site (64 rows) keeps the loop: unrolled, its per-row store
+    // operands exceed the scalar registers and spill.
+    if constexpr (Site::rows <= 8U) {
 #pragma unroll
-    for (unsigned r = 0; r < Site::rows; ++r) site.store(out, r, v[static_cast<std::size_t>(r) * n]);
+        for (unsigned r = 0; r < Site::rows; ++r) site.store(out, r, v[static_cast<std::size_t>(r) * n]);
+    } else {
+#pragma unroll 1
+        for (unsigned r = 0; r < Site::rows; ++r) site.store(out, r, v[static_cast<std::size_t>(r) * n]);
+    }
 }
 
 // A site form the pack evaluation does not serve keeps its incumbent launch; when one of its segments is a bound

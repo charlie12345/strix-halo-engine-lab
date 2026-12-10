@@ -84,6 +84,7 @@ function(strix_link_qwen_serve)
         target_compile_options(strix_qwen_hip_decode PRIVATE
             "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/include/strix/hip_runtime_telemetry.hpp\"")
         strix_target_warnings(strix_qwen_hip_decode)
+        strix_heavy_compile_targets(strix_qwen_hip_decode)  # created after the deferred heavy list ran
         target_link_libraries(strix_qwen_serve_options PRIVATE strix_hip_runtime)
         target_link_libraries(strix-hip-decode-token PRIVATE strix_qwen_hip_decode)
         target_link_libraries(strix_session_shell PRIVATE strix_qwen_hip_decode)

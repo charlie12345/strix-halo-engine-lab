@@ -15,6 +15,7 @@ endif()
 
 project(strix_engine_lab VERSION 0.1.0 LANGUAGES CXX)
 include(cmake/StrixCompilerLauncher.cmake)
+include(cmake/StrixJobPools.cmake)
 include(cmake/StrixHostFp.cmake)
 cmake_language(DEFER CALL strix_host_reference_fp)
 include(cmake/StrixWeight.cmake)

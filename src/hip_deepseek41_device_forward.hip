@@ -1829,9 +1829,10 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
     // STRIX_DS41_QA_KV=1: q_a and kv in one launch over one A8 of the attention input, same bits.
     // QA_KV off by default since P15 (P13/P14: -0.15 to -0.2 ms at R1 without it, 0 at R6); =1 turns it on
     static const bool qa_kv_flag = strix::envcfg::flag("STRIX_DS41_QA_KV", false);
-    // STRIX_DS41_ATTN_A8=1: the attention combine writes the A8 of its output for o_a, and o_a the A8 of its output
-    // for o_b (in the product kernel when one block owns whole groups), same bits.
-    static const bool attn_a8 = strix::envcfg::flag("STRIX_DS41_ATTN_A8", false);
+    // STRIX_DS41_ATTN_A8 (default on; =0 or STRIX_DS41_BASELINE=1 off): the attention combine writes the A8 of its
+    // output for o_a, and o_a the A8 of its output for o_b (in the product kernel when one block owns whole groups),
+    // same bits.
+    static const bool attn_a8 = strix::envcfg::flag("STRIX_DS41_ATTN_A8", true);
     const bool fuse_hc = hc_site_flag && !hashing && !m.options.layer_timing;
     const bool fuse_qa_kv = qa_kv_flag && !hashing;
     // sub_low / sub_high (both or neither): the expansion reads (sub + sub_low) + sub_high, the canonical rank sum, where it

@@ -230,13 +230,16 @@ prefill CLI and the HTTP server enter the same admission: the server sends a fre
 text prompt run as one piece to it whatever its slot count. Pieces cut for prefix-cache
 snapshots, continuations, image rows, group passes and a server with a disk tier
 (prefix cache or session directory) keep the previous route. For a fresh text prompt
-already planned as one piece, the native server can defer optional agent checkpoints
-with `STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS=1` on both ranks. It defers capture
-only when both ranks admit the whole-prompt profile and the prompt has neither an
-observed shared prefix nor a declared stable prefix of at least one cache block.
-Explicit capture settings keep their checkpoints. Deferral skips that prompt's
-cache writes, trading cache population for first-request latency. It is off by
-default pending served qualification.
+already planned as one piece, the native server defers optional agent checkpoints by
+default. It defers capture only when both ranks admit the whole-prompt profile and the
+prompt has neither an observed shared prefix nor a declared stable prefix of at least one
+cache block. Explicit capture settings keep their checkpoints. Deferral skips that prompt's
+cache writes, trading cache population for first-request latency.
+`STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS=0` on both ranks (or `STRIX_DS41_BASELINE=1`)
+keeps the checkpoints; served qualification of the default is pending.
+The bitwise schedules `STRIX_DS41_ATTN_A8` (attention A8 hand-off in decode) and
+`STRIX_DS41_PREFILL_JOINT_LAYER` (joint routed-MoE pass of layers with at most 1,024 rows) are
+on by default with `=0` and the baseline as off switches; their pair identity run is pending.
 TURBO inherits admitted FAST. IU4 has no TURBO cell (measured slower). Explicit arithmetic switches still opt
 into experiments. Startup inspection reports D1 and R=512 pending because the prompt is
 unknown.

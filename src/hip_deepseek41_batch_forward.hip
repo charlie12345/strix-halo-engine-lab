@@ -766,12 +766,14 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     static const bool hc_site_flag = strix::envcfg::flag("STRIX_DS41_HC_SITE", true);
     // QA_KV is OFF in BatchForward: with it every request generated one repeated token in P12 (57328), while the
     // in-batch gate compared two wrong runs. Only STRIX_DS41_BATCH_QA_KV=1 enables it,
-    // for investigating the fix; DeviceForward keeps QA_KV on (gated against the CPU host forward).
+    // for investigating the fix; DeviceForward also keeps QA_KV off after P15 timing.
+    // The Q8 pair already excludes trellis KV sites below; that guard alone does not close the P12 finding.
     static const bool qa_kv_flag = strix::envcfg::flag("STRIX_DS41_BATCH_QA_KV", false);
     const bool fuse_hc = hc_site_flag && !m.options.layer_timing;
     const bool fuse_qa_kv = qa_kv_flag;
-    // STRIX_DS41_ATTN_A8=1: the attention combine writes o_a's input A8 and o_a's product kernel o_b's, same bits.
-    static const bool attn_a8 = strix::envcfg::flag("STRIX_DS41_ATTN_A8", false);
+    // STRIX_DS41_ATTN_A8 (default on; =0 or STRIX_DS41_BASELINE=1 off): the attention combine writes o_a's input A8
+    // and o_a's product kernel o_b's, same bits.
+    static const bool attn_a8 = strix::envcfg::flag("STRIX_DS41_ATTN_A8", true);
     // STRIX_DS41_BATCH_SEGMENTS (default on since P17.2, =0 off): the stateful attention kernels of every request segment
     // in one launch per kernel (enqueue_*_segments), each segment's blocks unchanged, same bits. The segment views below
     // hold one view per request of the configured step limit (8, or 16 with STRIX_DS41_BATCH_ROWS16=1); the device side

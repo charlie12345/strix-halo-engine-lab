@@ -414,6 +414,12 @@ std::span<const strix::profile::DefaultItem> default_items() {
         // 2026-11-14 DS41 prefill schedule (bitwise): one MoE window per pass, cap 8192 (ABAB -218 ms at 11,594, hashes equal)
         {"moe_pass_window", "STRIX_DS41_PREFILL_MOE_PASS_WINDOW", "", "0", ""},
         {"decode_xport", "STRIX_DS41_DECODE_XPORT", "", "0", ""},
+        // Bitwise schedules on by default: the attention A8 hand-off of the decode forwards (o_a / o_b inputs written by
+        // their producers) and the joint routed-MoE pass of layers with at most STRIX_DS41_PREFILL_JOINT_LAYER_ROWS rows.
+        {"attn_a8", "STRIX_DS41_ATTN_A8", "", "0", ""},
+        {"prefill_joint_layer", "STRIX_DS41_PREFILL_JOINT_LAYER", "", "0", ""},
+        // Served cold prompts: optional agent checkpoints deferred when the whole-prompt prefill is admitted.
+        {"defer_unshared_snapshots", "STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS", "", "0", ""},
     };
     return items;
 }

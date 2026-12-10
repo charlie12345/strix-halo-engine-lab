@@ -196,22 +196,26 @@ before promotion.
   Q5_1 down. The separately admitted A8 down uses the integer WMMA down
   body for Q5_1 or Q8_0. The switch leaves the weight and activation policy
   selection to the existing loader and profile resolver.
-- `STRIX_MOE_COHORT_UNION_CSR` (default on) joins the routed experts of a
+- `STRIX_MOE_COHORT_UNION_CSR=1` (default off) joins the routed experts of a
   4–32-row decode cohort round on the A8 gate/up, ordered Q5_1 down profile
   into one round union when the WMMA form above is off. The union runs the
   expert-grouped CSR body each chunk owner already runs, so every touched
   expert is read once per round instead of once per chunk, with the same
-  per-row arithmetic and the same token IDs. `0` restores per-chunk routed
-  experts. Blocks of the routed window without work (a batch past the live
-  count or a row group past its batch) return before the row status scan, so
-  the down grid's dead blocks no longer cost the union its gain.
-- `STRIX_MOE_WINDOW_SINGLE_READ` (default on) runs admitted 16- and 32-row
+  per-row arithmetic and the same token IDs. Blocks of the routed window
+  without work (a batch past the live count or a row group past its batch)
+  return before the row status scan on every route, switch on or off. The
+  union stays opt-in until its device identity and the served C8 timing are
+  recorded on the tree that serves; off runs per-chunk routed experts.
+- `STRIX_MOE_WINDOW_SINGLE_READ=1` (default off) runs admitted 16- and 32-row
   float routed windows with one block per CSR batch that reads its Q5_1 down
   slice once for every row group of the batch, and the matching gate/up
-  schedule. Per-row arithmetic and slot order are unchanged. `0` restores the
-  grid with one block per possible row group.
-- `STRIX_MOE_WINDOW_SINGLETON` (default off) lets a single-read batch of one
-  assignment, an expert routed by one row of the round, skip the staged copy:
+  schedule. Per-row arithmetic and slot order are unchanged. It stays opt-in
+  under the same two receipts; off runs the grid with one block per possible
+  row group.
+- `STRIX_MOE_WINDOW_SINGLETON` (default off; it acts only on single-read
+  windows, so it also needs `STRIX_MOE_WINDOW_SINGLE_READ=1`) lets a
+  single-read batch of one assignment, an expert routed by one row of the
+  round, skip the staged copy:
   each lane reads its operands from the row and the gate/up results stay in
   registers until the SiLU store, so the block has no shared-memory copy and
   no barrier. Operands, expressions and their order are the staged form's;

@@ -75,7 +75,9 @@ NATIVE_HEADERS = {
     "src/attn_core/select_mark_radix_hip.hpp",  # HIP radix selection body.
     "src/attn_core/paged_kv_block_tiled.hpp",  # __HIPCC__-guarded HIP append / gather / seal kernels of the block-tiled paged KV.
     "src/attn_core/paged_kv_hybrid.hpp",  # __HIPCC__-guarded HIP kernels and launches of the hybrid paged KV policy.
+    "src/attn_core/paged_kv_engine_exec.hpp",  # __HIPCC__-guarded HIP execution helpers of the paged KV engine binding.
     "src/xport/exchange_join_hip.hpp",  # HIP pack / join kernels and launchers of the wire-format exchange.
+    "src/xport/pair_exchange_adapter_hip.hpp",  # HIP device adapter of the pair wire-format exchange.
     "src/core/hc_prompt_wmma.hpp",  # HIP launch of the HC prompt WMMA coefficient narrowing.
     "src/attn_core/bf16_relative_bias_prefill.hpp",  # HIP body of the TURBO prefill attention.
     "src/attn_core/split_kv_window_decode.hpp",  # HIP body of the TURBO split-KV window drafter attention.

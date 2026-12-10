@@ -310,7 +310,8 @@ int default_variant(WeightFormat format, unsigned outputs, unsigned rows) {
 // the 16-output x 4-row shared decoded-weight tile (variant 17, see launch_shared) does as well. Issue schedule only:
 // same bytes (rows-linear device gate, 22,247 cases, the full-model exact-ab, and Nemotron 8K committed digest and
 // last logits with the shared tile on). The shared tile's step stays opt-in: on one binary it measured slower
-// (Nemotron EXACT 8K prefill 571 / 564 tok/s with it vs 611 / 608 without, gfx1151).
+// (Nemotron EXACT 8K prefill 571 / 564 tok/s with it vs 611 / 608 without, gfx1151). The values are matched exactly:
+// any other text (ALL, 2, a typo) selects the default, the 16-row tiles only.
 bool rows_vopd() {
     const auto* p = ::strix::levers::raw("STRIX_G4_ROWS_VOPD");
     return !p || std::string_view(p) != "0";
@@ -365,8 +366,9 @@ void launch_shared(LinearView w, const float* x, unsigned rows, float* out, Queu
             return;
         }
     }
-    // The 16-output x 4-row tile (variant 17, the wide Q6_K default) runs its step as the shared VOPD block with the
-    // decoded weights in the LDS role (2048-byte output stride): same chain per accumulator, issue schedule only.
+    // With STRIX_G4_ROWS_VOPD=all (opt-in, see rows_vopd_shared) the 16-output x 4-row tile (variant 17, the wide Q6_K
+    // default) runs its step as the shared VOPD block with the decoded weights in the LDS role (2048-byte output
+    // stride): same chain per accumulator, issue schedule only. Otherwise it keeps the compiler schedule below.
     if constexpr (O == 16U && RW == 4U && Format != WeightFormat::q8_0) {
         if (rows_vopd_shared()) {
             hipLaunchKernelGGL((shared_rows_kernel<Format, O, RW, false, true>), grid, dim3(256), 0,

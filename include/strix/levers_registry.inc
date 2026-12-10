@@ -582,7 +582,7 @@
 {"STRIX_G4_QUAD_TILE", "text", "site", "unclassified", ""},
 {"STRIX_G4_ROWS_GATE_SPLIT", "text", "site", "unclassified", "docs/measured-gains.es.md"},
 {"STRIX_G4_ROWS_TILE", "text", "site", "unclassified", ""},
-{"STRIX_G4_ROWS_VOPD", "text", "site", "unclassified", ""},
+{"STRIX_G4_ROWS_VOPD", "text", "site", "exact", "docs/measured-gains.es.md"},
 {"STRIX_G4_ROW_PREFETCH", "text", "site", "unclassified", ""},
 {"STRIX_G4_SEEDED_RSQRT", "text", "site", "unclassified", ""},
 {"STRIX_G4_SERVE_BATCH", "flag", "on", "profile", "docs/measured-gains.es.md"},

@@ -42,6 +42,9 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 SITE_TIERS = {
     # docs/engine/serving/serving.md: native EXACT R1 scratch is reused after completion.
     "STRIX_MTP_SERIAL_SCRATCH_POOL": "exact",
+    # docs/measured-gains.md (Nemotron: paired multiply-add issue in the exact rows tiles): issue schedule only, the
+    # same products and ascending additions per accumulator; rows-linear device gate and committed digests equal.
+    "STRIX_G4_ROWS_VOPD": "exact",
     # tests/hip_q8_rows_projection_tests.hip shared_down_short_k_fixture: the K=512 rows schedule equals the generic one.
     "STRIX_Q8_ROWS_SHORT_K": "exact",
     # docs/engine/prefill/index-score-wmma.md: the paired index-score schedule has the single schedule's bits.

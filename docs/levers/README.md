@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2019. Undocumented: 949. Unreferenced candidates: 202.
+Switches: 2019. Undocumented: 948. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -812,7 +812,7 @@ Removal candidates, not proven dead.
 | `STRIX_G4_QUAD_TILE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_ROWS_GATE_SPLIT` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_G4_ROWS_TILE` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_G4_ROWS_VOPD` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_G4_ROWS_VOPD` | text | site | exact | `docs/measured-gains.es.md` |
 | `STRIX_G4_ROW_PREFETCH` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SEEDED_RSQRT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SERVE_BATCH` | flag | on | profile | `docs/measured-gains.es.md` |

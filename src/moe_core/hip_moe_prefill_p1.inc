@@ -84,11 +84,11 @@ __device__ __forceinline__ void down_f16x_body(const unsigned char* weights,cons
 inline unsigned p1_pool_words(){return static_cast<unsigned>(prefill_pool_rows()*10U/64U+1024U);}
 // Largest batch bound the pool admits: ticket counter + done[0..batches] + the stats words.
 inline unsigned p1_max_batches(){return p1_pool_words()-2U-p1_stats_words;}
-inline unsigned* p1_counter_pool(bool setup = false) {
+STRIX_MOE_PREFILL_SHARED_STATE(inline unsigned* p1_counter_pool(bool setup = false) {
     static HipPrefillPool pool;
     return static_cast<unsigned*>(pool.get(static_cast<std::size_t>(p1_pool_words())*sizeof(unsigned),
         "P1 counters",setup,true));
-}
+})
 // STRIX_QPF2K_MOE_LAG (tests / measurement; 1..65535, default 6): the lag L in batches (>= the batch count: every gate/up
 // ticket before every down ticket; 65535: the strict control, see P1Args).
 inline unsigned p1_lag() {

@@ -15,18 +15,18 @@
 inline bool prefill_route_ctrl_requested() {
     return strix::prefill_moe_policy().route_ctrl;
 }
-inline int& prefill_tiers_override(){static int v=-1;return v;}
+STRIX_MOE_PREFILL_SHARED_STATE(inline int& prefill_tiers_override(){static int v=-1;return v;})
 inline int prefill_tiers() {
     if(prefill_route_ctrl_requested())return 0;
     const int env=strix::prefill_moe_policy().tiers;
     return prefill_tiers_override()<0?env:prefill_tiers_override();
 }
-inline int& prefill_tiers_flag(){static thread_local int v=0;return v;}
-inline int& prefill_down_lds_override(){static int v=-1;return v;}
-inline bool& prefill_down_lds_flag(){static thread_local bool v=false;return v;}
-inline const std::array<hipEvent_t,3>*& prefill_da16_events() {
+STRIX_MOE_PREFILL_SHARED_STATE(inline int& prefill_tiers_flag(){static thread_local int v=0;return v;})
+STRIX_MOE_PREFILL_SHARED_STATE(inline int& prefill_down_lds_override(){static int v=-1;return v;})
+STRIX_MOE_PREFILL_SHARED_STATE(inline bool& prefill_down_lds_flag(){static thread_local bool v=false;return v;})
+STRIX_MOE_PREFILL_SHARED_STATE(inline const std::array<hipEvent_t,3>*& prefill_da16_events() {
     static thread_local const std::array<hipEvent_t,3>* events=nullptr;return events;
-}
+})
 inline void prefill_da16_mark(unsigned index,hipStream_t stream) {
     if(const auto* events=prefill_da16_events())hip_check(hipEventRecord((*events)[index],stream),"DA16 timing event");
     if(const auto* events=prefill_test_events())hip_check(hipEventRecord(events[index],stream),"DA16 tile64 timing event");
@@ -52,13 +52,17 @@ template<auto Kernel> void prefill_tier_resources() {
     }();
     (void)once;
 }
-inline unsigned* prefill_tier_lists(bool setup=false) {
+STRIX_MOE_PREFILL_SHARED_STATE(inline unsigned* prefill_tier_lists(bool setup=false) {
     static HipPrefillPool pool;
     return static_cast<unsigned*>(pool.get(2ULL*(da16_counter_words()+1U)*sizeof(unsigned),"DA16 tier lists",setup));
-}
+})
 // list[0] is its length; list[1..] are ORIGINAL batch IDs. The grid is bounded
 // by the existing host-side batch bound; no device count readback is necessary.
-__global__ void build_prefill_tiers(PrefillRows view,unsigned* narrow,unsigned* full) {
+__global__ void build_prefill_tiers(PrefillRows view,unsigned* narrow,unsigned* full)
+#if !STRIX_KR_PART(4)
+;  // not a template: defined by the part that launches it (hip_moe_q4k_a8_known_rows.hip)
+#else
+{
     const auto& c=view.csr;
     if(c.summary[0]&~projection_nonfinite)return;
     for(unsigned b=blockIdx.x*blockDim.x+threadIdx.x;b<c.summary[2];b+=gridDim.x*blockDim.x) {
@@ -69,6 +73,7 @@ __global__ void build_prefill_tiers(PrefillRows view,unsigned* narrow,unsigned* 
         list[1U+atomicAdd(list,1U)]=b;
     }
 }
+#endif
 template<bool Q5K,unsigned Tune,bool Reuse>
 __global__ __launch_bounds__(F16Tile<Tune>::Threads) void project_quantized_prefill_da16_tier(const unsigned char* gate,const unsigned char* up,
     PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image,const unsigned* list) {

@@ -159,7 +159,9 @@ struct StreamLayout {
 
 }  // namespace strix::moe_core::grouped_iu4a4_csr
 
-#if defined(__HIPCC__)
+// A device TU that needs the host contract above only defines STRIX_GROUPED_IU4A4_CSR_CONTRACT_ONLY: the launchers below
+// and of core/iu4a4_dense.hpp are not templates, so every TU that sees them emits the kernels they name.
+#if defined(__HIPCC__) && !defined(STRIX_GROUPED_IU4A4_CSR_CONTRACT_ONLY)
 #include "core/iu4a4_dense.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"

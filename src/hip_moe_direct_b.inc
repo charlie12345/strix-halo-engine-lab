@@ -254,10 +254,15 @@ __device__ __forceinline__ void project_quantized_prefill_direct_b_body(const un
 // Concrete entries keep host registration independent of generic launchers.
 #define STRIX_DIRECT_B_ARGS const unsigned char* gate,const unsigned char* up,PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image
 #define STRIX_DIRECT_B_VALUES gate,up,view,hidden,outputs,a16,arrive,image
+#if STRIX_KR_PART(4)
 #define STRIX_DIRECT_B_ENTRY(Name,Tune,DA16) \
 __global__ __launch_bounds__(DirectBTile<Tune>::Threads,2) void Name(STRIX_DIRECT_B_ARGS) { \
     project_quantized_prefill_direct_b_body<Tune,DA16>(STRIX_DIRECT_B_VALUES); \
 }
+#else  // not templates: defined by the part that launches them (hip_moe_q4k_a8_known_rows.hip), declared for the others
+#define STRIX_DIRECT_B_ENTRY(Name,Tune,DA16) \
+__global__ __launch_bounds__(DirectBTile<Tune>::Threads,2) void Name(STRIX_DIRECT_B_ARGS);
+#endif
 STRIX_DIRECT_B_ENTRY(project_quantized_prefill_direct_b_80,80U,false)
 STRIX_DIRECT_B_ENTRY(project_quantized_prefill_direct_b_80_da16,80U,true)
 STRIX_DIRECT_B_ENTRY(project_quantized_prefill_direct_b_82,82U,false)

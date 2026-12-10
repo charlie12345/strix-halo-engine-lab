@@ -4,8 +4,15 @@ ERNIE 5.5 Flash Preview runs on the two Strix Halo nodes as a layer pair: rank 0
 owns the embedding and layers [0,22), rank 1 owns layers [22,43) and the head
 (final hyper-connection, final RMS, MultiMax, BF16 vocabulary projection). The
 seam is four FP32 residual streams per row (65,536 B) over the shared pair link.
-The default tier is EXACT. The native rank and server use the same profile resolver.
-FAST and TURBO leave the decoded-tile candidate off unless it is explicitly enabled.
+The model preset is FAST. The native rank and server use the same profile resolver.
+FAST and TURBO carry the prefill tiles (`--decoded-tile`, `--prompt-e4m3-f16`, `--index-bf16`) as provisional
+cells of the profile table. A bit-changing cell runs only where a timing receipt of this engine covers
+the regime; none is registered yet, so every tier resolves the checkpoint-order rows and the effective
+configuration lists one decline per cell. `--allow-pending` (`STRIX_ERNIE_PROFILE_ALLOW_PENDING=1`) runs the
+three as one benchmark arm; an explicit `1` runs that tile alone. EXACT keeps the checkpoint-order rows and
+refuses an explicit `1`. Each tile has its own off switch (`0` as the option value, or `STRIX_DECODED_TILE=0`,
+`STRIX_ERNIE_PROMPT_E4M3_F16=0`, `STRIX_ERNIE_HIP_INDEX_BF16=0`). Their gate v2 verdict and timing receipts
+are pending.
 
 ## Pair session protocol
 
@@ -94,7 +101,9 @@ there, startup prints `ernie: prefix_cache off (world 2)` (a warning when `--pre
 enables bounded RAM snapshots for requests with a `session` ID, and the shared session CLI moves a snapshot to disk
 (`--session-prompt PROMPT.u32 --session-save DIR`, then `--session-load DIR --session-suffix SUFFIX.u32 --session-output
 OUT`). Reuse restarts at a 128-row compressor boundary and replays the tail; the DSpark taps of slot zero are not restored.
-Both options, and the exact-KV requirement (no `--decoded-tile`), apply to `--world 1` only.
+Both options, and the exact-KV requirement (no `--decoded-tile`), apply to `--world 1` only. While either is
+active, a prefill tile admitted as a provisional tier cell is declined on that node by name.
+An explicit `--decoded-tile 1` keeps its effect and reports reuse off.
 
 ## Limits (labelled)
 

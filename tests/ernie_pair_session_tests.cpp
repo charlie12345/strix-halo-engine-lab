@@ -17,6 +17,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -1539,7 +1540,6 @@ void options() {
     check(d.window == pr::kDefaultWindow, "default prompt window");
     check(d.product.profile == strix::profile::Name::fast && !d.decoded_tile && d.greedy_id_only &&
           d.draft_depth == pr::kVerifyRows - 1U, "FAST defaults");
-    check(parse({"--profile", "exact"}).product.profile == strix::profile::Name::standard, "explicit EXACT");
     // The ID wire is an exact schedule (the follower picks the first maximum of the same score row): on in every tier,
     // with the option and the environment as its off switches.
     check(pr::Settings{}.greedy_id_only && parse({"--profile", "exact"}).greedy_id_only &&
@@ -1560,16 +1560,132 @@ void options() {
         pr::resolve_profile(cli, from_env, env);
         check(from_env.greedy_id_only, "the option overrides the environment");
     }
+    check(parse({"--profile", "exact"}).product.profile == strix::profile::Name::standard, "explicit EXACT");
     const auto fast = parse({"--profile=fast"});
     check(!fast.decoded_tile && fast.product.find("decoded_tile")->status == strix::profile::Status::pending,
           "FAST leaves an unqualified candidate off");
+    // The prefill tiles are FAST / TURBO cells of the table (value 1, provisional). The shared ladder rule runs a
+    // lossy cell only where a timing receipt of this engine covers the regime: with none registered every tier keeps
+    // the checkpoint-order prefill and records the decline, and the benchmark opt-in (--allow-pending, or
+    // STRIX_ERNIE_PROFILE_ALLOW_PENDING=1) runs all three to collect that receipt. EXACT never runs them.
+    constexpr const char* kTiles[] = {"decoded_tile", "prompt_e4m3_f16", "index_bf16"};
+    constexpr const char* kTileOptions[] = {"--decoded-tile", "--prompt-e4m3-f16", "--index-bf16"};
+    constexpr const char* kTileEnv[] = {"STRIX_DECODED_TILE", "STRIX_ERNIE_PROMPT_E4M3_F16", "STRIX_ERNIE_HIP_INDEX_BF16"};
+    const auto tile_values = [](const pr::Settings& tier) {
+        return std::array{tier.decoded_tile, tier.prompt_e4m3_f16, tier.index_bf16};
+    };
+    constexpr std::array all_on{true, true, true}, all_off{false, false, false};
+    static_assert(std::size(strix::ernie::kProfileRows) >= 3U);
+    for (std::size_t i = 0; i < std::size(kTiles); ++i) {
+        const auto& row = strix::ernie::kProfileRows[i];
+        using strix::profile::Name;
+        check(row.name == kTiles[i] && row.env == kTileEnv[i] && row.option == kTileOptions[i] && row.builtin == "0" &&
+              row.off == "0" && row.value[static_cast<unsigned>(Name::standard)].empty() &&
+              row.value[static_cast<unsigned>(Name::fast)] == "1" && row.value[static_cast<unsigned>(Name::turbo)].empty() &&
+              row.provisional[static_cast<unsigned>(Name::fast)] && row.provisional[static_cast<unsigned>(Name::turbo)] &&
+              !row.provisional[static_cast<unsigned>(Name::standard)] && !row.ready[static_cast<unsigned>(Name::fast)] &&
+              row.kind == strix::profile::Kind::bit_changing,
+              std::string(kTiles[i]) + ": EXACT cell empty, FAST cell 1 (TURBO nests it), provisional, off switch 0");
+    }
+    const auto exact = parse({"--profile", "exact"});
+    check(tile_values(exact) == all_off && !exact.approximate_prefill() && exact.product.declines().empty(),
+          "EXACT runs the checkpoint-order prefill and asks for nothing else");
+    const auto turbo_default = parse({"--profile", "turbo"});
+    for (const auto* tier : {&fast, &turbo_default, &d}) {
+        check(tile_values(*tier) == all_off && !tier->approximate_prefill() && pr::prompt_program(*tier) == 0U,
+              "without a timing receipt FAST, TURBO and the default profile keep the checkpoint-order prefill");
+        const auto declines = tier->product.declines();
+        check(declines.size() == std::size(kTiles), "every unmeasured tile cell is a recorded decline");
+        for (std::size_t i = 0; i < std::size(kTiles) && i < declines.size(); ++i)
+            check(tier->product.find(kTiles[i])->status == strix::profile::Status::pending && declines[i].lever == kTiles[i] &&
+                  declines[i].requested == "1" && declines[i].effective == "0" &&
+                  declines[i].reason.find("unmeasured regime") != std::string::npos,
+                  std::string(kTiles[i]) + " is declined by the ladder rule, by name");
+    }
+    for (const char* tier : {"fast", "turbo"}) {
+        const auto bench = parse({"--profile", tier, "--allow-pending"});
+        check(tile_values(bench) == all_on && bench.approximate_prefill() && bench.product.allow_pending &&
+              pr::prompt_program(bench) == strix::pair::prompt_program_word("e4m3-prompt-f16-v1") &&
+              bench.product.fingerprint() != parse({"--profile", tier}).product.fingerprint(),
+              "the benchmark opt-in runs the three prefill tiles as one arm with its own identity");
+        for (const char* name : kTiles)
+            check(bench.product.find(name)->value == "1" && bench.product.qualification() != "qualified",
+                  std::string(name) + " runs unqualified under the benchmark opt-in");
+        const auto env = [](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_ERNIE_PROFILE_ALLOW_PENDING" ? "1" : nullptr;
+        };
+        std::vector<std::string> args{"--profile", tier};
+        pr::Settings from_env;
+        pr::resolve_profile(args, from_env, env);
+        check(tile_values(from_env) == all_on, "STRIX_ERNIE_PROFILE_ALLOW_PENDING=1 is the same opt-in");
+        for (std::size_t i = 0; i < std::size(kTiles); ++i) {
+            auto expected = all_on;
+            expected[i] = false;
+            const auto off = parse({"--profile", tier, "--allow-pending", kTileOptions[i], "0"});
+            check(tile_values(off) == expected && off.product.find(kTiles[i])->status == strix::profile::Status::off,
+                  std::string(kTileOptions[i]) + " 0 switches only that tile off");
+            const auto off_env = [&](const char* key) -> const char* {
+                if (std::string_view(key) == "STRIX_ERNIE_PROFILE_ALLOW_PENDING") return "1";
+                return std::string_view(key) == kTileEnv[i] ? "0" : nullptr;
+            };
+            std::vector<std::string> env_args{"--profile", tier};
+            pr::Settings env_off;
+            pr::resolve_profile(env_args, env_off, off_env);
+            check(tile_values(env_off) == expected, std::string(kTileEnv[i]) + "=0 switches only that tile off");
+        }
+    }
+    for (std::size_t i = 0; i < std::size(kTiles); ++i) {
+        auto expected = all_off;
+        expected[i] = true;
+        const auto one = parse({"--profile", "fast", kTileOptions[i], "1"});
+        check(tile_values(one) == expected && one.product.find(kTiles[i])->status == strix::profile::Status::explicit_cli,
+              std::string("an explicit ") + kTileOptions[i] + " 1 runs that tile alone");
+        for (const auto& args : {std::vector<std::string>{"--profile", "exact", kTileOptions[i], "1"},
+                                 std::vector<std::string>{"--profile", "exact", "--allow-pending", kTileOptions[i], "1"}}) {
+            bool refused = false;
+            try { (void)parse(args); } catch (const std::invalid_argument&) { refused = true; }
+            check(refused, std::string("EXACT refuses ") + kTileOptions[i] + " 1");
+        }
+        check(tile_values(parse({"--profile", "exact", kTileOptions[i], "0"})) == all_off &&
+              tile_values(parse({"--profile", "exact", "--allow-pending"})) == all_off,
+              "EXACT accepts the explicit off value and the opt-in changes nothing there");
+    }
+    {
+        // A route that keeps the incumbent rows declines the cells a tier column admitted as provisional (the state a
+        // registered timing receipt produces); explicit requests and the benchmark opt-in are never declined.
+        auto route = parse({"--profile", "fast"});
+        for (auto& entry : route.product.entries)
+            if (std::ranges::find(kTiles, entry.lever->name) != std::end(kTiles)) {
+                entry.status = strix::profile::Status::provisional;
+                entry.value = "1";
+            }
+        route.decoded_tile = route.prompt_e4m3_f16 = route.index_bf16 = true;
+        std::ostringstream log;
+        check(pr::decline_provisional_prefill(route, "test route keeps the incumbent rows", log) &&
+              tile_values(route) == all_off && !route.approximate_prefill() && pr::prompt_program(route) == 0U &&
+              log.str().find("strix-decline/v1 lever=STRIX_DECODED_TILE requested=1 effective=0 origin=backend") != std::string::npos &&
+              log.str().find("lever=STRIX_ERNIE_PROMPT_E4M3_F16") != std::string::npos &&
+              log.str().find("lever=STRIX_ERNIE_HIP_INDEX_BF16") != std::string::npos &&
+              route.product.json().find("test route keeps the incumbent rows") != std::string::npos,
+              "an admitted provisional default is declined once per cell and runs the incumbent rows");
+        std::ostringstream quiet;
+        auto asked = parse({"--profile", "fast", "--decoded-tile", "1", "--prompt-e4m3-f16", "1", "--index-bf16", "1"});
+        check(!pr::decline_provisional_prefill(asked, "test route", quiet) && tile_values(asked) == all_on,
+              "an explicit tile request is never declined as a provisional default");
+        auto bench = parse({"--profile", "fast", "--allow-pending"});
+        check(!pr::decline_provisional_prefill(bench, "test route", quiet) && tile_values(bench) == all_on,
+              "the benchmark opt-in is the operator's choice");
+        auto plain = parse({"--profile", "fast"});
+        check(!pr::decline_provisional_prefill(plain, "test route", quiet) && quiet.str().empty(),
+              "a cell the ladder already declined has nothing left to decline");
+    }
     const auto sweep = parse({"--profile", "fast", "--decoded-tile", "1", "--expert-grouping", "0"});
     check(sweep.decoded_tile && !sweep.expert_grouping, "explicit FAST candidate with grouped experts off");
     const auto dense = parse({"--profile", "fast", "--prompt-e4m3-f16", "1"});
     check(dense.prompt_e4m3_f16 && dense.approximate_prefill() && !dense.decoded_tile && dense.expert_grouping &&
           dense.product.fingerprint() != fast.product.fingerprint(), "standalone E4M3 tile has a separate prompt identity");
     check(!parse({"--profile", "turbo"}).prompt_e4m3_f16 && !fast.prompt_e4m3_f16,
-          "built-in presets retain the current projection");
+          "built-in presets retain the current projection until a timing receipt covers the regime");
     try {
         (void)parse({"--profile", "exact", "--prompt-e4m3-f16", "1"});
         check(false, "EXACT refuses the E4M3 operand change");

@@ -8106,7 +8106,7 @@ automatic selection.
 | `STRIX_DS41_CUDA_ATTN_FP16_RESIDUAL` | `ds41-attn-f16-query-residual-v1` (FAST) | CUDA DeepSeek FAST FP16 attention |
 | `STRIX_DS41_HIP_ATTN_FP16_RESIDUAL` | `ds41-attn-f16-query-residual-v1` (FAST) | HIP DeepSeek FAST banded FP16 WMMA attention |
 | `STRIX_DS41_CUDA_INDEX_BF16`, `STRIX_DS41_HIP_INDEX_BF16` | `ds41-index-bf16-tensor-v1` (FAST) | Eligible DeepSeek FAST prefill index rows with no candidate mask |
-| `STRIX_ERNIE_HIP_INDEX_BF16` | `ernie-index-bf16-tensor-v1` (FAST) | ERNIE FAST HIP prefill with its normal head-admission mask |
+| `STRIX_ERNIE_HIP_INDEX_BF16` | `ernie-index-bf16-tensor-v1` (FAST) | ERNIE FAST HIP prefill with its normal head-admission mask. Governed by the ERNIE profile row `index_bf16` (`--index-bf16`): a provisional FAST / TURBO cell, `0` until its timing receipt is registered and always `0` under EXACT |
 | `STRIX_CUDA_ENGRAM_BF16` | `engram-bf16-tensor-v1` (FAST) | CUDA DeepSeek FAST prefill with at least 16 Engram rows |
 | `STRIX_CUDA_ENGRAM_PDL` | Ordered Engram lane-dot chain | CUDA PDL-capable image and the ordered projection route |
 | `STRIX_CUDA_MOE_NATIVE_MXFP8` | `grouped-mxfp8-w8a8-f32-v1` (FAST) | Native CUDA image, FAST grouped MoE and at least 32 rows on an MXFP8 layer |

@@ -132,8 +132,10 @@ shows equal token IDs and a decode timing receipt.
 
 The model data selects EXACT. The profile registry is empty. The routed expert
 pack is data (`[weights.expert_pack]`): EXACT and FAST read the checkpoint, and
-TURBO admits the SP2 rank option. The decoded tile and the FAST attend wait for
-their gate v2 verdict. HIP generation and serving default to `--draft auto`.
+TURBO admits the SP2 rank option. The decoded tile, the E4M3 prompt tiles and the
+BF16 index scores are provisional FAST / TURBO cells: off under EXACT, each with
+its own off switch, and held at the incumbent value until a timing receipt covers
+the regime (`--allow-pending` runs them). Their gate v2 verdict is pending. HIP generation and serving default to `--draft auto`.
 The shared selector considers prompt lookup and DSpark where the draft tensors,
 request and verification route admit them. The pair's drafter rank needs the
 draft tensors. Use `--draft off` for target-only generation.

@@ -16,6 +16,7 @@
 #include <string_view>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <vector>
 
 #include "strix/ernie/draft.hpp"
@@ -125,6 +126,7 @@ struct Settings {
     std::uint32_t draft_depth = kVerifyRows - 1U;
     bool decoded_tile = false;
     bool prompt_e4m3_f16 = false;
+    bool index_bf16 = false;                 // BF16 tensor index scores on flash prefill launches (needs decoded_tile)
     bool expert_grouping = true;
     bool greedy_id_only = true;
     bool window_given = false;
@@ -132,6 +134,7 @@ struct Settings {
     PrefillIu4 prefill_iu4;                  // STRIX_MOE_EXPERT_GEMM=w4a4 (fast/turbo): routed layers on the grouped W4A4 prefill, by the a4 policy
     profile::Resolution product;
 
+    // index_bf16 changes rows only under decoded_tile (the flash attend), so it adds no case here.
     [[nodiscard]] bool approximate_prefill() const noexcept { return decoded_tile || prompt_e4m3_f16 || prefill_iu4.any(); }
     std::uint32_t window = kDefaultWindow;   // --prefill-window N: prompt window rows (the lead's choice, sent to rank 1)
     // --window-costs R:MS[,R:MS...]: measured half-window (one stage, one window) ms per window width on this deployment;
@@ -179,14 +182,39 @@ inline void resolve_profile(std::vector<std::string>& args, Settings& settings, 
         throw std::invalid_argument("--draft-depth must be 0.." + std::to_string(kVerifyRows - 1U));
     settings.decoded_tile = boolean("decoded_tile");
     settings.prompt_e4m3_f16 = boolean("prompt_e4m3_f16");
+    settings.index_bf16 = boolean("index_bf16");
     settings.expert_grouping = boolean("expert_grouping");
     if (settings.decoded_tile && settings.product.profile != profile::Name::fast && !settings.product.is_turbo())
         throw std::invalid_argument("decoded_tile requires --profile fast or turbo");
     if (settings.prompt_e4m3_f16 && settings.product.profile != profile::Name::fast && !settings.product.is_turbo())
         throw std::invalid_argument("prompt_e4m3_f16 requires --profile fast or turbo");
+    if (settings.index_bf16 && settings.product.profile != profile::Name::fast && !settings.product.is_turbo())
+        throw std::invalid_argument("index_bf16 requires --profile fast or turbo");
     settings.greedy_id_only = boolean("greedy_id_only");
     settings.product.weights.require_honoured();
     static_assert(kDefaultWindow == 2048U && kVerifyRows == 8U);  // ERNIE profile builtin values
+}
+
+// The FAST / TURBO prefill tiles a column selected ahead of qualification (profile::Status::provisional) run on the
+// routes that keep no incumbent-row contract. A route that needs the incumbent rows (exact KV retention on one node,
+// the tensor-parallel pair) declines them by name and runs the checkpoint-order arithmetic. An explicit setting
+// (option or environment) and an --allow-pending run are the operator's choice and are never declined here.
+// Returns whether any cell was declined; every decline is one strix-decline/v1 record of the resolution.
+inline bool decline_provisional_prefill(Settings& settings, std::string_view reason, std::ostream& log) {
+    if (settings.product.allow_pending) return false;
+    bool declined = false;
+    const auto drop = [&](std::string_view name, bool& flag) {
+        const auto* entry = settings.product.find(name);
+        if (!flag || entry == nullptr || entry->lever == nullptr || entry->status != profile::Status::provisional) return;
+        flag = false;
+        declined = true;
+        settings.product.decline({std::string(entry->lever->env), entry->value, std::string(entry->lever->builtin),
+                                  profile::DeclineOrigin::backend, {}, std::string(reason)}, log);
+    };
+    drop("decoded_tile", settings.decoded_tile);
+    drop("prompt_e4m3_f16", settings.prompt_e4m3_f16);
+    drop("index_bf16", settings.index_bf16);
+    return declined;
 }
 
 // Call after consuming pair options so inspection and execution validate the same expert storage.

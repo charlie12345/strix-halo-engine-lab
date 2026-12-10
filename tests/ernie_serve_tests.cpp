@@ -119,6 +119,57 @@ void shell_tests(const std::filesystem::path& root) {
                   parse({"--profile", "exact"}).pair.greedy_id_only && parse({"--profile", "exact"}).pair_decode_batch,
               "EXACT keeps both exact schedules and both off switches");
     }
+    // The prefill tiles on the served routes. They are FAST / TURBO cells, and the shared ladder rule keeps them off
+    // until a timing receipt covers the regime: the served default reports the incumbent prefill and names the three
+    // declines. The benchmark opt-in runs them on the pair; one node with resident reuse or sessions keeps exact rows.
+    {
+        const auto parse = [](std::vector<std::string> args) { return e::parse_options(args); };
+        const auto tiles = [](const e::Options& o) {
+            return std::array{o.pair.decoded_tile, o.pair.prompt_e4m3_f16, o.pair.index_bf16};
+        };
+        const auto on = std::array{true, true, true}, off = std::array{false, false, false};
+        for (const auto& args : {std::vector<std::string>{}, std::vector<std::string>{"--profile", "turbo"}}) {
+            const auto served = parse(args);
+            const auto config = e::effective_config(served).dump();
+            check(tiles(served) == off && pr::prompt_program(served.pair) == 0U && !served.pair.approximate_prefill() &&
+                      contains(config, "\"decoded_tile\":false") && contains(config, "\"prompt_e4m3_f16\":false") &&
+                      contains(config, "\"index_bf16\":false") && contains(config, "unmeasured regime") &&
+                      served.pair.product.declines().size() == 3U,
+                  "without a timing receipt the served FAST / TURBO default keeps the incumbent prefill: " + config);
+        }
+        const auto bench = parse({"--allow-pending"});
+        const auto bench_config = e::effective_config(bench).dump();
+        check(tiles(bench) == on && pr::prompt_program(bench.pair) != 0U && contains(bench_config, "\"decoded_tile\":true") &&
+                  contains(bench_config, "\"prompt_e4m3_f16\":true") && contains(bench_config, "\"index_bf16\":true"),
+              "the benchmark opt-in runs the three prefill tiles on the layer pair: " + bench_config);
+        const auto pair_exact = parse({"--profile", "exact", "--allow-pending"});
+        const auto exact_config = e::effective_config(pair_exact).dump();
+        check(tiles(pair_exact) == off && pr::prompt_program(pair_exact.pair) == 0U &&
+                  contains(exact_config, "\"decoded_tile\":false") && contains(exact_config, "\"prompt_e4m3_f16\":false") &&
+                  contains(exact_config, "\"index_bf16\":false") && contains(exact_config, "\"prefill_program\":\"0\""),
+              "EXACT keeps the checkpoint-order prefill on the pair: " + exact_config);
+        const auto pair_off = parse({"--allow-pending", "--decoded-tile", "0", "--prompt-e4m3-f16", "0", "--index-bf16", "0"});
+        check(tiles(pair_off) == off && pr::prompt_program(pair_off.pair) == 0U && !pair_off.pair.approximate_prefill(),
+              "the three off switches restore the incumbent FAST prefill");
+        check(tiles(parse({"--allow-pending", "--decoded-tile", "0"})) == std::array{false, true, true} &&
+                  contains(e::effective_config(parse({"--allow-pending", "--decoded-tile", "0"})).dump(), "\"index_bf16\":false"),
+              "index_bf16 has no effect without the flash attend and is reported so");
+        const auto one = parse({"--world", "1"});
+        check(tiles(one) == off && e::prefix_cache_status(one).active &&
+                  contains(e::effective_config(one).dump(), "\"prefix_cache\":true"),
+              "one node keeps exact KV rows and resident reuse by default");
+        const auto one_asked = parse({"--world", "1", "--decoded-tile", "1"});
+        check(one_asked.pair.decoded_tile && !e::prefix_cache_status(one_asked).active &&
+                  contains(e::prefix_cache_status(one_asked).reason, "approximate prefill"),
+              "an explicit tile request on one node keeps its effect: reuse is reported off");
+        bool refused = false;
+        try { (void)parse({"--world", "1", "--decoded-tile", "1", "--session-cache-mb", "8"}); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "an explicit tile request cannot enter named exact-session retention");
+        refused = false;
+        try { (void)parse({"--profile", "exact", "--index-bf16", "1"}); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "EXACT refuses the BF16 index scores");
+    }
     const auto packed = e::parse_options(std::vector<std::string>{
         "--rank", "0", "--slots", "8", "--pair-decode-batch", "on", "--prompt-u32", "prompt.u32"});
     check(packed.pair_decode_batch && packed.slots == 8U && packed.prompt_u32 == "prompt.u32",

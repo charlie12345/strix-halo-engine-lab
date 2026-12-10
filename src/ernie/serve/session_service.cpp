@@ -243,6 +243,12 @@ Options parse_options(std::span<const std::string> arguments) {
     if (o.world != 1U && (o.session_cache_mb != 0U || o.session_cli))
         throw std::invalid_argument("--session-cache-mb and the session CLI need --world 1");
     pair::resolve_prefill_iu4(o.pair);
+    // One node with resident reuse or named sessions keeps exact KV rows: a prefill tile a tier column admitted as
+    // provisional is declined there by name (an explicit tile request keeps its incumbent effect: reuse is reported off).
+    if (o.world == 1U && (o.prefix_reuse || o.session_cache_mb != 0U || o.session_cli))
+        (void)pair::decline_provisional_prefill(
+            o.pair, "exact KV retention on one node (--prefix-cache / --session-cache-mb) keeps the incumbent prefill rows",
+            std::cerr);
     if (o.session_cache_mb != 0U && o.pair.approximate_prefill())
         throw std::invalid_argument("--session-cache-mb requires exact KV rows");
     if (o.session_cli) {
@@ -297,6 +303,10 @@ sv::Json effective_config(const Options& options) {
     values.set("prefix_cache_reason", sv::Json(std::string(prefix_cache.reason)));
     values.set("prefix_cache_requested", entry(sv::Json(options.prefix_reuse), options.prefix_reuse_given ? "cli" : "builtin"));
     values.set("prefill_program", sv::Json(std::to_string(pair::prompt_program(options.pair))));
+    // The prefill arithmetic this route runs (after any decline of a provisional cell; the product profile lists those).
+    values.set("decoded_tile", sv::Json(options.pair.decoded_tile));
+    values.set("prompt_e4m3_f16", sv::Json(options.pair.prompt_e4m3_f16));
+    values.set("index_bf16", sv::Json(options.pair.decoded_tile && options.pair.index_bf16));
     if (options.pair.prefill_iu4.any()) {
         values.set("prefill_iu4_layers", entry(sv::Json(std::uint64_t{options.pair.prefill_iu4.gate_up}), "env"));
         values.set("prefill_iu4_down_layers", entry(sv::Json(std::uint64_t{options.pair.prefill_iu4.down}), "env"));
@@ -428,7 +438,11 @@ const char* usage() {
            "  --draft MODE              auto (default), lookup, dspark or off; greedy requests only (also --no-mtp or STRIX_MTP=0)\n"
            "  --draft-depth N           maximum draft tokens (0 disables drafting; default 7)\n"
            "  --greedy-id-only 0|1      send IDs alone for greedy requests (default 1; 0 = full score rows)\n"
-           "  --decoded-tile 0|1        candidate shared kernels under FAST/TURBO (default 0)\n"
+           "  --decoded-tile 0|1        shared projection tiles, grouped MXFP4 experts and the flash attend on prompt\n"
+           "                            windows; FAST/TURBO only, default 0 until its timing receipt is registered\n"
+           "  --prompt-e4m3-f16 0|1     E4M3 projection tiles on prompt windows; FAST/TURBO only, default 0\n"
+           "  --index-bf16 0|1          BF16 tensor scores of the sparse index under --decoded-tile; FAST/TURBO only,\n"
+           "                            default 0. --allow-pending runs all three as one benchmark arm\n"
            "  --expert-grouping 0|1    group MXFP4 experts when the decoded tile is eligible (default 1)\n"
            "  --expert-pack FILE        checked SP2 sidecar under TURBO\n"
            "  --model-id NAME           model id reported by the API\n"

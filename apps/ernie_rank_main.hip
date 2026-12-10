@@ -750,8 +750,14 @@ int run(int argc, char** argv) {
         std::printf("rank%u pair layout=%s link_s=%.1f\n", rank, pr::rank_layout_name(plan.layout).data(),
                     ms_since(t_link) / 1000.0);
         if (plan.layout == pr::RankLayout::tensor) {
+            // The TP pair has no qualification of a prefill tile admitted as a provisional tier cell: both ranks decline
+            // the same cells (they resolved the same profile) and run the checkpoint-order rows. An explicit
+            // --prompt-e4m3-f16 1 keeps its TP binding.
+            const bool program_before = settings.prompt_e4m3_f16;
+            (void)pr::decline_provisional_prefill(settings, "the tensor-parallel pair runs the checkpoint-order rows",
+                                                  std::cerr);
             std::printf("rank%u pair arithmetic=checkpoint-order%s%s\n", rank,
-                        settings.decoded_tile ? " decoded_tile=provisional-declined" : "",
+                        program_before && !settings.prompt_e4m3_f16 ? " provisional_prefill=incumbent" : "",
                         settings.prompt_e4m3_f16 ? " prompt=e4m3-prompt-f16-v1" : "");
             return tp_run(settings, chats, generate, plan, std::move(opened), sampling_policy);
         }

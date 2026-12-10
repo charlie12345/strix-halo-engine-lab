@@ -142,7 +142,8 @@ public:
                    double rope_base = 0.0, const AttentionScratch* shared = nullptr, History history = History::pooled,
                    unsigned slots = 1U)
         : w_(w), layer_(layer), mla_(layer_is_mla(layer)), shared_(shared), rows_cap_(shared != nullptr ? shared->rows() : kMaxRows),
-          fast_attend_(w.decoded_tile()), ratio_(history == History::pooled ? kRatio : kNoPool) {
+          fast_attend_(w.decoded_tile()), index_bf16_(w.index_bf16()),
+          ratio_(history == History::pooled ? kRatio : kNoPool) {
         if (slots == 0U) throw std::invalid_argument("ERNIE AttentionLayer: zero slots");
         if (history == History::window_only && layer_is_mla(layer))
             throw std::invalid_argument("ERNIE AttentionLayer: window-only history is an HCA-shape block");
@@ -789,9 +790,10 @@ private:
         const float scale = 1.0F / std::sqrt(static_cast<float>(i::kDim * i::kHeads));
         i::weights_kernel<i::Shape><<<n, i::kHeads, 0, stream>>>(x, idx_wraw_, idx_gate_t_, idx_gate_bias_, scale, index_prefill_, idx_w_);
         STRIX_ERNIE_ATT(hipGetLastError());
-        static const bool tensor_scores = strix::env_flag_default_off("STRIX_ERNIE_HIP_INDEX_BF16");
+        // index_bf16 (FAST / TURBO, strix/profiles/ernie.hpp; EXACT never sets it): BF16 tensor scores on the prefill
+        // launches that take the flash attend. Decode rows and every exact launch keep the FP32 scan.
         return i::select_rows(idx_keys_, idx_q_, idx_w_, pos, n, max_positions_, idx_scores_, idx_hist_, idx_ids_, idx_counts_,
-                              stream, tensor_scores && index_prefill_ && flash(n));
+                              stream, index_bf16_ && index_prefill_ && flash(n));
     }
 
     hipError_t mla(const float* x, unsigned n, unsigned pos, float* out, hipStream_t stream) {
@@ -875,6 +877,7 @@ private:
     unsigned rows_cap_ = kMaxRows;
     std::size_t carve_ = 0;  // bump offset into shared_ (this layer's carve)
     bool fast_attend_ = false;  // FAST profile: the flash attend of >= kFlashRows rows (see flash())
+    bool index_bf16_ = false;   // FAST profile: BF16 tensor index scores on flash prefill launches (Weights::index_bf16)
     unsigned ratio_ = kRatio;   // pooled history: rows per compressed row; window_only: kNoPool
     const Matrix *q_down_ = nullptr, *q_up_ = nullptr, *kv_ = nullptr, *gate_proj_ = nullptr, *o_proj_ = nullptr,
                  *o_group_ = nullptr;

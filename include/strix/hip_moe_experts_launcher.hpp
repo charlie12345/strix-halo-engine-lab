@@ -271,7 +271,8 @@ struct Result {
 // Grouped rot-lut rows probe: the rot-lut weight-operand trait of the exact window union
 // (src/moe_core/hip_moe_rot_lut_rows.inc) against the plain step of every row (the per-token rot-lut chain of the
 // routed experts), on random banks, rows and routes on the current device. Every [gate | up] slot after the
-// activation and every FP32 accumulation must agree byte for byte: one identity for a token, a window and a cohort.
+// activation and every FP32 accumulation must agree byte for byte: one identity for a token, a window and a cohort,
+// and for the plain step's fused and separate gate / up / activation launches.
 namespace moe_rot_lut_rows_probe {
 struct Case {
     std::uint32_t gate_up_bits = 4;  // 4 or 6 (rot-lut4-g32-v1 / rot-lut6-g32-v1)
@@ -291,6 +292,10 @@ struct Result {
     std::uint64_t slot_differing_bytes = 0;
     std::uint64_t output_bytes = 0;
     std::uint64_t output_differing_bytes = 0;
+    // The plain step's fused gate / up / activation launch (hip_rot_lut::routed_gate_up_activation) against its three
+    // separate launches (routed_gate_up, the family's activation kernel), same slots and accumulations.
+    std::uint64_t unfused_slot_differing_bytes = 0;
+    std::uint64_t unfused_output_differing_bytes = 0;
 };
 [[nodiscard]] Result run(const Case& c, std::uint64_t seed);
 }  // namespace moe_rot_lut_rows_probe

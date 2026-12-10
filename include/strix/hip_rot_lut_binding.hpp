@@ -30,7 +30,7 @@
 
 namespace strix::hip_rot_lut {
 
-inline constexpr unsigned kMaxBoundRows = 16U;   // input rows of one bound launch (a decode window or cohort piece)
+inline constexpr unsigned kMaxBoundRows = 64U;   // input rows of one bound launch (a decode window or cohort piece)
 inline constexpr unsigned kMaxRoutedSlots = 16U; // routed experts of one token
 inline constexpr unsigned kTableWords = 8U;      // level table words of one expert (four used at 4 bits)
 
@@ -102,6 +102,14 @@ struct OutPointers {
 [[nodiscard]] hipError_t routed_gate_up(const BoundMatrix& gate, const BoundMatrix& up, const void* hidden, bool bf16,
                                         const std::uint32_t* routes, unsigned slots, float* slot_base, std::size_t slot_stride,
                                         hipStream_t stream);
+//   routed_gate_up_activation: routed_gate_up and the family's activation (g / (1 + expf(-g))) * u in one launch after
+//                   the input stage: slot s holds the activation where routed_gate_up writes the gate and the up value
+//                   after it, the bytes routed_gate_up followed by the family's activation kernel leave. `status` is the
+//                   step's route status (null: always valid); while it is non-zero the gate stays as routed_gate_up
+//                   wrote it, as the separate activation leaves it.
+[[nodiscard]] hipError_t routed_gate_up_activation(const BoundMatrix& gate, const BoundMatrix& up, const void* hidden, bool bf16,
+                                                   const std::uint32_t* routes, unsigned slots, float* slot_base,
+                                                   std::size_t slot_stride, const std::uint32_t* status, hipStream_t stream);
 [[nodiscard]] hipError_t routed_down(const BoundMatrix& down, const float* slot_base, std::size_t slot_stride,
                                      const std::uint32_t* routes, const float* route_weights, unsigned slots,
                                      float* accumulation, hipStream_t stream);

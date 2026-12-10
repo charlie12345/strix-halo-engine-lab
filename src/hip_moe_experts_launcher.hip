@@ -1340,11 +1340,13 @@ void launch_h256_routed_rows(const HipMoeExpertsLauncherConfig& c, const H256Rou
 #endif
 
 // Routed banks of a bound rot-lut pack (strix/hip_rot_lut_binding.hpp). The plan binds the three banks of a layer
-// together, so a registered gate implies up and down. The evaluation writes the family's [gate | up] slots, which exist
-// only with the wave-rows workspace. It binds the exact routed profile (moe_exact_window_rows_profile): the plain step
-// here, and decode windows and cohorts as the grouped trait of the exact union (exact_rot_lut_rows_enqueue). An A8
-// configuration is another numerical profile with its own operand and union forms and keeps its incumbent launch for
-// the plain step and the windows alike. Every such layer is one strix-decline/v1 row.
+// together, so a registered gate implies up and down. The evaluation writes the family's [gate | up] slots after the
+// incumbent temporary block (wave_rows_slots_offset), so the step's temporary must hold them. A layer whose three banks
+// are bound runs the pack under every routed configuration: the plain step here, and decode windows and cohorts as the
+// grouped trait of the exact union (exact_rot_lut_rows_enqueue). An explicitly bound pack takes precedence over the
+// A8 expert arithmetic (the A8 operands quantize the stored weights the pack replaces). Prompt steps keep the stored
+// experts where their owner says so (a full-T exact step, rows under q6p::iu4::SuspendScope, where find_bound answers
+// nothing). A layer the pack cannot serve is one strix-decline/v1 row.
 struct RotLutRoutedBanks {
     std::shared_ptr<const hip_rot_lut::BoundMatrix> gate, up, down;
     explicit operator bool() const { return static_cast<bool>(gate); }
@@ -1365,9 +1367,6 @@ RotLutRoutedBanks rot_lut_routed_banks(const HipMoeExpertsLauncherConfig& c, con
     const auto slot_bytes = wave_rows_slots_offset(c.intermediate_size, c.hidden_size) +
         2ULL * c.top_k * c.intermediate_size * sizeof(float);
     const char* why = !banks.gate || !banks.up || !banks.down ? "the gate, up and down banks are not all bound" :
-        c.q4k_a8g32_gate_up || c.q5k_a8g32_gate_up || c.a8_down_q51 || c.a8_down_q80 || c.grouped_exact_q51_down ||
-            c.q51_slot_parallel_down ? "the A8 expert configuration owns the plain step and its windows" :
-        !c.wave_rows ? "no wave-rows slot workspace in this configuration" :
         c.top_k == 0U || c.top_k > hip_rot_lut::kMaxRoutedSlots ? "more routed slots than one pack launch takes" :
         temporary.bytes < slot_bytes ? "the temporary of the step holds no [gate | up] slots" : nullptr;
     if (why) {
@@ -1377,22 +1376,31 @@ RotLutRoutedBanks rot_lut_routed_banks(const HipMoeExpertsLauncherConfig& c, con
     return banks;
 }
 
+// The plain step: the input stage, gate / up and the family's activation in one launch (routed_gate_up_activation:
+// the slot bytes of routed_gate_up followed by batched_routed_activation_kernel), then the down and its slot-ordered sum.
+// A bank pair of two widths, or `fused` false (the probe's reference arm), keeps the three launches.
 template <typename Storage>
 void launch_rot_lut_routed_rows(const HipMoeExpertsLauncherConfig& c, const RotLutRoutedBanks& banks, const Storage* input,
-    const std::uint32_t* routes, const float* route_weights, float* slots, float* output, const std::uint32_t* status) {
+    const std::uint32_t* routes, const float* route_weights, float* slots, float* output, const std::uint32_t* status,
+    bool fused = true) {
     const auto I = c.intermediate_size, K = c.top_k;
     const auto stream = hip_execution_stream();
     const std::size_t stride = 2ULL * I;
-    check_hip(hip_rot_lut::routed_gate_up(*banks.gate, *banks.up, input, sizeof(Storage) == 2U, routes, K, slots, stride, stream),
-        "HIP rot-lut routed expert gate/up");
-    // The family's own activation on the [gate | up] slots.
+    if (fused && banks.gate->view.bits == banks.up->view.bits) {
+        check_hip(hip_rot_lut::routed_gate_up_activation(*banks.gate, *banks.up, input, sizeof(Storage) == 2U, routes, K, slots,
+            stride, status, stream), "HIP rot-lut routed expert gate/up activation");
+    } else {
+        check_hip(hip_rot_lut::routed_gate_up(*banks.gate, *banks.up, input, sizeof(Storage) == 2U, routes, K, slots, stride,
+            stream), "HIP rot-lut routed expert gate/up");
+        // The family's own activation on the [gate | up] slots.
 #if STRIX_MOE_EXPERTS_IN(0)
-    STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel, dim3((I + kThreads - 1U) / kThreads, K), dim3(kThreads), 0,
-        stream, slots, I, status);
+        STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel, dim3((I + kThreads - 1U) / kThreads, K), dim3(kThreads), 0,
+            stream, slots, I, status);
 #else  // part 6 (the grouped rows probe): the kernel is part 0's
-    moe_experts_tu::launch_batched_routed_activation(dim3((I + kThreads - 1U) / kThreads, K), stream, slots, I, status);
+        moe_experts_tu::launch_batched_routed_activation(dim3((I + kThreads - 1U) / kThreads, K), stream, slots, I, status);
 #endif
-    check_hip(hipGetLastError(), "HIP rot-lut routed expert activation");
+        check_hip(hipGetLastError(), "HIP rot-lut routed expert activation");
+    }
     check_hip(hip_rot_lut::routed_down(*banks.down, slots, stride, routes, route_weights, K, output, stream),
         "HIP rot-lut routed expert down");
     hip_rot_lut::routed_launches.fetch_add(1U, std::memory_order_relaxed);
@@ -2683,9 +2691,11 @@ void launch_moe_experts(const ExecutionDispatchContext& context, void* user_data
     const auto& config = *prepared.config;
     const auto h256 = h256_routed_banks(config, prepared.tensors);
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
-    if (prepared.quantized && !h256) {
-        // A bound rot-lut layer under an A8 configuration keeps the A8 launch (rot_lut_routed_banks records why).
-        (void)rot_lut_routed_banks(config, prepared.tensors, prepared.temporary);
+    // A layer whose three routed banks are a bound rot-lut pack runs the pack (launch_typed: rot_lut_routed_banks)
+    // under an A8 configuration too; a bound layer the pack cannot serve keeps the A8 launch (its decline recorded).
+    const bool rot_lut = !h256 && rot_lut_routed_bound(config, prepared.tensors) &&
+        static_cast<bool>(rot_lut_routed_banks(config, prepared.tensors, prepared.temporary));
+    if (prepared.quantized && !h256 && !rot_lut) {
         if (config.activation == HipActivationStorage::bf16)
             launch_q4k_a8_typed<std::uint16_t>(config, prepared.route_indices,
                 prepared.route_weights, prepared.output, prepared.temporary, prepared.tensors, *prepared.quantized);
@@ -2693,7 +2703,7 @@ void launch_moe_experts(const ExecutionDispatchContext& context, void* user_data
                 prepared.route_weights, prepared.output, prepared.temporary, prepared.tensors, *prepared.quantized);
         return;
     }
-    if (!h256 && config.q4k_a8g32_gate_up && config.q4k_a8_stats && !wave_rows_dot2(config, prepared.tensors))
+    if (!h256 && !rot_lut && config.q4k_a8g32_gate_up && config.q4k_a8_stats && !wave_rows_dot2(config, prepared.tensors))
         config.q4k_a8_stats->legacy_q5k_submissions.fetch_add(1,std::memory_order_relaxed);
 #endif
     const auto invoke = [&]<typename Storage>() {
@@ -4577,6 +4587,19 @@ void known_moe_prefill_enqueue(std::uint32_t count, const HipMoeExpertsLauncherC
     }
 }
 #endif
+// The routed configuration the rows of a bound rot-lut layer are viewed with under an A8 configuration: the same
+// bindings without the A8 operands, slot workspace and down image the pack evaluation never reads.
+HipMoeExpertsLauncherConfig rot_lut_row_views(const HipMoeExpertsLauncherConfig& config) {
+    HipMoeExpertsLauncherConfig views = config;
+    views.q4k_a8g32_gate_up = false;
+    views.q5k_a8g32_gate_up = false;
+    views.a8_down_q51 = false;
+    views.a8_down_q80 = false;
+    views.batched_slot_activation = false;
+    views.grouped_exact_q51_down = false;
+    views.q51_slot_parallel_down = false;
+    return views;
+}
 // q4mtp-moe: known-window routed rows without A8 (moe_exact_window_rows_profile). The serial chain of every row is the
 // moe-wave-rows one (gate/up, activation, ordered slot down into the FP32 accumulation, commit); here gate/up run
 // grouped by touched expert over the window's (row, slot) pairs (q4pf-P1 lists; exact_rows_gate_up_kernel runs the
@@ -4605,10 +4628,13 @@ struct ExactKnownRows {
 template <typename T>
 ExactAddr<T> exact_rows_from(ExactAddr<T> a, std::uint32_t first) { return {a.base + first * a.row, a.row, a.slot}; }
 // prefill: all T rows of a full-T step (block-GEMV chain only); the union workspace stays the 8-row tile's.
+// rot_lut: a decode window or cohort step of a layer the bound rot-lut pack serves (rot_lut_window_layer) under a
+// configuration outside the exact profile (A8): the rows' views come from an A8-stripped copy, as for the A8 envelope,
+// and the union runs the grouped rot-lut trait only (exact_known_rows_enqueue).
 template <bool Cohort = false, template <class> class Addr = ExactAddr>
 ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& extra, MoeExactSerialScratch serial,
-    bool prefill) {
+    bool prefill, bool rot_lut = false) {
     if constexpr (Cohort) {
         if (prefill || rows.size() < 4U || rows.size() > kCohortOperatorMaxRows || !known_window_cohort_active())
             throw std::invalid_argument("exact routed cohort requires 4..128 rows in a cohort scope");
@@ -4620,10 +4646,12 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
     // without the per-row A8 setup the envelope never reads); the kernel id check below still binds the serial A8
     // selection, and declined rows run launch_moe_experts with `config` itself.
     const bool a8_envelope = !Cohort && prefill && moe_a8_envelope_prefill_profile(config);
-    if ((!moe_exact_window_rows_profile(config) && !a8_envelope) || config.hidden_size % kExactOut ||
-        config.intermediate_size % kExactOut)
+    const bool rot_lut_a8 = rot_lut && !prefill && !moe_exact_window_rows_profile(config);
+    if ((!moe_exact_window_rows_profile(config) && !a8_envelope && !rot_lut_a8) || config.hidden_size % kExactOut ||
+        config.intermediate_size % kExactOut || (rot_lut_a8 && (!config.deferred_moe_status ||
+            config.activation != HipActivationStorage::bf16)))
         throw std::invalid_argument("known-window exact routed rows require the BF16 D1 configuration without A8 "
-                                    "(or a full-T A8 envelope step)");
+                                    "(or a full-T A8 envelope step, or a bound rot-lut layer)");
     HipMoeExpertsLauncherConfig views = config;
     if (a8_envelope) {
         views.q4k_a8g32_gate_up = false;
@@ -4632,6 +4660,7 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
         views.q51_slot_parallel_down = false;
         views.wave_rows = false;
     }
+    if (rot_lut_a8) views = rot_lut_row_views(config);
     const auto count = static_cast<std::uint32_t>(rows.size());
     const auto* scope = current_hip_launch_context();
     if (!scope || scope->graph_capture || !scope->stream || scope->stream == hipStreamLegacy ||
@@ -4663,7 +4692,7 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
             !row.arena)
             throw std::invalid_argument("known-window exact routed rows source/position/owner differs");
         validate_execution_memory_binding(row.execution_identity, *row.arena, *row.resources->scratch);
-        p[r] = prepare_moe_experts(row, a8_envelope ? &views : const_cast<HipMoeExpertsLauncherConfig*>(&config));
+        p[r] = prepare_moe_experts(row, a8_envelope || rot_lut_a8 ? &views : const_cast<HipMoeExpertsLauncherConfig*>(&config));
         p[r].config = &config;  // never the local view copy
         const auto& t = p[r].tensors;
         // The layer's chain is launch_typed's: moe-wave-rows when configured and its kinds admit the layer. A full-T H32
@@ -4672,8 +4701,9 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
         if (r == 0U) {
             h32_prefill = prefill && moe_core::h32::paired(t.gate.manifest->ggml_type, t.up.manifest->ggml_type,
                 t.down.manifest->ggml_type);
-            out.wave = !a8_envelope && config.wave_rows && !t.fused_gate_up && !h32_prefill &&
-                moe_core::moe_wave_rows_triplet(t.gate.manifest->ggml_type, t.up.manifest->ggml_type, t.down.manifest->ggml_type);
+            // A rot-lut layer under A8 binds only the [gate | up] slots and the accumulation of each row (no wave kernel).
+            out.wave = rot_lut_a8 || (!a8_envelope && config.wave_rows && !t.fused_gate_up && !h32_prefill &&
+                moe_core::moe_wave_rows_triplet(t.gate.manifest->ggml_type, t.up.manifest->ggml_type, t.down.manifest->ggml_type));
         }
         if (t.fused_gate_up || t.gate.runtime->address != p[0].tensors.gate.runtime->address ||
             t.up.runtime->address != p[0].tensors.up.runtime->address ||
@@ -4760,6 +4790,29 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
     out.up = reinterpret_cast<const void*>(t.up.runtime->address);
     out.down = reinterpret_cast<const void*>(t.down.runtime->address);
     return out;
+}
+// A decode window or cohort step of a layer whose three routed banks the bound rot-lut pack serves, under a
+// configuration outside the exact profile (the A8 union profiles): the step runs the grouped rot-lut trait of the exact
+// union (one CSR plan, rot_lut_rows_enqueue, single read of every touched expert) instead of the A8 union, as the
+// plain step runs the pack instead of the A8 launch. The union workspace is the same retained extent
+// (q51_known_rows::required_scratch_bytes of the step's rows); each row's [gate | up] slots and accumulation follow the
+// serial temporary block. A shape the exact union does not take keeps the A8 union (one strix-decline/v1 row).
+bool rot_lut_window_layer(std::span<const ExecutionDispatchContext> rows, const HipMoeExpertsLauncherConfig& config) {
+    if (hip_rot_lut::bound_count() == 0U || rows.empty() || moe_exact_window_rows_profile(config)) return false;
+    auto views = rot_lut_row_views(config);
+    const auto first = prepare_moe_experts(rows.front(), &views);
+    if (!rot_lut_routed_bound(config, first.tensors)) return false;
+    const auto n = rows.size();
+    const char* why = !config.deferred_moe_status || config.activation != HipActivationStorage::bf16 ?
+            "phase=window the step is not a BF16 deferred-status step" :
+        config.hidden_size % kExactOut || config.intermediate_size % kExactOut ? "phase=window geometry outside the exact union" :
+        known_window_cohort_active() ? (n < 4U || n > kCohortOperatorMaxRows ? "phase=cohort a union outside 4 .. 128 rows" : nullptr) :
+        n != 2U && n != 4U && n != 8U ? "phase=window a window outside R2 / R4 / R8" : nullptr;
+    if (why) {
+        hip_rot_lut::record_site_decline("routed_experts", why);
+        return false;
+    }
+    return static_cast<bool>(rot_lut_routed_banks(config, first.tensors, first.temporary));  // records its own refusal
 }
 #include "moe_core/hip_moe_exact_rows.inc"
 #include "moe_core/hip_moe_rot_lut_rows.inc"
@@ -4944,7 +4997,11 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
     if (prefill) {
         if (hip_rot_lut::bound_count() != 0U && !x.rows.empty() && rot_lut_routed_bound(config, x.rows.front().tensors))
             hip_rot_lut::record_site_decline("routed_experts", "phase=prefill full-T step runs the stored experts");
-    } else if (exact_rot_lut_rows_enqueue(config, x, count, active)) return;
+    } else if (exact_rot_lut_rows_enqueue(config, x, count, active)) {
+        return;
+    } else if (!moe_exact_window_rows_profile(config)) {  // a rot-lut A8 step (rot_lut_window_layer admitted the pack)
+        throw std::logic_error("known-window rot-lut routed rows: the pack evaluation refused an admitted A8 step");
+    }
     if constexpr (std::is_same_v<Addr<float>, ExactAddr<float>>) {
         if (!x.wave) { exact_serial_rows_enqueue(config, x, count, active); return; }
     }
@@ -5303,7 +5360,10 @@ bool moe_experts_known_window_exact_cohort_layer(const ExecutionDispatchContext&
 
 void moe_experts_known_window_rows_preflight(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& workspace, MoeExactSerialScratch serial) {
-    if (moe_exact_window_rows_profile(config)) { (void)prepare_exact_known_rows(rows,config,workspace,serial,false); return; }
+    if (const bool rot_lut = rot_lut_window_layer(rows, config); rot_lut || moe_exact_window_rows_profile(config)) {
+        (void)prepare_exact_known_rows(rows, config, workspace, serial, false, rot_lut);
+        return;
+    }
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     strix::require_q4k_a8_runtime("known-window routed rows require built A8 runtime");
     (void)prepare_known_moe_rows(rows,config,workspace);
@@ -5315,14 +5375,15 @@ void moe_experts_known_window_rows_preflight(std::span<const ExecutionDispatchCo
 void moe_experts_known_window_rows_launch(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& workspace, std::uint32_t active_rows,
     MoeExactSerialScratch serial) {
-    if (moe_exact_window_rows_profile(config)) {
+    // The exact profile, or a layer the bound rot-lut pack serves under A8 (rot_lut_window_layer): the exact union.
+    if (const bool rot_lut = rot_lut_window_layer(rows, config); rot_lut || moe_exact_window_rows_profile(config)) {
         const auto count = static_cast<std::uint32_t>(rows.size());
         if (known_window_cohort_active())
             exact_known_rows_enqueue(config,
-                prepare_exact_known_rows<true, ExactCohortAddr>(rows, config, workspace, {}, false),
+                prepare_exact_known_rows<true, ExactCohortAddr>(rows, config, workspace, {}, false, rot_lut),
                 count, active_rows);
         else
-            exact_known_rows_enqueue(config, prepare_exact_known_rows(rows, config, workspace, serial, false),
+            exact_known_rows_enqueue(config, prepare_exact_known_rows(rows, config, workspace, serial, false, rot_lut),
                 count, active_rows);
         return;
     }
@@ -5339,7 +5400,8 @@ bool moe_experts_known_window_rows_launch_combined(std::span<const ExecutionDisp
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& workspace,
     std::span<const void* const> combine_shared, std::span<const void* const> combine_routed,
     std::span<void* const> combine_output, const std::function<void()>& before_commit, std::uint32_t active_rows) {
-    if (moe_exact_window_rows_profile(config)) return false;  // the exact rows keep their separate commit
+    // The exact rows (and a rot-lut layer's exact union under A8) keep their separate commit.
+    if (moe_exact_window_rows_profile(config) || rot_lut_window_layer(rows, config)) return false;
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     strix::require_q4k_a8_runtime("known-window routed rows require built A8 runtime");
     const auto prepared=prepare_known_moe_rows(rows,config,workspace);
@@ -6127,9 +6189,14 @@ Result run(const Case& c, std::uint64_t seed) {
     config.intermediate_size = I;
     config.expert_count = E;
     config.top_k = K;
-    for (std::uint32_t r = 0; r < R; ++r)
+    auto* unfused_slots = static_cast<float*>(owned.bytes(slot_bytes, 0x3F));
+    auto* unfused_out = static_cast<float*>(owned.bytes(out_bytes, 0));
+    for (std::uint32_t r = 0; r < R; ++r) {
         launch_rot_lut_routed_rows<std::uint16_t>(config, banks, d_hidden + static_cast<std::size_t>(r) * H, d_routes + r * K,
             d_weights + r * K, ref_slots + r * slot_floats, ref_out + static_cast<std::size_t>(r) * H, status);
+        launch_rot_lut_routed_rows<std::uint16_t>(config, banks, d_hidden + static_cast<std::size_t>(r) * H, d_routes + r * K,
+            d_weights + r * K, unfused_slots + r * slot_floats, unfused_out + static_cast<std::size_t>(r) * H, status, false);
+    }
     const auto grouped = [&]<template <class> class Addr>(const Addr<const std::uint16_t>& hidden_at,
         const Addr<const std::uint32_t>& route_at, const Addr<const float>& weight_at, const Addr<float>& slots_at,
         const Addr<float>& out_at) {
@@ -6175,6 +6242,8 @@ Result run(const Case& c, std::uint64_t seed) {
     result.slot_differing_bytes = differing(ref_slots, grouped_slots, slot_bytes);
     result.output_bytes = out_bytes;
     result.output_differing_bytes = differing(ref_out, grouped_out, out_bytes);
+    result.unfused_slot_differing_bytes = differing(ref_slots, unfused_slots, slot_bytes);
+    result.unfused_output_differing_bytes = differing(ref_out, unfused_out, out_bytes);
     return result;
 }
 }  // namespace moe_rot_lut_rows_probe

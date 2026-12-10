@@ -275,6 +275,10 @@ void native_handoff() {
     CHECK(handed && handed->native_profile && !handed->profile && handed->print_effective_config);
     CHECK(invoke({"--native-profile", "--profile", "fast"}, handed, error) == 0);
     CHECK(handed && handed->native_profile && handed->profile == strix::profile::Name::fast);
+    // --loop / --loop-exit reach the backend launcher on a non-pair handoff, so its effective configuration states the
+    // same loop decision as strix run|serve.
+    CHECK(invoke({"--loop", "off", "--loop-exit", "off", "--print-effective-config"}, handed, error) == 0);
+    CHECK(handed && !handed->pair && handed->loop == "off" && handed->loop_exit == "off");
     CHECK(invoke({"--native-profile", "--native-profile"}, handed, error) == 2);
     CHECK(!handed && error.find("duplicate --native-profile") != std::string::npos);
     CHECK(invoke({"--pair", "--replica", "a:8080", "--replica", "b:8080",

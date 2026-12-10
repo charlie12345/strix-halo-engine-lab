@@ -104,7 +104,8 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                     "  (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
                     "  --pair-mode auto|replica|split|disaggregate (native HIP route of every family: the engine's own\n"
                     "              ledger where it reads the option, the model's [multi_device] declaration otherwise)\n"
-                    "  --pair --replica URL --replica URL (route to two running workers)\n"
+                    "  --pair --replica URL --replica URL [--placement replica] [-- ROUTER_OPTIONS]\n"
+                    "              (route to two running workers through strix-router, e.g. -- --preset optimal)\n"
                     "  Family options: --pair-form --pair-cut --pair-placement --pair-split-tail\n"
                     "                  --pair-receipt --pair-timing --pair-port --pair-mbps --pair-decode-batch\n"
                     "  --prefix-cache-intermediate-limit N\n"
@@ -260,7 +261,9 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             if (!shell.launch) throw std::invalid_argument("this server shell has no pair router launcher");
             if (pair_mode || std::ranges::any_of(selection.arguments, pair::is_mode_option))
                 throw std::invalid_argument("set --pair-mode when starting workers before launching their router");
-            if (family_inspect || device_count.value_or(1U) > 1U || request.placement.placement ||
+            // --placement replica is forwarded to the router's admission (strix/serve/router_options.hpp).
+            if (family_inspect || device_count.value_or(1U) > 1U ||
+                (request.placement.placement && request.placement.placement != profile::multi_device::Form::replica) ||
                 request.placement.prompt_rows || request.placement.ready_requests > 1)
                 throw std::invalid_argument("--pair has its own placement and cannot be combined with worker inspection");
             return shell.launch(selection, request, out);

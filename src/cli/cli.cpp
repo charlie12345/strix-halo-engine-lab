@@ -4,6 +4,7 @@
 #include "strix/pair/mode.hpp"
 #include "strix/profile/all_on.hpp"
 #include "strix/serve/prefix_mark_options.hpp"
+#include "strix/serve/router_options.hpp"
 #include "strix/profile/loop.hpp"
 #include "strix/profile/pair_mode.hpp"
 #include "detail.hpp"
@@ -263,6 +264,13 @@ Request parse(const std::vector<std::string>& args) {
             r.placement = value();
             if (!profile::multi_device::parse_form(r.placement))
                 invalid("--placement requires single, replica, layers, tensor, speculation, hybrid_ep_tp or prefill_decode");
+        } else if (r.verb == Verb::serve && arg != "--placement" && serve::router_options::find(arg) &&
+                   serve::router_options::find(arg)->forwarded) {
+            // A strix-router option (strix/serve/router_options.hpp): only a --pair launch accepts it.
+            std::optional<std::string_view> inline_value;
+            const auto* option = serve::router_options::find(arg, &inline_value);
+            r.router_args.push_back(arg);
+            if (option->takes_value && !inline_value) r.router_args.push_back(value());
         } else if (r.verb == Verb::plan && arg == "--devices" && r.devices.empty())
             r.devices = value();
         else if (r.verb == Verb::plan && arg == "--context" && !r.context)
@@ -411,6 +419,10 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
                 cmd.args.insert(cmd.args.end(), {"--placement-prompt-rows", std::to_string(*req.placement_prompt_rows)});
             if (!req.placement.empty()) cmd.args.insert(cmd.args.end(), {"--placement", req.placement});
             if (!req.pair_mode.empty()) cmd.args.emplace_back(pair::mode_argument(pair::parse_mode(req.pair_mode)));
+            // strix-serve runs the same --loop resolver (strix/profile/loop.hpp) and states it in its own
+            // effective configuration, so the shell receives the request unchanged.
+            if (!req.loop.empty()) cmd.args.insert(cmd.args.end(), {"--loop", req.loop});
+            if (!req.loop_exit.empty()) cmd.args.insert(cmd.args.end(), {"--loop-exit", req.loop_exit});
             if (req.print_effective_config) cmd.args.emplace_back("--print-effective-config");
             cmd.args.emplace_back("--");
             cmd.args.insert(cmd.args.end(), rest.begin(), rest.end());
@@ -452,12 +464,18 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     if (req.pair || !req.pair_replicas.empty()) {
         if (!req.pair || req.verb != Verb::serve) invalid("--replica requires serve --pair");
         if (req.pair_replicas.size() != 2U) invalid("--pair requires two --replica endpoints");
-        if (!req.asset.empty() || !req.args.empty() || !req.backend.empty() || !req.topology.empty() || !req.pair_mode.empty() ||
+        if (!req.asset.empty() || !req.backend.empty() || !req.topology.empty() || !req.pair_mode.empty() ||
             !req.rank.empty() || req.native_profile || req.kv.given() || req.all_on ||
             !req.all_on_band.empty() || !req.loop.empty() || !req.loop_exit.empty() ||
-            req.device_count > 1U || req.concurrency > 1U || req.placement_prompt_rows || !req.placement.empty() ||
-            req.prefix_intermediate_limit)
+            req.device_count > 1U || req.concurrency > 1U || req.placement_prompt_rows ||
+            (!req.placement.empty() && req.placement != "replica") || req.prefix_intermediate_limit)
             invalid("--pair routes to running workers. Specify engine options when launching the workers");
+        // Router options (before or after `--`): one table with strix-router, which checks their values. An explicit
+        // --placement replica is the router's admission of a model that declares the form without defaulting to it.
+        auto router_args = req.router_args;
+        if (!req.placement.empty()) router_args.insert(router_args.begin(), {"--placement", req.placement});
+        const auto forwarded = serve::router_options::launcher_arguments(req.args);
+        router_args.insert(router_args.end(), forwarded.begin(), forwarded.end());
         auto executable = bin / "strix-router";
 #if defined(_WIN32)
         executable += ".exe";
@@ -472,11 +490,14 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         for (const auto& endpoint : req.pair_replicas)
             command.args.insert(command.args.end(), {"--replica", endpoint});
         if (req.profile) command.args.insert(command.args.end(), {"--profile", std::string(profile::tier_word(*req.profile))});
+        command.args.insert(command.args.end(), router_args.begin(), router_args.end());
         if (req.print_effective_config) command.args.emplace_back("--print-effective-config");
         if (!req.dry_run) return execute(command);
         out << command_line(command) << '\n';
         return 0;
     }
+    if (!req.router_args.empty())
+        invalid(req.router_args.front() + " is a strix-router option: it requires serve --pair --replica URL --replica URL");
     if (description && req.asset.empty() && req.args.empty() && alias(entry, req.model)) {
         auto local = profile::load_model_launch(".", entry.name, req.verb == Verb::serve ? "serve" : "run");
         req.asset = std::move(local.asset);

@@ -752,7 +752,9 @@ void incumbent_defaults() {
     auto status = router_status(front.port);
     require(status.find("work_policy")->as_string() == "count" && !status.find("work_aware") &&
             !status.find("slot_cap")->as_bool() && !status.find("idle_peer_guard")->as_bool() &&
-            number(status, "cohort_dilation") == 0.0 && status.find("estimator_source")->as_string() == "off",
+            number(status, "cohort_dilation") == 0.0 && status.find("estimator_source")->as_string() == "off" &&
+            status.find("policy_preset")->as_string() == "incumbent" &&
+            status.find("kv_reservation")->as_string() == "off",
         "status reports the incumbent policy");
     // No slot cap: a third concurrent generation is forwarded past two one-slot workers, as before.
     a.slots_total = b.slots_total = 1;
@@ -1233,6 +1235,47 @@ void worker_published_kv() {
     require(full.head.status == 503 && body.find("KV capacity") != std::string::npos, "both pools too full: 503");
 }
 
+// The `--preset optimal` KV form: the published credit is adopted only while every healthy worker publishes a layout
+// and its free KV, so a worker that publishes neither is never excluded by a credit it cannot be checked against.
+void preset_published_kv() {
+    FakeReplica a("A"), b("B");
+    a.kv_per_token = 100;
+    a.kv_free = 10'000;            // room for 100 tokens: too little for the request below
+    b.kv_per_token = 0;            // publishes no layout
+    b.kv_free = -1;                // and no free KV
+    ReplicaProxyConfig config;
+    config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+    config.kv_from_workers = true;
+    config.kv_require_every_worker = true;
+    config.policy_preset = "optimal";
+    ReplicaProxy proxy(config);
+    proxy.refresh();
+    Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+    auto status = router_status(front.port);
+    require(status.find("kv_bytes_per_token") == nullptr &&
+            status.find("kv_reservation")->as_string() == "worker-if-every-worker-publishes" &&
+            status.find("policy_preset")->as_string() == "optimal",
+        "one worker without a published layout: no credit is adopted");
+    const std::string prompt = "{\"prompt\":\"" + std::string(2000, 'k') + "\",\"max_tokens\":64,\"stream\":true}";
+    std::string body;
+    for (int i = 0; i < 2; ++i) {
+        const auto r = http_fetch(to(front.port, "POST", "/v1/completions", prompt), body);
+        require(r.ok && r.head.status == 200, "without an adopted credit every worker stays placeable");
+    }
+    // Every worker publishes: the credit is adopted and the request avoids the worker without room.
+    b.kv_per_token = 100;
+    b.kv_free = 10'000'000;
+    proxy.refresh();
+    status = router_status(front.port);
+    require(number(status, "kv_bytes_per_token") == 100.0 &&
+            status.find("kv_bytes_per_token_source")->as_string() == "worker", "every worker publishes: adopted");
+    for (int i = 0; i < 3; ++i) {
+        const auto r = http_fetch(to(front.port, "POST", "/v1/completions", prompt), body);
+        require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "1",
+            "the adopted credit keeps the request off the worker without room");
+    }
+}
+
 // A session can exist on more than one worker (it moved while its holder was away). Its delete reaches every
 // healthy replica; a session command binds a session only where it succeeded; a command for a session a worker does
 // not hold binds nothing.
@@ -1478,7 +1521,7 @@ int main(int argc, char** argv) {
             selected != "legacy-worker" && selected != "auth-error" && selected != "live-estimators" &&
             selected != "slot-cap-queue" && selected != "published-kv" && selected != "incumbent-defaults" &&
             selected != "sse-token-events" && selected != "prefill-comments" && selected != "queue-order" &&
-            selected != "session-fanout"))
+            selected != "session-fanout" && selected != "preset-kv"))
             throw std::invalid_argument("unknown replica proxy test selector");
         if (selected.empty() || selected == "scoped-alias") scoped_alias();
         if (selected.empty() || selected == "scoped-uri") scoped_uri();
@@ -1500,6 +1543,7 @@ int main(int argc, char** argv) {
         if (selected.empty() || selected == "queue-order") queue_keeps_arrival_order();
         if (selected.empty() || selected == "slot-cap-queue") slot_cap_queue();
         if (selected.empty() || selected == "published-kv") worker_published_kv();
+        if (selected.empty() || selected == "preset-kv") preset_published_kv();
         if (selected.empty() || selected == "session-fanout") session_delete_fanout();
         if (selected.empty()) run();
     } catch (const std::exception& e) {

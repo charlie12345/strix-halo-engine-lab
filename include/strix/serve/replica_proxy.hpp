@@ -46,6 +46,13 @@ struct ReplicaProxyConfig {
     // kv_from_workers adopts the value the workers publish in their status capacity (`kv_bytes_per_token`).
     std::uint64_t kv_bytes_per_token = 0;
     bool kv_from_workers = false;  // opt-in; a non-zero kv_bytes_per_token wins over the published value
+    // With kv_from_workers: adopt the published value only while every healthy worker publishes both
+    // `kv_bytes_per_token` and `kv_bytes_free`; otherwise reserve nothing, so a worker that publishes no KV is never
+    // excluded by the credit (the `--preset optimal` KV form, strix/serve/router_options.hpp).
+    bool kv_require_every_worker = false;
+    // Name of the policy preset the switches above came from ("incumbent" unless --preset chose one), reported by
+    // GET /router/status. Reporting only: the switches themselves decide placement.
+    std::string policy_preset = "incumbent";
     bool idle_peer_guard = false;  // an idle replica takes a request from a busy replica that holds its prefix
     bool slot_cap = false;         // never forward more generation requests to a worker than its slots_total
     // Idle-peer guard: shortest matched prefix (estimated tokens) a busy holder keeps. 0 = by block size: one block

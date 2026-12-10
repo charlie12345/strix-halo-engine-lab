@@ -368,7 +368,13 @@ std::uint64_t ReplicaProxy::kv_bytes_per_token() const {
     if (!config_.kv_from_workers) return 0;  // a published value reserves nothing until the deployment opts in
     // Workers of one admitted execution publish one layout; the largest value is the safe credit otherwise.
     std::uint64_t published = 0;
-    for (const auto& state : states_) if (state.healthy) published = std::max(published, state.kv_bytes_per_token);
+    for (const auto& state : states_) {
+        if (!state.healthy) continue;
+        // A worker without a published layout or free KV would never be chosen once a credit is reserved.
+        if (config_.kv_require_every_worker && (state.kv_bytes_per_token == 0U || !state.capacity.kv_bytes_free))
+            return 0;
+        published = std::max(published, state.kv_bytes_per_token);
+    }
     return published;
 }
 
@@ -421,6 +427,9 @@ Json ReplicaProxy::status() const {
         out.set("kv_bytes_per_token", Json(kv));
         out.set("kv_bytes_per_token_source", Json(config_.kv_bytes_per_token ? "config" : "worker"));
     }
+    out.set("kv_reservation", Json(config_.kv_bytes_per_token ? "config" : !config_.kv_from_workers ? "off"
+        : config_.kv_require_every_worker ? "worker-if-every-worker-publishes" : "worker"));
+    out.set("policy_preset", Json(config_.policy_preset));
     out.set("idle_peer_guard", Json(config_.idle_peer_guard));
     out.set("slot_cap", Json(config_.slot_cap));
     out.set("cohort_dilation", Json(config_.cohort_dilation));

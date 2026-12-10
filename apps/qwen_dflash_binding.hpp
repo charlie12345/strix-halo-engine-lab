@@ -168,9 +168,9 @@ namespace detail {
     b.vocab = static_cast<std::uint32_t>(model.vocab_size);
     b.max_positions = static_cast<std::uint32_t>(o.context_tokens);
     b.tap_point = tap_point(o);
-    b.embed_q8 = q8_table(manifest, residency, model, "token_embd.weight");
+    b.embed = q8_table(manifest, residency, model, "token_embd.weight");
     b.embed_rows = b.vocab;
-    b.head_q8 = q8_table(manifest, residency, model, "output.weight");
+    b.head_table = q8_table(manifest, residency, model, "output.weight");
     // Shortlist head policy of the model file ([drafter.policy.block_shortlist]); other models leave it unset.
     if (model.name == model_data::qwen4_35b_a3b::name) {
         namespace policy = model_data::qwen4_35b_a3b::drafter::policy::block_shortlist;

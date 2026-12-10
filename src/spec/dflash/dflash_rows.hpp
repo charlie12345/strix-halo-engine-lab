@@ -622,6 +622,223 @@ struct Q8RowsToBf16 {
     }
 };
 
+// A target table read in place in its checkpoint layout: [rows][width], each row a whole number of blocks. Q8_0 is the
+// Q8Rows statement above (the same value function, so a Q8_0 table decodes to the same bits through either view); the
+// other formats are the checkpoint's own (weight::ggml_exact) or plain BF16 / FP16 / FP32 elements. A target whose
+// embedding or head is stored in any of them lends the resident bytes: no BF16 copy of the table exists.
+enum class TableFormat : std::uint8_t { q8_0, q5_1, q4_k, q6_k, bf16, f16, f32 };
+
+// The format of a GGML tensor type id (0 F32, 1 F16, 7 Q5_1, 8 Q8_0, 12 Q4_K, 14 Q6_K, 30 BF16). False: a type this
+// view does not read.
+[[nodiscard]] constexpr bool table_format_of_ggml(std::uint32_t ggml_type, TableFormat& out) noexcept {
+    switch (ggml_type) {
+    case 0U: out = TableFormat::f32; return true;
+    case 1U: out = TableFormat::f16; return true;
+    case 7U: out = TableFormat::q5_1; return true;
+    case 8U: out = TableFormat::q8_0; return true;
+    case 12U: out = TableFormat::q4_k; return true;
+    case 14U: out = TableFormat::q6_k; return true;
+    case 30U: out = TableFormat::bf16; return true;
+    default: return false;
+    }
+}
+[[nodiscard]] constexpr const char* table_format_name(TableFormat format) noexcept {
+    switch (format) {
+    case TableFormat::q8_0: return "q8_0";
+    case TableFormat::q5_1: return "q5_1";
+    case TableFormat::q4_k: return "q4_k";
+    case TableFormat::q6_k: return "q6_k";
+    case TableFormat::bf16: return "bf16";
+    case TableFormat::f16: return "f16";
+    case TableFormat::f32: return "f32";
+    }
+    return "unknown";
+}
+
+struct TableRows {
+    const std::uint8_t* bytes = nullptr;
+    std::uint32_t rows = 0U, width = 0U;
+    TableFormat format = TableFormat::q8_0;
+
+    [[nodiscard]] STRIX_DFLASH_HD static constexpr std::uint32_t block_values(TableFormat format) {
+        return format == TableFormat::q8_0 || format == TableFormat::q5_1 ? 32U
+            : format == TableFormat::q4_k || format == TableFormat::q6_k ? 256U : 1U;
+    }
+    [[nodiscard]] STRIX_DFLASH_HD static constexpr std::uint32_t block_bytes(TableFormat format) {
+        return format == TableFormat::q8_0 ? 34U : format == TableFormat::q5_1 ? 24U
+            : format == TableFormat::q4_k ? 144U : format == TableFormat::q6_k ? 210U
+            : format == TableFormat::f32 ? 4U : 2U;
+    }
+    [[nodiscard]] static constexpr std::uint64_t row_bytes(TableFormat format, std::uint32_t width) {
+        return std::uint64_t{width} / block_values(format) * block_bytes(format);
+    }
+    [[nodiscard]] static constexpr std::uint64_t byte_size(TableFormat format, std::uint32_t rows, std::uint32_t width) {
+        return std::uint64_t{rows} * row_bytes(format, width);
+    }
+    [[nodiscard]] constexpr bool valid() const {
+        return bytes != nullptr && rows != 0U && width != 0U && width % block_values(format) == 0U;
+    }
+    [[nodiscard]] constexpr Q8Rows q8() const { return {bytes, rows, width}; }
+    [[nodiscard]] STRIX_DFLASH_HD float value(std::uint32_t row, std::uint32_t column) const {
+        const std::uint32_t values = block_values(format);
+        const auto* block = bytes + std::size_t{row} * (std::size_t{width} / values * block_bytes(format)) +
+                            std::size_t{column / values} * block_bytes(format);
+        const std::uint32_t at = column % values;
+        switch (format) {
+        case TableFormat::q8_0: return weight::ggml_exact::q8_0_value(block, at);
+        case TableFormat::q5_1: return weight::ggml_exact::q5_1_value(block, at);
+        case TableFormat::q4_k: return weight::ggml_exact::q4_k_value(block, at);
+        case TableFormat::q6_k: return weight::ggml_exact::q6_k_value(block, at);
+        case TableFormat::bf16: return decode_bf16(weight::ggml_exact::load16(block));
+        case TableFormat::f16: return weight::ieee_half::decode(weight::ggml_exact::load16(block));
+        case TableFormat::f32:
+            return weight::scalar_float::u2f(std::uint32_t{block[0]} | (std::uint32_t{block[1]} << 8U) |
+                                             (std::uint32_t{block[2]} << 16U) | (std::uint32_t{block[3]} << 24U));
+        }
+        return 0.0F;
+    }
+};
+
+// EmbedBlock over a table in its checkpoint layout: row 0 the anchor, the others the fill token, each value the
+// table's own decoded value (for Q8_0 the bits of Q8EmbedBlock).
+struct TableEmbedBlock {
+    TableRows table;
+    std::uint32_t anchor, fill;
+    unsigned width;
+    float* output;               // [rows][width]
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto r = static_cast<unsigned>(i / width), c = static_cast<unsigned>(i % width);
+        output[i] = table.value(r == 0U ? anchor : fill, c);
+    }
+};
+
+struct TableEmbedBlocks {
+    TableEmbedBlock block;
+    const LaneInput* lanes;
+    unsigned rows;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto stride = std::size_t{rows} * block.width;
+        const auto lane = i / stride;
+        auto body = block;
+        body.anchor = lanes[lane].anchor;
+        body.output += lane * stride;
+        body(i % stride);
+    }
+};
+
+// Raw head logits against a table in a layout other than Q8_0 (Q8HeadRows is the Q8_0 head): logits[row][id] = the sum
+// over 32-column groups, in column order, of (sum_c w_c * x_c in column order), w the table's decoded values. As in
+// Q8HeadRows an element reads its head row once for every hidden row of the launch (count in [1, kRows]).
+struct TableHeadRows {
+    static constexpr unsigned kRows = Q8HeadRows::kRows;
+    TableRows head;
+    const float* rows;           // [count][head.width]
+    float* logits;               // [count][head.rows]
+    unsigned count;
+    STRIX_DFLASH_HD void operator()(std::size_t id) const {
+        const float* x[kRows];
+        float sum[kRows] = {};
+        for (unsigned r = 0U; r < kRows; ++r) x[r] = rows + std::size_t{r < count ? r : count - 1U} * head.width;
+        for (std::uint32_t first = 0U; first < head.width; first += 32U) {
+            const std::uint32_t take = head.width - first < 32U ? head.width - first : 32U;
+            float weights[32];
+            for (std::uint32_t c = 0U; c < take; ++c)
+                weights[c] = head.value(static_cast<std::uint32_t>(id), first + c);
+            for (unsigned r = 0U; r < kRows; ++r) {
+                float part = 0.0F;
+                for (std::uint32_t c = 0U; c < take; ++c) part += weights[c] * x[r][first + c];
+                sum[r] += part;
+            }
+        }
+        for (unsigned r = 0U; r < kRows; ++r)
+            if (r < count) logits[std::size_t{r} * head.rows + id] = sum[r];
+    }
+};
+
+// The candidate ids of a shortlist pass over a head read in place (strix/spec/dflash/shortlist_head.hpp): candidate
+// index c < static_rows is id c; index static_rows + t is tail_ids[t] (the control ids, then the hot-rare slots;
+// kShortlistNoToken: an empty slot, never scored). Passed by value to the device bodies.
+inline constexpr std::uint32_t kShortlistNoToken = 0xffffffffU;
+struct ShortlistIds {
+    std::uint32_t static_rows = 0U, tail_rows = 0U, vocab = 0U;
+    const std::uint32_t* tail_ids = nullptr;   // [tail_rows], distinct ids >= static_rows
+    [[nodiscard]] STRIX_DFLASH_HD std::uint32_t candidates() const { return static_rows + tail_rows; }
+    [[nodiscard]] STRIX_DFLASH_HD std::uint32_t id(std::size_t candidate) const {
+        return candidate < static_rows ? static_cast<std::uint32_t>(candidate) : tail_ids[candidate - static_rows];
+    }
+};
+
+// The value every logit outside the candidates of a shortlist pass holds: finite (the top-k rejects a non-finite
+// logit) and below every score a head can produce (-FLT_MAX).
+STRIX_DFLASH_HD inline float shortlist_masked_logit() { return weight::scalar_float::u2f(0xff7fffffU); }
+
+// Element i sets one logit of the plane's non-static columns [static_rows, vocab) of one hidden row to the masked
+// value: the plane a shortlist pass then writes its tail candidates into. Launch: count * (vocab - static_rows).
+struct MaskShortlistTail {
+    float* logits;               // [count][vocab]
+    std::uint32_t static_rows, vocab;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const std::size_t span = vocab - static_rows;
+        logits[i / span * vocab + static_rows + i % span] = shortlist_masked_logit();
+    }
+};
+
+// Q8HeadRows over the candidates of a shortlist pass: one element per candidate, the statement, order and operand
+// types of Q8HeadRows for that candidate's id, stored at logits[row][id]. A candidate's logit is therefore the bits
+// the full Q8_0 head gives the same (row, id); only the ids that are scored differ. Launch: ids.candidates() elements
+// after MaskShortlistTail on the same stream.
+struct Q8ShortlistHeadRows {
+    Q8HeadRows head;             // head.logits is the plane [count][head.head.rows]
+    ShortlistIds ids;
+    STRIX_DFLASH_HD void operator()(std::size_t candidate) const {
+        const std::uint32_t id = ids.id(candidate);
+        if (id == kShortlistNoToken || id >= head.head.rows) return;
+        head(id);
+    }
+};
+// The same over a table in another layout (TableHeadRows).
+struct TableShortlistHeadRows {
+    TableHeadRows head;
+    ShortlistIds ids;
+    STRIX_DFLASH_HD void operator()(std::size_t candidate) const {
+        const std::uint32_t id = ids.id(candidate);
+        if (id == kShortlistNoToken || id >= head.head.rows) return;
+        head(id);
+    }
+};
+
+// A head that scores row windows into compact buffers (strix/spec/dflash/draft_head.hpp): the two copies that place
+// its scores in the logit plane. Element i of ScatterShortlistStatic copies one static score; element i of
+// ScatterShortlistTail copies one tail score to its id's column (an empty slot stores nothing). Launches:
+// count * static_rows and count * tail_rows elements, after MaskShortlistTail on the same stream.
+struct ScatterShortlistStatic {
+    const float* scores;         // [count][static_rows]
+    float* logits;               // [count][vocab]
+    std::uint32_t static_rows, vocab;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        logits[i / static_rows * vocab + i % static_rows] = scores[i];
+    }
+};
+struct ScatterShortlistTail {
+    const float* scores;         // [count][ids.tail_rows]
+    float* logits;               // [count][ids.vocab]
+    ShortlistIds ids;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const std::uint32_t id = ids.tail_ids[i % ids.tail_rows];
+        if (id == kShortlistNoToken || id >= ids.vocab) return;
+        logits[i / ids.tail_rows * ids.vocab + id] = scores[i];
+    }
+};
+
+// Tail rows of the candidate ids to rewrite: tail_ids[row] = token (kShortlistNoToken: empty the row). Update is
+// {row, token} (shortlist::TailUpdate). Launch: one element per update.
+template <class Update>
+struct StoreShortlistTailIds {
+    const Update* updates;       // [count], distinct rows
+    std::uint32_t* tail_ids;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const { tail_ids[updates[i].row] = updates[i].token; }
+};
+
 // Skip each block's anchor and keep the proposal rows contiguous for the LM head.
 struct PackHeadRows {
     const float* blocks;

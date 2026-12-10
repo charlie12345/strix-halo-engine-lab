@@ -13,6 +13,16 @@
 //     (restart() is reported: the caller clears its failure word) and reopens a closed ledger;
 //   - a position at or past the capacity, a commit over a position that misses a tap, and a commit behind the
 //     frontier close the ledger until the next sequence. closed() names the reason; a closed ledger stores nothing.
+//
+// Windowed plane (commit_through(end, window), serves(anchor, window)): a drafter with a sliding context of `window`
+// rows reads only the positions [anchor - window, anchor) of the plane, so a target need not tap every row it
+// commits: a tiled prompt block taps its last rows (prefill_tap_rows), a restored prefix taps none. The ledger
+// then keeps base(): the lowest position such that every position of [base, committed) holds all its taps. A
+// committed position without its taps does not close a windowed ledger; it raises the base, and the plane serves an
+// anchor again once the held rows cover its window (serves()). A windowed commit behind the frontier (the target
+// resumed its sequence at a restored position without computing a row) rewinds like a tap below the frontier: the
+// plane keeps the positions before it. Position 0 keeps its meaning as the sequence start, so a block that begins at
+// position 0 always taps that row.
 // Home: shared (strix::spec::dflash).
 #include <cstdint>
 #include <stdexcept>
@@ -42,6 +52,8 @@ public:
         Capture verdict = Capture::store;
         if (position == 0U && (committed_ != 0U || (!pending_.empty() && (pending_.front() & bit) != 0U))) {
             committed_ = 0U;
+            base_ = 0U;
+            ++generation_;
             pending_.clear();
             closed_.clear();
             verdict = Capture::restart;
@@ -49,6 +61,8 @@ public:
             return Capture::ignore;
         } else if (position < committed_) {
             committed_ = position;
+            if (base_ > position) base_ = position;  // nothing below the resumed position is held
+            ++generation_;
             pending_.clear();
         }
         if (position >= capacity_) {
@@ -79,6 +93,41 @@ public:
         pending_.clear();
         return true;
     }
+    // The windowed commit: every position below `end` is committed, whether or not it was tapped. The positions of
+    // [committed, end) that end the range and hold all their taps join the held rows; an untapped or partly tapped
+    // position before them raises base() past it. `window` 0 (a drafter that reads the whole context) is the strict
+    // commit above. False only when the ledger is (or becomes) closed.
+    bool commit_through(std::uint64_t end, std::uint64_t window) {
+        if (window == 0U) return commit_through(end);
+        if (!closed_.empty()) return false;
+        if (end < committed_) {
+            // The target resumed its own sequence at `end` (a restored prefix): the rows below it stay held.
+            committed_ = end;
+            if (base_ > end) base_ = end;
+            ++generation_;
+            pending_.clear();
+            return true;
+        }
+        const auto rows = static_cast<std::size_t>(end - committed_);
+        std::size_t held = rows;  // offset of the first row of the complete suffix
+        while (held != 0U && held - 1U < pending_.size() && pending_[held - 1U] == all_) --held;
+        if (held != 0U) {
+            base_ = committed_ + held;
+            ++generation_;  // rows a reader may have taken as held are not
+        }
+        committed_ = end;
+        pending_.clear();
+        return true;
+    }
+    // A draft anchored at `anchor` reads the plane rows [anchor - window, anchor) (window 0: every row below the
+    // anchor): the plane serves it when it is committed exactly to the anchor and holds those rows.
+    [[nodiscard]] bool serves(std::uint64_t anchor, std::uint64_t window) const noexcept {
+        return closed_.empty() && committed_ == anchor && base_ <= window_floor(anchor, window);
+    }
+    [[nodiscard]] static constexpr std::uint64_t window_floor(std::uint64_t anchor, std::uint64_t window) noexcept {
+        return window != 0U && anchor > window ? anchor - window : 0U;
+    }
+
     // One position, in order (the serial route's per-row commit).
     bool commit(std::uint64_t position) {
         if (!closed_.empty()) return false;
@@ -95,6 +144,12 @@ public:
     }
 
     [[nodiscard]] std::uint64_t committed() const noexcept { return committed_; }
+    // The lowest position such that every position of [base, committed) holds all its taps.
+    [[nodiscard]] std::uint64_t base() const noexcept { return base_; }
+    // Changes whenever a committed row of the plane may have been replaced or dropped: a new sequence, a frontier
+    // that rewound, a commit that raised the base. A reader that projected rows of the plane keeps them while the
+    // generation it read them under still holds; plain commits of new rows do not change it.
+    [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
     [[nodiscard]] std::uint64_t capacity() const noexcept { return capacity_; }
     [[nodiscard]] const std::string& closed() const noexcept { return closed_; }
     // Positions after the frontier that hold at least one tap (diagnostics and tests).
@@ -108,9 +163,26 @@ private:
     unsigned taps_;
     std::uint64_t capacity_;
     std::uint32_t all_ = 0U;
-    std::uint64_t committed_ = 0U;
+    std::uint64_t committed_ = 0U, base_ = 0U, generation_ = 0U;
     std::vector<std::uint32_t> pending_;  // [position - committed_] -> stored taps
     std::string closed_;
 };
+
+// The rows of one computed block a windowed plane needs: a block of `rows` rows whose row 0 sits at `first_position`
+// taps its rows from the returned index on (its last `keep` rows; every row when it has no more), and row 0 as well
+// when the block starts the sequence (position 0, PostMixTapLedger's restart). `keep` 0: every row.
+// The union over consecutive blocks holds the last `keep` rows before any block end, so a prompt of any length leaves
+// the plane serving the anchors after it.
+struct PrefillTapRows {
+    std::uint32_t first = 0U;   // rows [first, rows) are tapped
+    bool sequence_start = false;  // row 0 is tapped too (first != 0 and the block starts at position 0)
+};
+[[nodiscard]] constexpr PrefillTapRows prefill_tap_rows(std::uint64_t first_position, std::uint32_t rows,
+                                                        std::uint64_t keep) noexcept {
+    PrefillTapRows out;
+    out.first = keep != 0U && rows > keep ? static_cast<std::uint32_t>(rows - keep) : 0U;
+    out.sequence_start = out.first != 0U && first_position == 0U;
+    return out;
+}
 
 }  // namespace strix::spec::dflash

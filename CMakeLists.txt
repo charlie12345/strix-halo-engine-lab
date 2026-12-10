@@ -5645,7 +5645,8 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     set_target_properties(strix-inkling2-mini-hip PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
 
     # Resident block drafter over a post-mix tap target (strix/spec/dflash/post_mix_drafter.hpp): the one HIP
-    # instantiation of the shared drafter for a target that lends Q8_0 tables. An entry point binds it through the host
+    # instantiation of the shared drafter for a target that lends its tables in their checkpoint layout (Q8_0, Q5_1,
+    # Q4_K, Q6_K, BF16, F16, F32 rows read in place). An entry point binds it through the host
     # interface and compiles no drafter kernel itself.
     add_library(strix_spec_dflash_post_mix_hip STATIC src/spec/dflash/post_mix_drafter.hip)
     target_include_directories(strix_spec_dflash_post_mix_hip PUBLIC include PRIVATE src "${STRIX_HIP_INCLUDE_DIR}")

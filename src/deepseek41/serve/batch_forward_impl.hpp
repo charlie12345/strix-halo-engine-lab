@@ -32,6 +32,9 @@
 #include "strix/ds41_engram_tp.hpp"
 #include "strix/ds41_touch_batch.hpp"
 #include "strix/ds41_exact_flags.hpp"
+#include "strix/ds41_head_rows.hpp"
+#include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/hip_ds41_attention.hpp"
 #include "strix/hip_ds41_expert_tp.hpp"
 #include "strix/hip_ds41_formats.hpp"
@@ -191,6 +194,9 @@ struct BatchForward::Impl {
     std::string trellis_announced;          // identity of the prepared sites (TrellisContext::announced_identity)
     std::uint64_t trellis_device = 0;       // weights + staging + HEADOUT rows + o_a group staging (== footprint().trellis)
     std::uint64_t trellis_library = 0;      // the library workspaces (queried at load; not in footprint())
+    // The bound hybrid head's row buffer, inside trellis_device (known only once the pack binds, so not in
+    // footprint().trellis; the residency ledger reserves it for a requested pack).
+    std::uint64_t hybrid_head_rows_bytes = 0;
     std::map<std::string, const ds41::TrellisSite*> trellis_sites;
     Dev<float> tr_gate, tr_up, tr_act;  // trellis shared expert [R][I] (F32)
     // STRIX_DS41_SHEXP_TP=1 (ds41-trellis-k5-v1:shexp-tp, as DeviceForward): per layer the rank slices this process runs;
@@ -220,12 +226,25 @@ struct BatchForward::Impl {
         bool operator==(const HeadBinding&) const = default;
     };
     ::strix::serve::DecodeOverlapAfterSubmit<::strix::serve::ForwardGraphs<HeadBinding, 16>> head_graphs;
+    // STRIX_HYBRID_ROT_LUT_PACK (strix/weight/hybrid_rot_lut_overlay.hpp, strix/ds41_hybrid_rot_lut.hpp), as
+    // DeviceForward: the vocabulary slices this process computes as row windows of a rot-lut head next to the model's
+    // own head, through the one shared launch (HybridDevice::launch). Empty (the default): the head step is the
+    // incumbent one, unchanged. It writes like HEADOUT (R1 in logits, R > 1 contiguous rows in head_rows), for one
+    // lane and for a cohort alike. The routed expert banks are never in the overlay.
+    ::strix::hip_rot_lut::HybridDevice hybrid;
+    std::vector<std::pair<ds41::VocabSlice, ::strix::hip_rot_lut::HybridDevice::HeadWindow>> hybrid_head;
+    // The slices of a head step that went to head_rows.
+    [[nodiscard]] std::size_t head_row_slices() const noexcept {
+        return hybrid_head.empty() ? trellis_head.size() : hybrid_head.size();
+    }
+    [[nodiscard]] const ds41::VocabSlice& head_row_slice(std::size_t k) const noexcept {
+        return hybrid_head.empty() ? trellis_head[k].first : hybrid_head[k].first;
+    }
+    // strix/ds41_head_rows.hpp: the one placement rule of both forwards.
     [[nodiscard]] std::pair<const float*, std::size_t> logits_rows(std::uint32_t first, std::uint32_t vocab) const {
-        if (head_rows_valid)
-            for (std::size_t k = 0; k < trellis_head.size(); ++k)
-                if (const auto& sl = trellis_head[k].first; sl.first == first)
-                    return {head_rows.p + k * row_capacity * sl.count, sl.count};
-        return {logits.p + first, vocab};
+        const auto at = ds41::head_rows_at(head_row_slices(), [this](std::size_t k) { return head_row_slice(k); },
+                                           head_rows_valid, first, vocab, row_capacity);
+        return {(at.in_head_rows ? head_rows.p : logits.p) + at.offset, at.pitch};
     }
     [[nodiscard]] const ds41::TrellisSite* trellis_site(const std::string& name) const {
         const auto it = trellis_sites.find(name);

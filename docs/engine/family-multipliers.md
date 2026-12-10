@@ -33,7 +33,7 @@ the run computes on a route that cannot honor it is refused by name instead.
 
 | family | paged KV | burst gear and paged lookup | rot-lut pack |
 |---|---|---|---|
-| Inkling 2 Mini (`src/inkling2/inkling2_mini_multipliers.hpp`) | refused by name: the resident decoder has no reader of the shared 64-token pages | chain arms of the command line and of the lone served lane | verified; head, dense and expert classes declined |
+| Inkling 2 Mini (`src/inkling2/inkling2_mini_multipliers.hpp`) | refused by name: the resident decoder has no reader of the shared 64-token pages | chain arms of the command line and of the lone served lane | HIP: head consumed by the resident forward (command line and server); dense and expert classes declined. CUDA: verified, every class declined |
 | Nemotron 3.5 Bolt E4B (`src/gemma4/engine/multipliers.hpp`) | refused by name: no decode attention launcher reads the shared pages | the DFlash draft session of the run, whichever arm holds it | refused by name: no binding |
 | Hy4 (`src/hy4/hy4_rot_lut.hpp`) | refused by name: the forward reads its contiguous KV | declined by record: no arm takes the shared gear or the lookup stream | verified; head, dense and expert classes declined; a split GGUF is refused |
 | ERNIE (`include/strix/ernie/rot_lut.hpp`) | refused by name: the forward reads its contiguous KV | declined by record: the `--draft` arms are the engine's own | verified; head class consumed on the rank that owns the whole head (device receipt and gate pending); dense and expert classes declined; the tensor-parallel pair declines every class |
@@ -87,12 +87,12 @@ a baseline run or a tier below the pack's first gate, a pack coded from another 
 the family's naming map does not declare, an expert entry of a tensor that is not a routed bank, and
 an entry whose checkpoint source differs from the bytes the pack was coded from.
 
-Each family declares the stage classes its forward executes from a pack (`stage_forms`). A class
-with no form is verified and recorded as a decline (`lever=STRIX_ROT_LUT_PACK:head|dense|moe`);
-nothing of it is uploaded and that stage is unchanged. The receipt line states the pack identity
-and, per class, the entry count and `consumed` or `declined`. A family turns a class on by binding
-the shared launcher through `hip_rot_lut_family.hpp` in that stage and passing its device receipt
-and quality gate; the pack then enters the run's identity.
+Each family declares the stage classes its forward executes from a pack (`stage_forms`). A bound
+pack is verified, and every class it covers that the forward does not execute is recorded as a
+decline (`lever=STRIX_ROT_LUT_PACK:head|dense|moe`): the matrices of that class are not uploaded
+and stay on the incumbent weights. The receipt line states the pack identity and, per class, the
+entry count and `consumed` or `declined`. A family turns a class on by binding the shared launcher
+through `hip_rot_lut_family.hpp` in that stage; the pack then enters the run's identity.
 
 ERNIE declares the head class. With a pack that holds `lm_head.weight`, every head launch (decode,
 verify and the last prompt row) on one node and on rank 1 of the layer pair evaluates the integer
@@ -102,6 +102,25 @@ layer pair uploads nothing. The drafter keeps its checkpoint head. Dense and rou
 same pack stay declined, and the tensor-parallel pair declines every class by name. The form
 compiles on the device target; its device execution receipt and gate v2 verdict are pending, so it
 is an explicit experiment: nothing runs unless `STRIX_ROT_LUT_PACK` is set.
+
+Inkling 2 Mini declares the head class on HIP. The resident decoder
+(`src/serve/resident_decoder.hpp`) takes a head overlay (`bind_head_overlay`), and
+`src/serve/resident_rot_lut_head.hpp` binds the pack's `model.llm.unembed.weight` to it through the
+family device half (`DevicePack`, `RowsStage`, `project_rows`). Every full-score head call of the
+decoder then evaluates the pack: prompt rows, decode, verify windows, cohort lanes and the rows a
+block drafter scores, on the command line and on the server, which share the binder. The model's
+softcap follows as before. The screened head, its rescore plane and the lanes picks read the
+incumbent head matrix, so the binding releases them and the run reports `head hip-binding`.
+Startup prints one `strix-rot-lut-head/v1` line with the pack identity, the rows and the bytes
+resident beside the model. The pack is opt-in (unset: the incumbent head, same bits), FAST or
+TURBO by the pack's own tier rule, and has no quality-gate verdict or device receipt on this
+family yet: a run with it is its own numerical identity, named by the pack tag.
+
+The dense attention projections and the routed expert slabs of Inkling 2 Mini stay declined. The
+resident forward launches them inside its fused attention and grouped-MoE families (several
+projections per launch, BF16-rounded stores, the `[gate | up]` slab read by one expert kernel),
+while the shared rot-lut device API launches one matrix to FP32 rows. Binding those classes is a
+trait of the attention and MoE families, not a second launch in the model directory.
 
 #### Sibling discovery
 
@@ -129,5 +148,5 @@ class on. `strix-rot-lut-pack-build --auto` writes the pack under the name disco
 |---|---|
 | `strix-family-multipliers-tests` | gear transitions, both decorators, the lookup stream, equal ids with and without the multipliers, the declines, the family KV refusals, the Inkling 2 and Nemotron adapters |
 | `strix-family-unbound-levers-tests` | the shared rule of an unbound multiplier (refusals by name, decline records, malformed values, bound multipliers left to their owner) and the Hy4, ERNIE and Nemotron routes; the DeepSeek-V4.1, GLM-5.3 and MiniMax-M3.1 resolvers are covered by `strix-deepseek41-pair-defaults-tests`, `strix-glm5-rank-defaults-cpu-tests` and `strix-minimax-defaults-tests` |
-| `strix-rot-lut-family-tests` | the pack contract and its refusals, per-stage declines and receipt, the Hy4, ERNIE and Inkling 2 naming maps, one real pack through each family's request |
+| `strix-rot-lut-family-tests` | the pack contract and its refusals, per-stage declines and receipt, the Hy4, ERNIE and Inkling 2 naming maps, one real pack through each family's request, the Inkling 2 head form (consumed on HIP, dense and expert classes declined, every class declined on another backend) |
 | `strix-hip-rot-lut-family-tests` | device upload of the consumed classes only, expert views, both calls bitwise equal to the shared launcher called directly, the argument contract (GPU fixture, synthetic pack) |

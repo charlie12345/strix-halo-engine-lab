@@ -111,6 +111,12 @@ public:
         }
         return arms;
     }
+    // The lone lane's stream before its chain starts or resumes: the block drafter's shortlist head takes every id
+    // (its hot-rare table and the feed its solo pass requires), as the command line reports its prompt. Ids the
+    // drafter is told again are already in the table.
+    void observe_stream([[maybe_unused]] std::uint32_t lane, std::span<const std::uint32_t> stream) override {
+        if (dflash_ && !dflash_->failed()) dflash_->observe_prompt_tokens(dflash_->solo_slot(), stream);
+    }
     // One drafter (the command line's chain_drafter: the block drafter when bound, else the sidecar).
     [[nodiscard]] spec::ChainDrafter* chain_drafter(std::uint32_t lane, std::uint32_t anchor,
                                                     std::uint64_t position) override {

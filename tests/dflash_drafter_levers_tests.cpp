@@ -109,6 +109,33 @@ void shortlist_head() {
         }
 }
 
+// A model that declares the shortlist head on by default: on under FAST / TURBO when the binding has its rows, an
+// explicit value is the user's, the other tiers and an unavailable binding keep the base lookup.
+void shortlist_default() {
+    const Lookup unset = with(pd::kShortlistHeadEnv, nullptr);
+    for (const Name tier : kTiers) {
+        const std::string where = std::string(strix::profile::name(tier));
+        const bool tiered = tier == Name::fast || tier == Name::turbo;
+        expect(pd::shortlist_head(tier, true, pd::with_shortlist_default(unset, tier, true)) == tiered,
+               "the declared default is on under FAST / TURBO only (" + where + ")");
+        expect(!pd::shortlist_head(tier, true, pd::with_shortlist_default(with(pd::kShortlistHeadEnv, ""), tier, false)) &&
+                   !pd::shortlist_head(tier, true, pd::with_shortlist_default(unset, tier, false)),
+               "an unavailable binding keeps the lever off (" + where + ")");
+        expect(!pd::shortlist_head(tier, true, pd::with_shortlist_default(with(pd::kShortlistHeadEnv, "0"), tier, true)),
+               "an explicit 0 turns the declared default off (" + where + ")");
+        expect(pd::shortlist_head(tier, true, pd::with_shortlist_default(with(pd::kShortlistHeadEnv, ""), tier, true)) == tiered,
+               "an empty value is unset (" + where + ")");
+        const std::string want = tiered ? "1" : "refused: STRIX_DFLASH_SHORTLIST_HEAD=1 requires the FAST or TURBO profile";
+        expect(outcome([&] {
+                   return pd::shortlist_head(tier, true, pd::with_shortlist_default(with(pd::kShortlistHeadEnv, "1"), tier, true));
+               }) == want, "an explicit 1 resolves as without the default (" + where + ")");
+        // the default answers its own key only
+        const auto defaulted = pd::with_shortlist_default(with(pd::kRaggedHeadEnv, "1"), tier, true);
+        expect(pd::ragged_head(tier, defaulted) && !pd::split_kv_window(tier, true, defaulted),
+               "the declared default never answers another lever's switch (" + where + ")");
+    }
+}
+
 void ragged_head() {
     for (const Name tier : kTiers) {
         const std::string where = std::string(strix::profile::name(tier));
@@ -141,6 +168,7 @@ int main() {
     table_rows();
     split_half();
     shortlist_head();
+    shortlist_default();
     ragged_head();
     split_kv_window_unchanged();
     if (failures == 0) {

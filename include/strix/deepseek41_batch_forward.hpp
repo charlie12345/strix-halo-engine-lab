@@ -161,6 +161,11 @@ public:
     [[nodiscard]] std::string trellis_identity() const;
     [[nodiscard]] std::uint64_t trellis_bytes() const noexcept;
     [[nodiscard]] std::uint64_t trellis_library_bytes() const noexcept;
+    // STRIX_HYBRID_ROT_LUT_PACK: what this forward's head step runs after load. "none" (no pack requested),
+    // "declined" (requested, the model's own head serves) or the bound pack's tag (its arithmetic identity '@' the
+    // first 16 hex digits of the pack content identity). The two ranks of a pair compare it at load and refuse a
+    // disagreement; a worker publishes it in its execution identity. trellis_bytes() includes the bound head's rows.
+    [[nodiscard]] std::string hybrid_head_identity() const;
     BatchForward(const BatchForward&) = delete;
     BatchForward& operator=(const BatchForward&) = delete;
 

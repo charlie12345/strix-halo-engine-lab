@@ -363,8 +363,21 @@ public:
         chains_.at(lane).reset();
         for (auto& arm : arm_chains_.at(lane)) arm.reset();
     }
+    // The lane's stream is told before every chain start and resume: its committed ids, then the anchor.
+    void lane_observe_stream(std::uint32_t lane, std::span<const std::uint32_t> stream) override {
+        if (observed_.size() <= lane) observed_.resize(lane + 1U);
+        observed_[lane].assign(stream.begin(), stream.end());
+        ++stream_reports;
+    }
+    [[nodiscard]] bool stream_told(std::uint32_t lane, std::uint32_t anchor) const {
+        if (lane >= observed_.size()) return false;
+        std::vector<std::uint32_t> want = ctx_.at(lane);
+        want.push_back(anchor);
+        return observed_[lane] == want;
+    }
     spec::ChainDrafter* lane_chain_drafter(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
         check(ctx_.at(lane).size() == position, "the drafter starts at the lane's committed positions");
+        check(stream_told(lane, anchor), "the drafter starts after the lane's stream was told");
         ++chain_starts.at(lane);
         if (!chain_on_) return nullptr;
         std::vector<std::uint32_t> stream = ctx_[lane];
@@ -376,6 +389,7 @@ public:
     std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
         if (!arms_on) return {};
         check(ctx_.at(lane).size() == position, "the arms start at the lane's committed positions");
+        check(stream_told(lane, anchor), "the arms start after the lane's stream was told");
         ++chain_starts.at(lane);
         std::vector<std::uint32_t> stream = ctx_[lane];
         stream.push_back(anchor);
@@ -435,6 +449,8 @@ public:
     Log* log = nullptr;
     std::vector<bool> ready;
     std::vector<std::uint32_t> chain_starts, released;
+    std::uint64_t stream_reports = 0;   // lane_observe_stream calls
+    std::vector<std::vector<std::uint32_t>> observed_;  // per lane: the last stream told
     std::vector<std::uint64_t> drafts;  // model drafts per lane (all its drafters)
     std::uint64_t shared_rounds = 0;
     bool arms_on = false;
@@ -689,6 +705,7 @@ void test_admit_mid_run(bool ready_on_resume, bool arms = false) {
     check(dec.lane_speculation_suspends() == 1, name + ": one hand-over to the round");
     check(dec.lane_speculation_resumes() == 1, name + ": one resume after the second request ended");
     check(dec.lane_speculation_steps() > spec_before, name + ": the lane speculated again after the resume");
+    check(be.stream_reports == 2, name + ": the lane's stream was told at the start and at the resume");
     if (ready_on_resume) {
         check(be.chain_starts[0] == 2, name + ": the model drafter restarted on the resume");
         check(dec.lane_speculation_lookup_only() == 0, name + ": no lookup-only lane");

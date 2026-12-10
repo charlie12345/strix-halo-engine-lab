@@ -5,6 +5,8 @@
 #include "strix/lowprec/moe_projection.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
 #include "spec/dspark/device/markov_head_device.hpp"
+#include "strix/spec/dflash/packed_projector.hpp"
+#include "strix/spec/dflash/shortlist_head.hpp"
 
 #if defined(__HIPCC__)
 #include "core/gemv_rows.hpp"
@@ -121,6 +123,36 @@ public:
 #endif
     [[nodiscard]] static unsigned vocab_out() { return Model::output_vocabulary; }
     [[nodiscard]] std::span<const std::uint16_t> committed_taps() const { return target_->committed_taps(); }
+
+    // Images of the drafter's projection matrices the entry point bound to the decoder (bind_draft), or nullptr.
+    [[nodiscard]] dflash::PackedProjector* draft_projector() const noexcept {
+        return target_->draft_bindings().projector.get();
+    }
+#if defined(__HIPCC__)
+    // Shortlist head, image form (STRIX_DFLASH_SHORTLIST_HEAD): the model's policy as bound to the decoder and the
+    // decoder's resident BF16 head rows ([vocabulary][hidden], the first vocab_out() scored). nullptr while the BF16
+    // head is not resident (a compact head without its BF16 rows): an explicit 1 is then refused by name and the
+    // model's default stays off.
+    [[nodiscard]] dflash::shortlist::Geometry shortlist_geometry() const noexcept {
+        auto geometry = target_->draft_bindings().shortlist;
+        geometry.vocab = Model::output_vocabulary;
+        return geometry;
+    }
+    [[nodiscard]] dflash::shortlist::PressureConfig shortlist_pressure() const noexcept {
+        return target_->draft_bindings().pressure;
+    }
+    [[nodiscard]] const std::uint16_t* shortlist_head_table() const {
+        const auto& weights = target_->weights_;
+        return !weights.compact_head_bound() || weights.bf16_bound() ? Model::unembed(weights).data() : nullptr;
+    }
+    [[nodiscard]] bool shortlist_default_on() const {
+        const auto& bound = target_->draft_bindings();
+        return bound.shortlist_default && shortlist_geometry().valid() && bound.pressure.window != 0U &&
+               bound.pressure.window_miss_trigger != 0U && shortlist_head_table() != nullptr;
+    }
+    // The decoder's owners drive the drafter through the ChainDrafter interface: accept() reports the committed ids.
+    [[nodiscard]] static constexpr bool shortlist_chain_feed() noexcept { return true; }
+#endif
 
     [[nodiscard]] std::span<const std::uint16_t> lane_taps(unsigned slot, unsigned position) const {
         return target_->cohort_committed_taps(slot, position);

@@ -149,6 +149,24 @@ probe_drafts = true
 block_rows = 8
 sidecar_from = 49152
 
+# Shortlist head of the block drafter (STRIX_DFLASH_SHORTLIST_HEAD, include/strix/spec/dflash/shortlist_head.hpp): the
+# ids below static_rows, the control range and dynamic_rows hot-rare slots are scored instead of the 200,058-row head; a
+# lane that misses miss_trigger times in miss_window committed ids returns to the full head. default_on: the HIP block
+# drafter runs it under the fast and turbo profiles when the switch is unset and the decoder keeps its BF16 head rows
+# resident (STRIX_DFLASH_SHORTLIST_HEAD=0 restores the full head on every pass). It scores the solo pass of the chain
+# arm (the HIP command line and a lone served lane); the batched cohort pass and the resident device round keep the
+# full head. Drafts only: the target verifies every emitted id. Values without a device receipt of the gain on this
+# model: the rows are the shared drafter's declared ones and the control range is declared from the first reserved id
+# of the tokenizer (199998) up, not checked token by token.
+[drafter.policy.block_shortlist]
+default_on = true
+static_rows = 98304
+dynamic_rows = 4096
+control_begin = 199998
+control_end = 200058
+miss_window = 64
+miss_trigger = 4
+
 # Starting means for conditional prefix acceptance in HIP FAST serving. The
 # shared selector updates them from verified tokens at each draft position.
 [drafter.policy.served_hip_acceptance]

@@ -64,13 +64,29 @@ Decode and verify always use the integer evaluation, so a verify window reproduc
 
 | Family | Naming map | Launch site today |
 |---|---|---|
-| DeepSeek-V4.1 | [ds41_hybrid_rot_lut.hpp](../../include/strix/ds41_hybrid_rot_lut.hpp) | head, in the device forward (one rank and the pair) |
+| DeepSeek-V4.1 | [ds41_hybrid_rot_lut.hpp](../../include/strix/ds41_hybrid_rot_lut.hpp) | head, in the device forward (one rank and the pair) and in the serving batch forward (one lane and a cohort) |
 | GLM-5.3 | [glm_hybrid_rot_lut.hpp](../../src/glm/load/glm_hybrid_rot_lut.hpp) | head, target and MTP draft head passes |
 | MiniMax-M3.1 | [mm_hybrid_rot_lut.hpp](../../src/minimax/engine/mm_hybrid_rot_lut.hpp) | head, target tiles, draft logits and prefill logits |
 
 Each rank launches its vocabulary slice as a row window of the one resident head. The dense and shared-expert roles
-are admitted by the contract and stay on their incumbent storage until their sites bind the shared launch. The
-DeepSeek serving batch forward has no head site yet and records a decline when the pack is requested.
+are admitted by the contract and stay on their incumbent storage until their sites bind the shared launch.
+
+The DeepSeek-V4.1 rank command line and the HTTP server open the overlay through the same call
+(`HybridDevice::open`, `head_window`) and launch the head through the same one (`HybridDevice::launch`, decode
+pass). A step of one row writes each slice in place in the logit row; a step of more rows (a verify window, a
+cohort of lanes) writes contiguous rows per slice. [ds41_head_rows.hpp](../../include/strix/ds41_head_rows.hpp)
+holds that placement rule for both forwards, and `strix-deepseek41-head-rows-tests` pins it. A head step with
+the overlay runs eagerly (no captured head graph) in both. Prompt prefill keeps the model's own head on both
+entry points: the overlay has no prefill head site in this family.
+
+The DeepSeek dense and shared-expert sites stay unbound for a stated reason. The overlay's launch evaluates one
+matrix, or a row window of it, from FP32 rows to FP32 rows. The attention projections of the pair run as rank
+slices placed side by side, the output projection is cut by input columns with the two halves summed across the
+exchange, and the shared expert reads the 8-bit activation pack it shares with the routed experts and overlaps
+that exchange. The MiniMax-M3.1 sites are in the same position: its output projection runs on each rank's input
+columns and publishes into the exchange, and its shared expert runs as a bank of the expert kernels. None of
+these is a row window of one matrix, so binding them is a trait of those kernel families and their exchange
+plans. The head is the one site of these forwards that already is a single matrix to FP32 scores.
 
 ## Qualification still owed
 

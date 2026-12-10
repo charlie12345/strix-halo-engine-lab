@@ -131,6 +131,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         else if (name == "--dflash") {
             out.dflash_off = spec::drafter_option_off(name, value);
             out.dflash = out.dflash_off ? std::string{} : value;
+        } else if (name == dflash_rot_lut::kPackOption) {
+            dflash_rot_lut::take_pack_option(out.dflash_rot_lut, value);
         } else if (name == "--dspark") {
             out.dspark_off = spec::drafter_option_off(name, value);
             out.dspark = out.dspark_off ? std::string{} : value;
@@ -500,6 +502,9 @@ private:
             values.set("speculation", serve::Json(std::string(mini_served_speculation_name(opt))));
             values.set("weights", serve::Json(std::string(device_.weights.storage.name) + "." +
                 std::to_string(static_cast<std::uint64_t>(device_.weights.storage.revision)) + "/" + std::string(device_.weights.head_storage.name)));
+            // The bound STRIX_ROT_LUT_PACK head computes other logits than the checkpoint's own: workers with
+            // different packs, or pack against none, are not equal. Absent without a pack (that identity is unchanged).
+            if (!device_.rot_lut_head.empty()) values.set("rot_lut_head", serve::Json(device_.rot_lut_head));
             const auto text = values.dump();
             serve::bind_worker_execution_identity(config.deployment, "inkling2",
                 model_content_identity_hex(pack_content_identity(opt.checkpoint)), mini_profile_name(opt.tier),

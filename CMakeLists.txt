@@ -3252,8 +3252,9 @@ if(BUILD_TESTING)
     # Block drafter: split-half attention over the clean ring, the shortlist head (hot-rare table, fallback policy,
     # fused top-k), the width planner on the drafter's lanes, the target tap contract and the drafter's lever rows
     # (split-half, shortlist head, ragged head). Host oracles, bitwise.
+    # dflash_rot_lut_pack_option: --dflash-rot-lut PACK | off and the discovery of a pack beside the drafter.
     foreach(block_drafter_test IN ITEMS dflash_split_half_attention dflash_shortlist_head dflash_width_planner spec_target_tap
-                                         dflash_drafter_levers)
+                                         dflash_drafter_levers dflash_rot_lut_pack_option)
         string(REPLACE "_" "-" block_drafter_target "strix-${block_drafter_test}-tests")
         add_executable(${block_drafter_target} tests/${block_drafter_test}_tests.cpp)
         target_include_directories(${block_drafter_target} PRIVATE include src)
@@ -8780,7 +8781,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         src/deepseek41/serve/batch_forward_load.hip
         src/deepseek41/serve/batch_forward_verify.hip)
     target_link_libraries(strix_ds41_batch_forward PUBLIC strix_hip_logprob strix_hip_token_sampling PRIVATE strix_core)
-    target_link_libraries(strix_ds41_batch_forward PUBLIC strix_ds41_xport strix_ds41_prepared_load strix_ds41_layer_hip strix_ds41_attention_hip strix_ds41_runtime strix_dist strix_ds41_trellis_hip strix_ds41_pipeline)
+    target_link_libraries(strix_ds41_batch_forward PUBLIC strix_ds41_xport strix_ds41_prepared_load strix_ds41_layer_hip strix_ds41_attention_hip strix_ds41_runtime strix_dist strix_ds41_trellis_hip strix_ds41_pipeline strix_hip_rot_lut)
     target_include_directories(strix_ds41_batch_forward PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
     list(APPEND strix_ds41_hip_targets strix_ds41_batch_forward)
     add_executable(strix-deepseek41-batch apps/deepseek41_batch_main.cpp)
@@ -9102,6 +9103,13 @@ if(BUILD_TESTING)
     target_compile_features(strix-deepseek41-batch-rows-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-deepseek41-batch-rows-tests)
     add_test(NAME strix-deepseek41-batch-rows-tests COMMAND strix-deepseek41-batch-rows-tests)
+    # Head-row placement of the hybrid rot-lut overlay head and the trellis HEADOUT head: one rule for the rank
+    # command line and the HTTP batch forward (strix/ds41_head_rows.hpp).
+    add_executable(strix-deepseek41-head-rows-tests tests/deepseek41_head_rows_tests.cpp)
+    target_include_directories(strix-deepseek41-head-rows-tests PRIVATE include)
+    target_compile_features(strix-deepseek41-head-rows-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-deepseek41-head-rows-tests)
+    add_test(NAME strix-deepseek41-head-rows-tests COMMAND strix-deepseek41-head-rows-tests)
     add_executable(strix-deepseek41-prefill-lease-tests tests/deepseek41_prefill_lease_tests.cpp)
     target_include_directories(strix-deepseek41-prefill-lease-tests PRIVATE include)
     target_compile_features(strix-deepseek41-prefill-lease-tests PRIVATE cxx_std_20)

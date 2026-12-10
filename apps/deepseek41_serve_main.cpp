@@ -158,6 +158,7 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/weight/hybrid_rot_lut_overlay.hpp"
 #include "strix/pair/embed_frame.hpp"
 #include "strix/pair/state_commit.hpp"
 #include "strix/vision/api_media.hpp"
@@ -510,10 +511,33 @@ std::string dspark_markov_identity(const Args& a) {
 // Defined in deepseek41_deploy.inc (host fixture: tests/deepseek41_deploy_host_tests.cpp); both serve routes call it.
 void bind_worker_status(serve::DeploymentCallbacks& d, const Args& a, std::string identity,
                         std::function<serve::ServeCapacity()> capacity);
-std::string execution_identity(const Args& a) {
+
+// STRIX_HYBRID_ROT_LUT_PACK as the pair hello compares it, before either rank loads: empty without a request (the
+// route hash of a launch without a pack is unchanged), else the requested pack's content identity (SHA-256 of the
+// file; "unreadable" when this rank cannot read it), the role selection and the wide route. Ranks that request
+// different packs, or only one of them a pack, fail the hello. Whether the pack then binds is compared at load
+// (BatchForward: hybrid_head_identity()).
+std::string hybrid_request_identity() {
+    namespace hy = strix::weight::hybrid_rot_lut;
+    const auto& request = hy::process_request();
+    if (!request.on()) return {};
+    std::string content;
+    try {
+        content = strix::model_content_identity_hex(strix::sha256_file_content(request.pack));
+    } catch (const std::exception&) {
+        content = "unreadable";
+    }
+    return "|hybrid " + content + " roles " + hy::roles_text(request.roles) + (request.wide == hy::WideRoute::f16 ? " wide f16" : "");
+}
+
+// `hybrid_head`: BatchForward::hybrid_head_identity() of the loaded forward ("none" | "declined" | the bound tag). A
+// worker that serves a pack's head publishes another identity than one on the model's own head, so a replica router
+// does not admit them as equal; "none" adds nothing (the identity of a launch without a pack is unchanged).
+std::string execution_identity(const Args& a, const std::string& hybrid_head) {
     const auto ns = strix::deepseek41::prefix_namespace_from_env(strix::ds41::expert_tp::enabled_from_env()).text;
     const auto route = fnv(strix::deepseek41::sched::serve_identity_text(
-        ns, a.dspark.empty() ? 0U : std::filesystem::file_size(a.dspark), a.dspark_ranks, a.dspark_window, a.dspark_vocab + dspark_markov_identity(a)));
+        ns, a.dspark.empty() ? 0U : std::filesystem::file_size(a.dspark), a.dspark_ranks, a.dspark_window,
+        a.dspark_vocab + dspark_markov_identity(a)) + hybrid_request_identity());
     const unsigned flags = (a.tp ? 1U : 0U) | (dspark_coop_on() ? 2U : 0U) | (a.cohort() ? 4U : 0U) |
         (a.cohort() && a.no_spec ? 8U : 0U) | (a.cohort_lane_spec ? 16U : 0U) |
         (a.decode_route == serve::DecodeRoute::automatic ? 32U : 0U) | (a.default_thinking ? 64U : 0U);
@@ -521,7 +545,7 @@ std::string execution_identity(const Args& a) {
         std::to_string(strix::deepseek41::pair_defaults::profile_resolution().fingerprint()) + "|r" + std::to_string(route) +
         "|L" + std::to_string(a.layers) + "|f" + std::to_string(flags) + "|req-a" +
         std::to_string(static_cast<unsigned>(a.sampler_options.acceptance)) + "-m" + std::to_string(a.default_max_tokens) +
-        "-" + a.model_id;
+        "-" + a.model_id + (hybrid_head == "none" ? std::string{} : "|hy-" + hybrid_head);
 }
 
 strix::pair::PairHello hello(const Args& a, std::uint32_t rank, std::uint16_t capabilities, bool direct) {
@@ -531,7 +555,8 @@ strix::pair::PairHello hello(const Args& a, std::uint32_t rank, std::uint16_t ca
     c.profile = strix::deepseek41::pair_defaults::profile_resolution().fingerprint();
     const auto ns = strix::deepseek41::prefix_namespace_from_env(strix::ds41::expert_tp::enabled_from_env()).text;
     c.route = fnv(strix::deepseek41::sched::serve_identity_text(
-        ns, a.dspark.empty() ? 0U : std::filesystem::file_size(a.dspark), a.dspark_ranks, a.dspark_window, a.dspark_vocab + dspark_markov_identity(a)));
+        ns, a.dspark.empty() ? 0U : std::filesystem::file_size(a.dspark), a.dspark_ranks, a.dspark_window,
+        a.dspark_vocab + dspark_markov_identity(a)) + hybrid_request_identity());
     c.transport_capabilities = capabilities;
     // The requested --pair-mode (0 = omitted): both ranks must run the same startup selection.
     c.placement = a.pair_mode ? 1U + static_cast<std::uint32_t>(*a.pair_mode) : 0U;
@@ -2585,7 +2610,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     // With a KV pool the status also carries the pool's layout (its size and its bytes per pooled position), which a
     // replica router started with --kv-bytes-per-token worker reserves against kv_bytes_free.
     const std::uint64_t kv_pool_bytes = a.pool != 0U ? fwd.pool_bytes() : 0U;
-    bind_worker_status(config.deployment, a, execution_identity(a), [&, kv_pool_bytes] {
+    bind_worker_status(config.deployment, a, execution_identity(a, fwd.hybrid_head_identity()), [&, kv_pool_bytes] {
         const auto q = queue.snapshot();
         const std::lock_guard lock(state.mutex);
         if (a.pool != 0U)
@@ -4925,7 +4950,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     cohort.configure_api(config);
     // The cohort route is the default worker: it publishes the same identity as the legacy route, and its capacity from
     // the shared queue (running lanes and queued requests). KV credit is unknown here (null, never invented).
-    bind_worker_status(config.deployment, a, execution_identity(a), [&queue, slots = a.slots] {
+    bind_worker_status(config.deployment, a, execution_identity(a, fwd.hybrid_head_identity()), [&queue, slots = a.slots] {
         const auto q = queue.snapshot();
         return serve::fixed_slot_capacity(slots, q.running, q.queued, std::nullopt);
     });

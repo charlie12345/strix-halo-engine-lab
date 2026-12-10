@@ -219,12 +219,24 @@ activations. The aligner adds 22 to 83 ms.
 ## GLM-5.3 Flash
 
 `src/glm/vision/glm_vision.{hpp,cpp}`, validator `glm::validate_vision`, host tests `glm5-vision` and
-`glm5-embed-splice`, host tool `strix-glm5-vision`, gate inputs `tools/vision/glm5_ref.py`.
+`glm5-embed-splice`, host tool `strix-glm5-vision`, device tool `strix-glm5-vision-hip` (HIP builds), gate inputs
+`tools/vision/glm5_ref.py`.
 
 The tower ships as a separate GGUF projector file (`general.architecture = clip`, `clip.projector_type = glm5v`),
-stored as FP32, FP16 or BF16; a quantized file is refused. Its serve binding constructs the shared FP32 host
-reference (`ReferenceEncoder`, arithmetic `vision-ref-f32`), on the CPU. The HIP runner implements the per-head q/k
-norm this tower needs; binding this family to it is open until its device gate has run.
+stored as FP32, FP16 or BF16; a quantized file is refused. Its serve binding takes an `EncoderBackend` from the
+shared tower rule (`include/strix/vision/tower_backend.hpp`, `choose_tower` / `make_tower_backend`): the shared FP32
+host reference (`ReferenceEncoder`, arithmetic `vision-ref-f32`, on the CPU) under the exact profile (the default),
+`--profile quality`, `--baseline`, `STRIX_VISION_CPU=1`, a build without the HIP runner or a shape the runner does
+not take; the shared HIP runner (`vision::Encoder` through `include/strix/vision/hip_tower.hpp`, which implements the
+per-head q/k norm this tower needs) under `--profile fast` and `turbo`. The CUDA tower refuses q/k norm, so a CUDA
+build keeps the host reference.
+
+The projector's merge, norm and activations are host steps of the adapter; only its five linears reach the backend
+(`DenseOps::linear`, panels prepared at start by `prepare_backend`). The adapter states that in `device_options()`
+(`EncoderOptions::host_projector`), so the runner's identity for this family is `vision-f16-v1` (`-attn2`, `-split`,
+`-keys` as selected) and never carries a device projector suffix. The device tower is class FAST: its rows are not
+bitwise the reference rows, they key their own embed cache entries, and no device receipt exists for this family yet
+(gate status below).
 
 | Stage | Shared component | Model-specific code |
 |---|---|---|
@@ -275,6 +287,14 @@ strix-glm5-vision encode FILE.gguf REF/NAME.png OUT.rows --f32 REF/NAME.f32 --pa
 python3 tools/vision/glm5_ref.py compare REF/NAME.f32 OTHER.f32 --min-cos 0.9999 --max-rel-l2 1e-2
 ```
 
+The device tower against the host reference, on a HIP build with a GPU (the two `--f32` files of one image):
+
+```
+strix-glm5-vision     encode FILE.gguf IMAGE.png HOST.rows --f32 HOST.f32
+strix-glm5-vision-hip encode FILE.gguf IMAGE.png DEV.rows  --f32 DEV.f32
+python3 tools/vision/glm5_ref.py compare HOST.f32 DEV.f32 --min-cos 0.9999 --max-rel-l2 1e-2
+```
+
 `--reference-f16-conv` is a diagnostic arm: the reference implementation of the file format rounds the inputs of its
 two convolution-shaped linears (patch embedding, 2x2 merge) to FP16; the arm models that, as another recipe with
 another identity. The default keeps every operand FP32.
@@ -289,6 +309,8 @@ storage) and the eight images of `images`, on one x86 host, CPU only.
 |---|---|
 | Strict validation of files written by the format's own writer | pass |
 | Host tests (`glm5-vision`): projector against a direct FP64 computation, fused equals separate bit for bit, canvas table, patch order and padding, refusals | pass |
+| Tower placement rule and GLM binding on a host build (`glm5-serve-vision`: rule order, fallback with reason, factory and lazy-load hooks, plan, identity without projector suffix) | written with the binding; not yet run on this tree |
+| Device tower for this family (`strix-glm5-vision-hip` against the host reference; the q/k norm case of `strix-vision-encoder-hip-tests`; served image answers under `--profile fast`) | not run: no device receipt, no timing, no memory or contention receipt |
 | The real projector file | pending on this build (qualification with a real projector on the command line and the server) |
 | Server host half (`glm5-serve-vision`): file to bridge to interned rows, embed frame lead to follower, both ranks' chunk resolution | pass: identical tokens and row bytes on both ranks for chunks that cut a span; an image's rows travel once |
 | Pair protocol on a fake engine (`strix-glm5-serve-cpu-tests --image-only`): whole prompt, chunks beside a decoding request, MTP, prefill units | pass: the same tokens in every arm, equal call logs on both ranks, no prefix cache entry, `session_id` refused |

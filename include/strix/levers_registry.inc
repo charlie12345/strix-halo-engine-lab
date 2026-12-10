@@ -2033,6 +2033,7 @@
 {"STRIX_VISION_ATTN_TERMS", "number", "site", "unclassified", "docs/engine/vision-adapters.md"},
 {"STRIX_VISION_CACHE_MIB", "text", "site", "unclassified", "docs/engine/vision.es.md"},
 {"STRIX_VISION_COLUMN_FAST", "flag", "off", "unclassified", "docs/engine/vision-adapters.md"},
+{"STRIX_VISION_CPU", "flag", "off", "unclassified", "docs/engine/vision-adapters.md"},
 {"STRIX_VISION_GEMM_EPILOGUE", "flag", "on", "unclassified", "docs/optimizations.md"},
 {"STRIX_VISION_HILO", "flag", "off", "unclassified", "docs/engine/vision-adapters.md"},
 {"STRIX_VISION_KEY_RANGE", "flag", "off", "unclassified", "docs/engine/vision-adapters.md"},

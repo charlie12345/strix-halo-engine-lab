@@ -453,6 +453,12 @@ void test_arithmetic_identity() {
     cells.forms.packed_project = true;
     CHECK(std::strcmp(Encoder::effective_arithmetic(cells),
                       device ? "vision-f16-attn2-v1-project-device-f64-v1-packed-v1" : "vision-f16-attn2-v1") == 0);
+    // A family whose projector runs its own host steps (no merge_project): no projector suffix under any switch.
+    EncoderOptions host_steps = o;
+    host_steps.host_projector = true;
+    CHECK(std::strcmp(Encoder::effective_arithmetic(host_steps), "vision-f16-attn2-v1") == 0);
+    host_steps.forms.packed_project = true;
+    CHECK(std::strcmp(Encoder::effective_arithmetic(host_steps), "vision-f16-attn2-v1") == 0);
     // Every combination of the options that change bits has its own string (the pointer is interned).
     std::vector<std::string> seen;
     for (const unsigned terms : {1U, 2U})

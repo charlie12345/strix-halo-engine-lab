@@ -12,7 +12,10 @@
 // Options (both ranks must pass the same engine options; hello refuses a mismatch):
 //   --slots S (default 8) --capacity C (positions per slot, default 8192)
 //   --serial or STRIX_GLM_SERVE_BATCH=0: serial admission (one request at a time; the OFF switch of batching)
-//   --vision MMPROJ.gguf (rank 0; off by default): image parts of chat requests through the model's projector file
+//   --vision MMPROJ.gguf (rank 0; off by default): image parts of chat requests through the model's projector file.
+//     The tower runs on the device (shared HIP vision::Encoder, class FAST) under --profile fast | turbo and on the
+//     shared FP32 host reference under the exact profile, --baseline or STRIX_VISION_CPU=1; the startup line and
+//     --print-effective-config state the placement and the arithmetic identity of the rows.
 //   (clip.projector_type = glm5v). The tower runs on the host CPU; the rows reach rank 1 in an embed frame. Needs a
 //   chunked prefill (with MTP: --prefill gemv). Image prompts skip the prefix cache and the RTX route.
 //   --short-first on|off or STRIX_GLM_SERVE_SHORT_FIRST=0|1 (default on; flag > env): shortest waiting prompt admitted first
@@ -105,6 +108,9 @@
 #include "glm/serve/glm_serve_selftest.hpp"
 #include "glm/prefill/glm_pf_aux.hpp"
 #include "glm/serve/glm_serve_vision.hpp"
+#if defined(STRIX_GLM_VISION_HIP)
+#include "strix/vision/hip_tower.hpp"
+#endif
 #include "strix/dist/communicator.hpp"
 #include "glm/spec/glm_spec_run.hpp"
 
@@ -1404,6 +1410,21 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         auto eff = rd::resolve(request, rd::process_env(), rd::probe_model_mtp(argv[1]));
         const auto tier = eff.product ? eff.product->profile : strix::profile::Name::standard;
         kvp::emit_receipt(kvp::resolve(tier, kv_request, rd::kKvCaps));
+        // --vision on rank 0: where the image tower runs (the shared rule of strix/vision/tower_backend.hpp), judged
+        // from the projector header before anything loads, so the load admission below holds the device tower's bytes.
+        // The device tower is class FAST: the exact profile, the quality profile and a baseline run keep the FP32 host
+        // reference.
+        strix::vision::TowerRequest vision_tower_request;
+#if defined(STRIX_GLM_VISION_HIP)
+        vision_tower_request.device_linked = true;
+#endif
+        vision_tower_request.reference_tier =
+            eff.baseline || !(tier == strix::profile::Name::fast || tier == strix::profile::Name::turbo);
+        gs::VisionTowerPlan vision_tower;
+        if (!vision_file.empty() && opt.rank == 0) {
+            vision_tower_request.cpu = strix::vision::tower_cpu_from_env();
+            vision_tower = gs::plan_vision_tower(vision_file, vision_tower_request);
+        }
         // Sampled MTP is resolved and admitted inside that resolution (row serve_sampled_mtp; coupled under any profile,
         // rejection fast / turbo only); execution and the receipt read eff.sampled_mtp only. The sampler options are
         // validated here, before any rank connects or the model loads, with the acceptance rule the row resolved (off:
@@ -1463,6 +1484,10 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                         import_listen.empty() ? "off" : "on", gi::wire_version(import_dsa_once, import_index_tail),
                         import_index_tail ? "open_tail" : "full",
                         rtx_prefill.empty() && import_listen.empty() ? "exact" : "exact+FAST(glm-pf-rtx-native-v1, imported prompts)");
+            if (!vision_file.empty() && opt.rank == 0)
+                std::printf("serve vision-tower=%s (%s) arithmetic=%s device-bytes=%llu (STRIX_VISION_CPU=1 = host reference)\n",
+                            vision_tower.choice.device ? "device" : "host", vision_tower.choice.reason.c_str(),
+                            vision_tower.arithmetic.c_str(), static_cast<unsigned long long>(vision_tower.device_bytes));
             return 0;
         }
         rd::apply_env(eff, strix::levers::publish_if_unset);
@@ -1551,10 +1576,13 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         rd::PrefillLoad prefill_load{{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier, opt.prefill_iu4}};
         sv::PrefillAdmission prefill_admission;
         const auto lr = prefill_load.load(eng, opt, [&](const ge::mem::LoadAdmission& admission) {
-            prefill_load.margin = std::max(strix::glm::pf::admission_margin_bytes(), admission.margins.ram);
+            // A device image tower (rank 0, --vision) is built after this load and shares the device with the language
+            // model: its planned bytes stay free on top of the margin (zero for the host reference and on rank 1).
+            prefill_load.margin = std::max(strix::glm::pf::admission_margin_bytes(), admission.margins.ram) + vision_tower.device_bytes;
             if (!opt.auto_rows) return opt.max_rows;
             // The CLI's margins: the 8 GiB OS/peer/runtime headroom at both checks.
-            prefill_load.margin = std::max({strix::glm::pf::admission_margin_bytes(), admission.margins.ram, rd::kMaxRowsSafetyBytes});
+            prefill_load.margin = std::max({strix::glm::pf::admission_margin_bytes(), admission.margins.ram, rd::kMaxRowsSafetyBytes}) +
+                                  vision_tower.device_bytes;
             const rd::AutoRowsPlan plan{opt.rank, opt.world, opt.capacity, opt.mtp, prefill_mode == "ref", pf_tier, opt.prefill_iu4};
             opt.max_rows = rd::admit_auto_rows(eff, admission, plan, prefill_load.margin, [&](std::uint32_t fits) {
                 const sv::PrefillRowVote local{fits, admission.snapshot.mem_available};
@@ -2417,13 +2445,19 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         sv::ApiConfig config;
         if (comm) config.pair_transport = &comm->transport();
         if (!vision_file.empty()) {
+            strix::vision::DeviceTowerFactory device_tower;
+#if defined(STRIX_GLM_VISION_HIP)
+            device_tower = strix::vision::make_hip_tower;
+#endif
             vision_stack = gs::make_vision_stack(vision_file, [&tokenizer](const std::string& text) { return tokenizer->encode(text, true); },
-                                                 config.vision.media.limits);
+                                                 config.vision.media.limits, vision_tower_request, device_tower);
             config.vision.adapters = {vision_stack->bridge};
             // Image prompts never enter the prefix cache or a session, so no cached state holds virtual ids of an
             // earlier interner epoch: nothing to withdraw.
             config.vision.on_epoch = [](std::uint64_t) {};
-            std::fprintf(stderr, "strix serve: image input on, tower on the host CPU (vision %s)\n", vision_stack->adapter->identity().c_str());
+            std::fprintf(stderr, "strix serve: image input on, tower on the %s: %s, arithmetic %s (vision %s)\n",
+                         vision_stack->tower.device ? "device" : "host CPU", vision_stack->tower.reason.c_str(),
+                         vision_stack->encoder->arithmetic(), vision_stack->adapter->identity().c_str());
         }
         config.model_id = model_id;
         config.default_max_tokens = max_tokens;

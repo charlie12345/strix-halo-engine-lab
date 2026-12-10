@@ -109,6 +109,7 @@ Las tablas listan los flags seleccionados. La lista completa de variables de ent
 | `--profile exact\|fast` | qwen (apps decode y spec HIP 27B) | `exact` (= `default`) | Palabra de nivel; `exact` no cambia nada. `fast` elige ventanas de prefill FAST anchas de 64 filas cuando pase su gate compuesto; hasta entonces queda pendiente (se informa, no se aplica) salvo `--allow-pending`. `--wide N` / `--prefill-rows N` mandan sobre la palabra. | App pair: sin enlazar (su `--wide 512` ya es la clase FAST). |
 | `--vision FILE` | deepseek serve (rank 0) | desactivado | Entrada de imágenes: carga el GGUF de visión y acepta partes `image_url`. Requiere `--prefill-path device`. [Entrada de imágenes](engine/vision.es.md). | - |
 | `STRIX_VISION_RESIDENT` | deepseek serve | 1 | `1`: la torre de imagen se sube al arrancar; `0`: con la primera imagen. | `0` para dejar la memoria libre hasta que llegue una imagen. |
+| `STRIX_VISION_CPU` | glm serve (rank 0), `strix-glm5-vision-hip` | 0 | `1`: la torre de imagen se ejecuta en la referencia FP32 de CPU (`vision-ref-f32`) donde se usaría la torre en dispositivo (`--profile fast` / `turbo`, clase FAST). | `1` para restaurar las filas de referencia. |
 | `STRIX_VISION_CACHE_MIB` | deepseek serve | 256 | Tamaño en MiB de la caché de embeddings de imagen; `0` desactiva el almacenamiento. | Mayor si las mismas imágenes se repiten. |
 
 ### Decode, MTP y DSpark

@@ -1,5 +1,6 @@
 # GLM-5.3 Flash image tower on the shared vision stack: the family adapter (strix_glm5_vision), its host test and the
-# host tool that turns an image into an embed rows file (strix-glm5-vision; FP32 reference tower, no GPU).
+# tool that turns an image into an embed rows file: strix-glm5-vision (host, FP32 reference tower, no GPU) and, where
+# the HIP runtime builds the shared runner, strix-glm5-vision-hip (the same source on the device tower).
 if(TARGET strix_vision_gguf AND TARGET strix_vision_preprocess AND TARGET strix_model_data)
     add_library(strix_glm5_vision STATIC "${CMAKE_SOURCE_DIR}/src/glm/vision/glm_vision.cpp")
     target_include_directories(strix_glm5_vision PUBLIC "${CMAKE_SOURCE_DIR}/src")
@@ -13,6 +14,14 @@ if(TARGET strix_vision_gguf AND TARGET strix_vision_preprocess AND TARGET strix_
     add_executable(strix-glm5-vision "${CMAKE_SOURCE_DIR}/apps/glm_vision_main.cpp")
     target_link_libraries(strix-glm5-vision PRIVATE strix_glm5_vision)
     strix_target_warnings(strix-glm5-vision)
+    # Device tower (strix-glm5-vision-hip encode ... --f32 F against the host tool's --f32: tools/vision/glm5_ref.py
+    # compare). Needs a GPU to run; the host tool above never links the runner.
+    if(STRIX_ENABLE_HIP_RUNTIME AND TARGET strix_vision_encoder_hip)
+        add_executable(strix-glm5-vision-hip "${CMAKE_SOURCE_DIR}/apps/glm_vision_main.cpp")
+        target_link_libraries(strix-glm5-vision-hip PRIVATE strix_glm5_vision strix_vision_encoder_hip)
+        target_compile_definitions(strix-glm5-vision-hip PRIVATE STRIX_GLM_VISION_HIP=1)
+        strix_target_warnings(strix-glm5-vision-hip)
+    endif()
 endif()
 
 strix_servespec_host_test(NAME glm5-vision

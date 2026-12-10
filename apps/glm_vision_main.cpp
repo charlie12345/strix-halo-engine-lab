@@ -1,12 +1,20 @@
-// strix-glm5-vision: GLM-5.3 Flash image input on the host (no GPU). The image tower and its projector run on the
-// shared FP32 reference encoder; the result is an embed rows file that strix-glm5-rank splices into the prompt
-// (--embed-rows), the same bytes on both ranks.
+// strix-glm5-vision: GLM-5.3 Flash image input. The image tower and its projector run on the tower backend the shared
+// rule chooses (strix/vision/tower_backend.hpp); the result is an embed rows file that strix-glm5-rank splices into
+// the prompt (--embed-rows), the same bytes on both ranks.
+//   strix-glm5-vision      host tool (no GPU): the shared FP32 reference encoder, identity "vision-ref-f32".
+//   strix-glm5-vision-hip  the same source linked with the shared HIP runner: the device tower (class FAST, identity
+//                          "vision-f16-..."), or the host reference with --tower host / STRIX_VISION_CPU=1. The rows
+//                          file states the identity of its producer, so the two never pass for one another.
 //
 //   strix-glm5-vision describe MMPROJ.gguf
 //   strix-glm5-vision encode MMPROJ.gguf IMAGE OUT.rows [--f32 FILE] [--patches FILE] [--reference-f16-conv]
-//       IMAGE: PNG or JPEG. --f32: the rows before their BF16 rounding, [rows][width] FP32. --patches: the tower
+//                            [--tower host|device]
+//       IMAGE: PNG or JPEG. --f32: the rows before their BF16 rounding, [rows][width] FP32 (the host and the device
+//       rows of one image compare with tools/vision/glm5_ref.py compare). --patches: the tower
 //       input, [patches][3 * 2 * patch * patch] FP32. --reference-f16-conv: diagnostic arm, the FP16 convolution
-//       inputs of the file format's reference implementation (other rows, another identity).
+//       inputs of the file format's reference implementation (other rows, another identity). --tower: host = the
+//       FP32 reference; device = the device tower, refused by name when this binary cannot run it; default: the
+//       device tower where it is linked and takes the tower's shape.
 //   strix-glm5-vision expand IN.u32 OUT.u32 A.rows[,B.rows,...]
 //       The n-th <|image|> token of the prompt becomes <|begin_of_image|>, one <|image|> per row of the n-th file,
 //       <|end_of_image|> (a marker already next to the token is kept, not doubled).
@@ -18,6 +26,10 @@
 #include "strix/vision/encoder.hpp"
 #include "strix/vision/gguf_weights.hpp"
 #include "strix/vision/image.hpp"
+#include "strix/vision/tower_backend.hpp"
+#if defined(STRIX_GLM_VISION_HIP)
+#include "strix/vision/hip_tower.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -27,6 +39,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -81,14 +94,16 @@ int describe(const std::string& path) {
 }
 
 int encode(int argc, char** argv) {
-    if (argc < 5) throw std::invalid_argument("encode MMPROJ.gguf IMAGE OUT.rows [--f32 FILE] [--patches FILE] [--reference-f16-conv]");
-    std::string f32_out, patches_out;
+    if (argc < 5)
+        throw std::invalid_argument("encode MMPROJ.gguf IMAGE OUT.rows [--f32 FILE] [--patches FILE] [--reference-f16-conv] [--tower host|device]");
+    std::string f32_out, patches_out, tower_word;
     glm::VisionRecipe recipe;
     for (int i = 5; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--f32" && i + 1 < argc) f32_out = argv[++i];
         else if (a == "--patches" && i + 1 < argc) patches_out = argv[++i];
         else if (a == "--reference-f16-conv") recipe.conv_inputs_f16 = true;
+        else if (a == "--tower" && i + 1 < argc) tower_word = argv[++i];
         else throw std::invalid_argument("unknown option " + a);
     }
     using clock = std::chrono::steady_clock;
@@ -99,7 +114,24 @@ int encode(int argc, char** argv) {
     glm::VisionAdapter adapter(tower.model, tower.sha, glm::kImageToken, recipe);
     vis::EncoderWeights weights;
     adapter.bind(tower.source, weights);
-    vis::ReferenceEncoder backend(adapter.config(), weights);
+    // The tower backend: the shared rule, then the shared factory (a tool has no profile: only the build, the shape,
+    // --tower and STRIX_VISION_CPU decide). An explicit --tower device that cannot be honoured is a refusal, not a
+    // silent host run.
+    if (!tower_word.empty() && tower_word != "host" && tower_word != "device") throw std::invalid_argument("--tower must be host or device");
+    vis::TowerRequest request;
+    vis::DeviceTowerFactory device_tower;
+#if defined(STRIX_GLM_VISION_HIP)
+    request.device_linked = true;
+    device_tower = vis::make_hip_tower;
+#endif
+    request.cpu = vis::tower_cpu_from_env();
+    const vis::TowerChoice tower_choice =
+        tower_word == "host" ? vis::TowerChoice{false, "--tower host"} : vis::choose_tower(adapter.config(), request);
+    if (tower_word == "device" && !tower_choice.device) throw std::invalid_argument("--tower device: " + tower_choice.reason);
+    vis::TowerLazyLoad lazy;  // a tower that is not resident uploads here: this tool encodes one image
+    const std::unique_ptr<vis::EncoderBackend> backend_owner = vis::make_tower_backend(adapter, weights, tower_choice, device_tower, lazy);
+    if (lazy.load) lazy.load();
+    vis::EncoderBackend& backend = *backend_owner;
     const auto t1 = clock::now();
 
     const vis::DecodeLimits limits;
@@ -108,8 +140,9 @@ int encode(int argc, char** argv) {
     const vis::PatchGrid grid = adapter.patches(image);
     if (!patches_out.empty()) write_values(patches_out, grid.data);
     const vis::SpanLayout layout = adapter.layout(grid);
-    std::fprintf(stderr, "image %dx%d -> %ux%u patches, %u rows; tower on the host reference (FP32), this takes a while\n", image.width,
-                 image.height, grid.grid_w, grid.grid_h, layout.rows());
+    std::fprintf(stderr, "image %dx%d -> %ux%u patches, %u rows; tower on the %s (%s, %s)\n", image.width, image.height,
+                 grid.grid_w, grid.grid_h, layout.rows(), tower_choice.device ? "device" : "host reference: this takes a while",
+                 backend.arithmetic(), tower_choice.reason.c_str());
     const auto t2 = clock::now();
     // The steps of vision::encode_cached, with the FP32 rows kept for --f32.
     const vis::EncoderConfig config = adapter.config();
@@ -183,7 +216,7 @@ int main(int argc, char** argv) {
         if (mode == "describe" && argc == 3) return describe(argv[2]);
         if (mode == "encode") return encode(argc, argv);
         if (mode == "expand") return expand(argc, argv);
-        std::fprintf(stderr, "usage: %s describe MMPROJ.gguf\n       %s encode MMPROJ.gguf IMAGE OUT.rows [--f32 FILE] [--patches FILE] [--reference-f16-conv]\n"
+        std::fprintf(stderr, "usage: %s describe MMPROJ.gguf\n       %s encode MMPROJ.gguf IMAGE OUT.rows [--f32 FILE] [--patches FILE] [--reference-f16-conv] [--tower host|device]\n"
                              "       %s expand IN.u32 OUT.u32 A.rows[,B.rows,...]\n", argv[0], argv[0], argv[0]);
         return 2;
     } catch (const std::exception& e) {

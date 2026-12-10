@@ -30,8 +30,17 @@ curl http://localhost:8080/v1/chat/completions -H 'Content-Type: application/jso
 ## GLM-5.3 Flash
 
 La torre de imagen es un fichero GGUF de proyector aparte (`clip.projector_type = glm5v`, almacenado en FP32 / FP16 /
-BF16). Se ejecuta en CPU, sobre la referencia FP32 compartida, antes de la ejecución: `strix-glm5-vision` escribe las
-filas proyectadas de una imagen en un fichero de filas y ambos ranks leen ese fichero, así insertan los mismos bytes.
+BF16). Para una ejecución por línea de órdenes se codifica antes: `strix-glm5-vision` (CPU, la referencia FP32
+compartida) escribe las filas proyectadas de una imagen en un fichero de filas y ambos ranks leen ese fichero, así
+insertan los mismos bytes.
+
+Dónde se ejecuta la torre (una regla compartida, `include/strix/vision/tower_backend.hpp`): en la referencia FP32 de
+CPU (identidad `vision-ref-f32`) con el perfil exacto (el predeterminado), `--profile quality`, `--baseline`,
+`STRIX_VISION_CPU=1`, una compilación sin el ejecutor HIP o una forma de torre que este no admite; en el ejecutor HIP
+compartido (`vision::Encoder`, clase FAST, identidad `vision-f16-v1`) con `strix-glm5-serve --profile fast` o `turbo`
+en una compilación HIP y con `strix-glm5-vision-hip`. La torre en dispositivo no es idéntica bit a bit a la referencia
+y aún no tiene recibo de dispositivo para esta familia; `STRIX_VISION_CPU=1` restaura la referencia. La clave de la
+caché y el fichero de filas llevan la identidad, así que las filas de las dos torres nunca se mezclan.
 
 ```sh
 ./build/strix-glm5-vision encode MMPROJ.gguf IMAGE.png IMAGE.rows
@@ -93,6 +102,7 @@ Decode: 39-41 tok/s.
 |---|---|---|
 | `--vision FILE` | desactivado | Bandera del servidor, solo rank 0. Requiere `--prefill-path device`. |
 | `STRIX_VISION_RESIDENT` | 1 | `1`: la torre se sube al arrancar; `0`: con la primera imagen. |
+| `STRIX_VISION_CPU` | 0 | GLM: `1` mantiene la torre de imagen en la referencia FP32 de CPU donde se usaría la torre en dispositivo. |
 | `STRIX_VISION_CACHE_MIB` | 256 | Tamaño de la caché de embeddings; `0` desactiva el almacenamiento. |
 
 Véase [toggles](../toggles.es.md).

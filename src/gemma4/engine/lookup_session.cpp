@@ -55,6 +55,10 @@ public:
         if (selector_.size() == 0) return {};
         return choose(anchor, position, k, nullptr, forced);
     }
+    // The cohort's family proposal keeps the primary arm's own multipliers and asynchronous submission.
+    bool enqueue_proposal(const strix::serve::CohortProposal& lane) override {
+        return !drafts_.empty() && drafts_.front()->enqueue_proposal(lane);
+    }
     bool enqueue_model_proposal(const strix::serve::CohortProposal& lane) override {
         return !drafts_.empty() && drafts_.front()->enqueue_model_proposal(lane);
     }

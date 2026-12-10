@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2059. Undocumented: 940. Unreferenced candidates: 198.
+Switches: 2060. Undocumented: 937. Unreferenced candidates: 198.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -691,16 +691,16 @@ Removal candidates, not proven dead.
 | `STRIX_G4_CAPTURE_GUARD` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_G4_CHUNK_DECODE` | text | site | unclassified | `docs/engine/gemma4-continuation.md` |
 | `STRIX_G4_CHUNK_PREFETCH` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_G4_DECODE_ATTN` | text | site | profile | `docs/measured-gains.es.md` |
+| `STRIX_G4_DECODE_ATTN` | text | site | profile | `docs/engine/gemma4-parity-bindings.md` |
 | `STRIX_G4_DECODE_EXPORT` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_G4_DFLASH` | text | site | profile | `docs/engine/speculative/dflash-gemma4.md` |
 | `STRIX_G4_DIGEST_BATCH` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_G4_DRAFT` | text | site | profile | `docs/models/nemotron-3.5-bolt-e4b/README.es.md` |
 | `STRIX_G4_DRAFT_KIND` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_G4_DRAFT_MULTI` | flag | on | unclassified | `docs/engine/speculative/dflash-gemma4.md` |
+| `STRIX_G4_DRAFT_MULTI` | flag | on | unclassified | `docs/engine/gemma4-parity-bindings.md` |
 | `STRIX_G4_DRAFT_MULTI_COST` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_DRAFT_MULTI_GAIN` | number | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_G4_DRAFT_MULTI_K` | number | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_G4_DRAFT_MULTI_K` | number | site | unclassified | `docs/engine/gemma4-parity-bindings.md` |
 | `STRIX_G4_EAGLE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_EPILOGUE_EARLY_LOADS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_EXL3_COLUMN_CACHE` | text | site | unclassified | **UNDOCUMENTED** |
@@ -741,7 +741,7 @@ Removal candidates, not proven dead.
 | `STRIX_G4_KV_PUBLISH` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_KV_PUBLISH_GRID` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_KV_QUEUE` | text | site | unclassified | `docs/measured-gains.es.md` |
-| `STRIX_G4_LANE_SPEC` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_G4_LANE_SPEC` | flag | off | unclassified | `docs/engine/gemma4-parity-bindings.md` |
 | `STRIX_G4_LOGITS_DIGEST` | text | site | unclassified | `docs/models/nemotron-3.5-bolt-e4b/README.es.md` |
 | `STRIX_G4_LOOKUP` | text | site | profile | `docs/measured-gains.es.md` |
 | `STRIX_G4_LOOKUP_MARGIN` | number | site | unclassified | **UNDOCUMENTED** |
@@ -752,7 +752,7 @@ Removal candidates, not proven dead.
 | `STRIX_G4_MTP_CONF_MIN1` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_MTP_GRAPHS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_MTP_KERNELS` | text | site | unclassified | `docs/measured-gains.es.md` |
-| `STRIX_G4_MTP_Q8` | text | site | profile | **UNDOCUMENTED** |
+| `STRIX_G4_MTP_Q8` | text | site | profile | `docs/engine/gemma4-parity-bindings.md` |
 | `STRIX_G4_MTP_TOPK` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_NORM_BOUNDS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_NORM_GROUP` | text | site | unclassified | **UNDOCUMENTED** |
@@ -815,11 +815,11 @@ Removal candidates, not proven dead.
 | `STRIX_G4_ROW_PREFETCH` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SEEDED_RSQRT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SERVE_BATCH` | flag | on | profile | `docs/measured-gains.es.md` |
-| `STRIX_G4_SERVE_COHORT` | flag | off | unclassified | `docs/engine/speculative/dflash-gemma4.md` |
+| `STRIX_G4_SERVE_COHORT` | flag | off | unclassified | `docs/engine/gemma4-parity-bindings.md` |
 | `STRIX_G4_SERVE_PREFILL_PER_STEP` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SERVE_PREFILL_ROWS` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_G4_SERVE_PREFIX` | flag | on | unclassified | `docs/engine/gemma4-continuation.md` |
-| `STRIX_G4_SERVE_PREFIX_MB` | text | site | unclassified | `docs/models/nemotron-3.5-bolt-e4b/README.es.md` |
+| `STRIX_G4_SERVE_PREFIX_MB` | text | site | unclassified | `docs/engine/gemma4-parity-bindings.md` |
 | `STRIX_G4_SERVE_SLOTS` | text | site | unclassified | `docs/models/nemotron-3.5-bolt-e4b/README.es.md` |
 | `STRIX_G4_SERVE_STRICT_FIELDS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SHARED_WEIGHTS` | text | site | unclassified | `docs/engine/speculative/dflash-gemma4.md` |
@@ -2140,6 +2140,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_MIXED_PROMPT_ROWS` | number | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_MIXED_ROUNDS` | flag | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_MIXED_ROW_COST` | flag | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_MIXED_SINGLE_PASS` | text | site | unclassified | `docs/engine/gemma4-parity-bindings.md` |
 | `STRIX_SERVE_MIXED_WINDOWS` | number | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_NATIVE_CYCLE` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_OBSERVE_EXPIRY_S` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |

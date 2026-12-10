@@ -6,6 +6,7 @@
 #include "deployment.hpp"
 #include "lookup.hpp"
 #include "multipliers.hpp"
+#include "rot_lut.hpp"
 #include "gemma4/exl3/pack.hpp"
 #include "gemma4/exl3/format.hpp"
 #include "gemma4/features/features.hpp"
@@ -160,6 +161,10 @@ std::optional<DecodeRegime> decode_regime(const Options& o) {
 #endif
 }
 }  // namespace
+bool mtp_q8_from_environment() {
+    const auto* value = strix::envcfg::lookup_unrecorded("STRIX_G4_MTP_Q8");
+    return !value || (std::string_view(value) != "0" && std::string_view(value) != "off");
+}
 // Server: the lever resolved once per request admission (Coordinator -> StreamState::bind_request) with the regime
 // of that request, by the same profile::resolve call and the same regime the one-prompt CLI uses. Empty unless the
 // startup resolution would have selected the bands: TURBO on the device backend with decode_attention neither set
@@ -384,6 +389,15 @@ Runtime::Runtime(const Options& o) {
     manifest = !o.exl3_arm.empty() ? exl3::load_arm(o.exl3_arm, o.model) :
         o.model.extension() == ".gguf" ? load_gguf_model(o.model) : load_safetensors_model(o.model);
     rope = load_rope_tables(o.rope); manifest.rope_hash = rope.view.hash;
+    // The CLI and HTTP share admission and device residency. Inspection never opens a pack or initializes HIP.
+    std::shared_ptr<const weight::rot_lut::family::Binding> rot_lut;
+    if (!rot_lut_family::pack_from_environment().empty()) {
+        if (o.backend != "device" || pair_route_selected())
+            throw std::invalid_argument("STRIX_ROT_LUT_PACK: Gemma4 requires the single-device HIP backend");
+        if (!o.inspect)
+            rot_lut = std::make_shared<const rot_lut_family::Binding>(
+                bind_rot_lut_pack(o.model, !o.exl3_arm.empty(), o.profile.name, std::cerr));
+    }
     if (o.deployment_context) {
         if (o.deployment_context > manifest.config.max_positions) throw std::invalid_argument("context exceeds native limit");
         manifest.config.max_positions = o.deployment_context;
@@ -415,12 +429,14 @@ Runtime::Runtime(const Options& o) {
 #endif
     else {
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
-        backend = make_device_backend(manifest,rope.view,o.inspect,NativeInputContinuation::off,o.decode_bands,low_bit,packed_ple);
+        backend = make_device_backend(manifest,rope.view,o.inspect,NativeInputContinuation::off,o.decode_bands,low_bit,packed_ple,rot_lut);
 #else
         throw std::invalid_argument("device backend is not built");
 #endif
     }
     auto metadata = strix::serve::Json::object();
+    if (o.inspect && !rot_lut_family::pack_from_environment().empty())
+        metadata.set("rot_lut_admission","pending-inspection; pack unopened, no device work");
     if (!o.exl3_arm.empty()) {
         metadata.set("exl3_identity", exl3::active_identity());
         metadata.set("exl3_identity_selection", exl3::forced_version() ? "forced" : "auto");
@@ -442,10 +458,10 @@ Runtime::Runtime(const Options& o) {
     std::filesystem::path mtp_file;
     if (mtp_kind) {
         // MTP assistant: target sliding/global RoPE tables, committed layer 22/23 KV (A6), final hidden row (A1),
-        // target token_embd. STRIX_G4_MTP_Q8=1 repacks the assistant matrices to Q8_0 (default: checkpoint BF16).
+        // target token_embd. The assistant matrices are repacked to Q8_0 (profile lever mtp_q8: drafts only, the target
+        // verifies every emitted token); STRIX_G4_MTP_Q8=0 (or off) keeps the checkpoint's BF16 matrices.
         const auto path = o.draft_mtp.empty() ? o.draft : o.draft_mtp;
-        const auto* q8 = strix::envcfg::lookup_unrecorded("STRIX_G4_MTP_Q8");
-        const bool q8_on = q8 && std::string(q8) == "1";
+        const bool q8_on = mtp_q8_from_environment();
         mtp_draft = std::make_unique<eagle::mtp::Weights>(eagle::mtp::Weights::load(path, q8_on ? WeightFormat::q8_0 : WeightFormat::bf16));
         const auto weights = bind_host_weights(manifest);
         const eagle::mtp::Tables tables{rope.view.sliding, rope.view.global, rope.view.positions};
@@ -532,17 +548,16 @@ Runtime::Runtime(const Options& o) {
     }
     // The shared engine multipliers (multipliers.hpp), all opt-in: with the switches unset nothing is resolved, wrapped
     // or recorded. STRIX_PAGED_KV_MODE is refused by name (no decode attention launcher reads the shared pages);
-    // STRIX_BLOCK_DRAFT_BURST / STRIX_PAGED_TRIGRAM_LOOKUP wrap the DFlash session of this run, whichever arm holds it.
+    // STRIX_BLOCK_DRAFT_BURST / STRIX_PAGED_TRIGRAM_LOOKUP wrap each loaded draft arm's bounded seven-token proposal.
     if (!o.inspect) static_cast<void>(multipliers::require_paged_kv(o.profile.name));
     if (!o.inspect) multipliers::require_unbound_levers(o.profile.name, std::cerr);  // STRIX_ROT_LUT_PACK: refused by name
     if (auto asked = multipliers::request(o.profile.name, o.backend);
         asked.burst != strix::spec::multipliers::BurstMode::off || asked.lookup != strix::lookup::PagedLookupMode::off) {
-        const auto* primary = metadata.find("draft_kind");
-        auto* dflash_arm = block ? &block : drafts && primary && primary->as_string() == "dflash" ? &drafts : nullptr;
-        if (dflash_arm == nullptr) asked.drafter_block = 0U;  // no block drafter: the burst declines by name
+        if (!drafts && !block) asked.drafter_block = 0U;
         const auto plan = multipliers::resolve(asked, std::cerr);
-        if (dflash_arm != nullptr && plan.active()) {
-            *dflash_arm = multipliers::multiplier_factory(std::move(*dflash_arm), plan);
+        if ((drafts || block) && plan.active()) {
+            if (drafts) drafts = multipliers::multiplier_factory(std::move(drafts), plan);
+            if (block) block = multipliers::multiplier_factory(std::move(block), plan);
             strix::serve::Json admitted;
             admitted.set("burst", plan.burst);
             admitted.set("paged_lookup", plan.lookup);
@@ -610,7 +625,7 @@ ServePreparation prepare_serve(int argc,char** argv) {
                 "  --draft DRAFT.gguf --draft-rope TABLE.g4dr (DFlash), --draft-eagle EAGLE.gguf (e4b-eagle fallback)\n"
                 "  CUDA EXACT: --draft-mtp DIR enables the host MTP assistant with CUDA target projection\n"
                 "env: STRIX_G4_DRAFT_KIND=dflash|mtp|eagle (how --draft is read), STRIX_G4_MTP_TOPK=1..64 (clusters, default 64),\n"
-                "  STRIX_G4_MTP_Q8=1 (Q8_0 assistant matrices), STRIX_G4_MTP_GRAPHS=0 (no HIP graph replay), STRIX_G4_DFLASH=0 (no drafting)\n"
+                "  STRIX_G4_MTP_Q8=0 (BF16 assistant matrices; default Q8_0), STRIX_G4_MTP_GRAPHS=0 (no HIP graph replay), STRIX_G4_DFLASH=0 (no drafting)\n"
                 "  STRIX_G4_PREFILL_PACKED_PLE=1 (FAST/TURBO, device backend: packed Q4_K/Q6_K PLE in v1 WMMA prefill, as the CLI)\n"
                 "profiles: --profile exact|fast|turbo|quality (default: exact; explicit options and env win); the MTP drafter is found at\n"
                 "  <model dir>/drafter-mtp unless --draft-mtp DIR is given; --draft off or STRIX_G4_DRAFT=0 disables it\n"

@@ -8,7 +8,7 @@ add_library(strix_gemma4_engine STATIC
     src/gemma4/engine/session_engine.cpp
     src/gemma4/engine/api.cpp
     src/gemma4/engine/runtime.cpp)
-target_link_libraries(strix_gemma4_engine PUBLIC strix_gemma4_ref strix_gemma4_dflash strix_gemma4_eagle strix_engine_deploy)
+target_link_libraries(strix_gemma4_engine PUBLIC strix_gemma4_ref strix_gemma4_dflash strix_gemma4_eagle strix_engine_deploy strix-weight)
 strix_target_warnings(strix_gemma4_engine)
 if(MSVC)
     target_compile_definitions(strix_gemma4_engine PRIVATE _CRT_SECURE_NO_WARNINGS)

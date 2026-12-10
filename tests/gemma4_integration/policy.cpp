@@ -128,8 +128,32 @@ BatchRun run_batch(e::MultiStreamPolicy& multi, const BatchModel& m, unsigned st
 void multi_stream() {
     set_env("STRIX_G4_DRAFT_MULTI",nullptr); set_env("STRIX_G4_DRAFT_MULTI_K",nullptr);
     set_env("STRIX_G4_DRAFT_MULTI_COST",nullptr); set_env("STRIX_G4_DRAFT_MULTI_GAIN",nullptr);
+    set_env("STRIX_G4_LANE_SPEC",nullptr);
+    // Legacy Coordinator route: the recorded k=1 cap stays the default.
     const auto defaults = e::MultiStreamConfig::from_environment();
-    CHECK(defaults.enabled && defaults.max_k == 1 && defaults.max_draft_share == 0.25 && defaults.min_gain == 1.05);
+    CHECK(defaults.enabled && !defaults.shared_rows && defaults.max_k == 1 && defaults.max_draft_share == 0.25 &&
+          defaults.min_gain == 1.05);
+    CHECK(e::MultiStreamConfig().max_k == 1 && e::MultiStreamConfig::from_environment(false).max_k == 1);
+    {   // Shared-row routes (wide lane speculation, the cohort serve route) raise the cap to 7; the env wins on both.
+        const auto cohort = e::MultiStreamConfig::from_environment(true);
+        CHECK(cohort.enabled && cohort.shared_rows && cohort.max_k == 7);
+        set_env("STRIX_G4_LANE_SPEC","1");
+        const auto wide = e::MultiStreamConfig::from_environment();
+        CHECK(wide.shared_rows && wide.max_k == 7);
+        set_env("STRIX_G4_DRAFT_MULTI_K","3");
+        CHECK(e::MultiStreamConfig::from_environment().max_k == 3 && e::MultiStreamConfig::from_environment(true).max_k == 3);
+        set_env("STRIX_G4_LANE_SPEC",nullptr);
+        CHECK(e::MultiStreamConfig::from_environment().max_k == 3);
+        set_env("STRIX_G4_DRAFT_MULTI_K","7");
+        const auto explicit_cap = e::MultiStreamConfig::from_environment();
+        CHECK(!explicit_cap.shared_rows && explicit_cap.max_k == 7);
+        set_env("STRIX_G4_DRAFT_MULTI_K",nullptr);
+        // An explicit cap of 7 lets the legacy plan explore deeper windows within the native eight-row budget.
+        e::MultiStreamPolicy deeper(explicit_cap);
+        BatchModel cheap; cheap.streams = 2; cheap.per_row = 0.5; cheap.per_depth = 0.05; cheap.q = 0.99;
+        const auto result = run_batch(deeper,cheap,400);
+        CHECK(result.max_k > 1 && result.max_k <= 7);
+    }
     {   // Measured C4 point: admitted, and the cap holds (never k>1 while >1 stream) although limit is 7.
         e::MultiStreamPolicy multi(defaults);
         const auto r = run_batch(multi,{},600);

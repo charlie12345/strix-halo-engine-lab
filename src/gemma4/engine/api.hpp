@@ -4,6 +4,8 @@
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/serve/session_runtime.hpp"
+#include <cstddef>
+#include <cstdint>
 
 namespace strix::gemma4::engine {
 
@@ -40,6 +42,17 @@ private:
 // STRIX_G4_SERVE_BATCH=0 (one chat job at a time). Api's `slots` argument (a deployment plan's) replaces the variable.
 [[nodiscard]] std::size_t serve_slots(std::size_t requested = 0, bool single_pass = false);
 [[nodiscard]] std::size_t serve_slots(std::size_t requested, const Backend& backend, bool has_drafts);
+// Slots of the shared-decoder cohort routes: one native frame by default, up to Gemma4CohortDecoder::kPassRows on request.
+[[nodiscard]] std::size_t cohort_serve_slots(std::size_t requested = 0);
+// The prompt prefix cache of the serve routes, one pair of switches for the Coordinator route and the cohort route:
+// STRIX_G4_SERVE_PREFIX (default on; 0 = off) and STRIX_G4_SERVE_PREFIX_MB (default 4096). Off when serve batching
+// is off, as on the Coordinator route.
+struct ServePrefixPolicy {
+    bool enabled = false;
+    std::size_t max_entries = 16;
+    std::uint64_t max_bytes = 0;
+};
+[[nodiscard]] ServePrefixPolicy serve_prefix_policy();
 ChatRequest parse_chat_request(const strix::serve::Json& json, DraftMode default_mode = DraftMode::automatic,
     const Request& defaults = {});
 

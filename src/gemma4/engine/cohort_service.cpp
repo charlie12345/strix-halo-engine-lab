@@ -1,5 +1,7 @@
 #include "gemma4/engine/cohort_service.hpp"
 
+#include "gemma4/engine/cohort_decoder.hpp"
+
 #include "strix/env_flags.hpp"
 #include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
@@ -9,14 +11,22 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <iostream>
 #include <utility>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace strix::gemma4::engine {
 namespace {
 
 namespace sv = strix::serve;
-constexpr std::uint32_t kRows = 8U;  // the native decode/verify frame
+constexpr std::uint32_t kFrame = Gemma4CohortDecoder::kFrameRows;  // the native decode/verify frame (device launch width)
+constexpr std::uint32_t kRows = Gemma4CohortDecoder::kPassRows;    // lanes of one decode round: up to four native frames
 constexpr std::uint32_t kSoloPrompt = 1U;
 
 class Slots {
@@ -44,7 +54,7 @@ public:
                 txn->commit(width);
                 at += width;
             } else {
-                const auto rows = std::min<std::size_t>(kRows, ids.size() - at - 1U);
+                const auto rows = std::min<std::size_t>(kFrame, ids.size() - at - 1U);
                 const sv::CohortPrompt body{lane, ids.subspan(at, rows), false};
                 prefill_body(std::span(&body, 1U));
                 at += rows;
@@ -57,7 +67,7 @@ public:
 
     [[nodiscard]] sv::PrefillGroupCapacity prefill_group_capacity() const {
         const auto chunk = backend_.prefill_batch_supported() ? backend_.prefill_chunk_rows() : 0U;
-        return {.members = slots_.size(), .rows = chunk != 0U ? chunk : kRows * kRows,
+        return {.members = std::min<std::size_t>(slots_.size(), kFrame), .rows = chunk != 0U ? chunk : kFrame * kFrame,
                 .rejected_class_mask = kSoloPrompt, .reason = "gemma4-matched-prompt-routes"};
     }
 
@@ -65,14 +75,14 @@ public:
         if (rows == 0U || rows > backend_.config().max_positions) return kSoloPrompt;
         const auto size = static_cast<std::size_t>(rows);
         const auto body = prompt_chunk_rows(size, 0U, 0U, backend_.prefill_chunk_rows());
-        if (body == 0U && size <= kRows + 1U) return 0U;
+        if (body == 0U && size <= kFrame + 1U) return 0U;
         if (body + 1U != size) return kSoloPrompt;
         const auto route = backend_.prefill_batch_class(body, HiddenDemand::none);
         return route != 0U ? route << 1U : kSoloPrompt;
     }
 
     void prefill_group_first(std::span<const sv::CohortPrompt> members, std::span<std::uint32_t> top) {
-        if (members.size() < 2U || members.size() > kRows || members.size() != top.size())
+        if (members.size() < 2U || members.size() > kFrame || members.size() != top.size())
             throw std::invalid_argument("Gemma4 cohort prompt group extent");
         const auto route = prefill_route_class(members.front().tokens.size());
         if (route == kSoloPrompt) throw std::invalid_argument("Gemma4 prompt route runs alone");
@@ -95,7 +105,7 @@ public:
         if (route == 0U) {
             std::size_t start = 0U, used = 0U;
             for (std::size_t i = 0; i < work.size(); ++i) {
-                if (used + work[i].tokens.size() > kRows) {
+                if (used + work[i].tokens.size() > kFrame) {
                     prefill_body(work.subspan(start, i - start));
                     start = i;
                     used = 0U;
@@ -113,13 +123,15 @@ public:
     [[nodiscard]] std::uint32_t logit_width() const { return backend_.config().vocab; }
     [[nodiscard]] sv::CohortVerifyWork decode_slot_work() const {
         const auto rows = static_cast<std::uint32_t>(reply_.rows);
-        return {.physical_rows = rows, .passes = 1U, .max_pass_rows = rows};
+        return {.physical_rows = rows, .passes = (rows + kFrame - 1U) / kFrame, .max_pass_rows = std::min(rows, kFrame)};
     }
     void read_slot_logits(std::uint32_t row, std::span<float> out) const {
         std::ranges::copy(logits(row), out.begin());
     }
     void decode_slots(std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> ids,
                       std::span<std::uint32_t> top, bool scores) {
+        if (lanes.empty() || lanes.size() > kRows || lanes.size() != ids.size() || lanes.size() != top.size())
+            throw std::invalid_argument("Gemma4 cohort decode extent");
         std::array<std::unique_ptr<KvTxn>, kRows> transactions;
         std::array<RowPlan, kRows> plan{};
         for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -127,7 +139,20 @@ public:
             txn = slots_.at(lanes[row]).state->begin();
             plan[row] = {lanes[row], 0U, txn->frontier(), ids[row], txn.get(), row, true, false, scores, false};
         }
-        reply_ = backend_.forward_rows(std::span(plan).first(lanes.size()));
+        // One native frame per kFrame lanes; the frames' score rows are concatenated in lane order (read_slot_logits).
+        reply_ = {};
+        for (std::size_t first = 0; first < lanes.size(); first += kFrame) {
+            const auto count = std::min<std::size_t>(kFrame, lanes.size() - first);
+            for (std::size_t row = 0; row < count; ++row) plan[first + row].output_row = row;
+            auto frame = backend_.forward_rows(std::span(plan).subspan(first, count));
+            if (frame.rows != count || (first != 0U && (frame.logits.empty() != reply_.logits.empty() ||
+                                                        frame.selected.empty() != reply_.selected.empty())))
+                throw std::runtime_error("Gemma4 cohort: the frames of one round returned different layouts");
+            reply_.vocab = frame.vocab;
+            reply_.logits.insert(reply_.logits.end(), frame.logits.begin(), frame.logits.end());
+            reply_.selected.insert(reply_.selected.end(), frame.selected.begin(), frame.selected.end());
+            reply_.rows += count;
+        }
         const bool device_picks = reply_.selected.size() == lanes.size();
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             top[row] = device_picks ? sv::select_greedy_row(logit_width(), {}, reply_.selected[row])
@@ -147,8 +172,8 @@ private:
     }
 
     void prefill_body(std::span<const sv::CohortPrompt> body) {
-        std::array<std::unique_ptr<KvTxn>, kRows> transactions;
-        std::array<RowPlan, kRows> plan{};
+        std::array<std::unique_ptr<KvTxn>, kFrame> transactions;
+        std::array<RowPlan, kFrame> plan{};
         std::size_t row = 0U;
         for (std::size_t i = 0; i < body.size(); ++i) {
             const auto& member = body[i];
@@ -218,9 +243,9 @@ public:
     PlainService(const ServePreparation& p, SessionAssets assets, const std::string& input)
         : assets_(std::move(assets)), settings_(p),
           stops_{assets_.tokenizer->find("<eos>"), assets_.tokenizer->find("<turn|>")},
-          backend_(std::make_unique<Slots>(*assets_.backend), assets_.backend->config().max_positions, kRows,
-                   static_cast<std::uint32_t>(serve_slots(p.deployment_slots, true)),
-                   [](Slots& slots, const sv::CohortPrefillScope& scope, bool) { slots.prefill_scope(scope); }),
+          backend_(std::make_unique<Slots>(*assets_.backend), assets_.backend->config().max_positions, kFrame,
+                   static_cast<std::uint32_t>(cohort_serve_slots(p.deployment_slots)),
+                   [](Slots& slots, const sv::CohortPrefillScope& scope, bool) { slots.prefill_scope(scope); }, kRows),
           session_(queue_, backend_, schedule(backend_.max_positions()), request_hooks(assets_.backend->config().vocab)),
           api_(configure(), sv::ApiTokenizerBinding(gemma4::serve::api_tokenizer(assets_.tokenizer)), queue_,
                backend_.max_positions(), backend_.supports_final_logits()) {

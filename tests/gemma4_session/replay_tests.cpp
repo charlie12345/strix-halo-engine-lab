@@ -415,7 +415,7 @@ void service_factory_tests(const std::shared_ptr<const g::serve::Tokenizer>& tok
     args = cohort;
     args.insert(args.end(), {"--dflash", "off"});
     (void)invoke(args, cohort_shell);
-    check(!capabilities.find("draft_window_max"), "draft-off cohort keeps the plain route");
+    check(capabilities.find("draft_window_max") != nullptr, "draft-off uses the unified cohort service");
 
     const auto refuses = [&](std::vector<std::string> rejected, std::string_view reason) {
         const auto before = loads;
@@ -427,7 +427,8 @@ void service_factory_tests(const std::shared_ptr<const g::serve::Tokenizer>& tok
     };
     args = cohort;
     args.insert(args.end(), {"--dflash", "on"});
-    check(refuses(args, "requires --dflash auto or off"), "cohort refuses forced drafting before load");
+    (void)invoke(args, cohort_shell);
+    check(capabilities.find("draft_window_max") != nullptr, "cohort admits forced drafting");
     args = cohort;
     args.insert(args.end(), {"--dflash", "auto", "--prompt-u32", "prompt.u32"});
     check(refuses(args, "requires --serve-route cohort --dflash off"), "token-ID input stays draft-off");

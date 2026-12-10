@@ -72,6 +72,14 @@ if(STRIX_FAMILY_GEMMA4 AND BUILD_TESTING)
         add_test(NAME gemma4-features-http COMMAND strix-gemma4-features-tests --tokenizer "${STRIX_GEMMA4_TOKENIZER_JSON}")
         set_tests_properties(gemma4-features-http PROPERTIES TIMEOUT 60)
     endif()
+    # Gemma 4 binding of the shared rot-lut family contract (engine/rot_lut.hpp): the naming map on both checkpoint
+    # spellings, real packs through the engine's request (tier gate, refusals, consumed stages), the launch hook.
+    add_executable(strix-gemma4-rot-lut-tests tests/gemma4_rot_lut_tests.cpp)
+    target_link_libraries(strix-gemma4-rot-lut-tests PRIVATE strix_gemma4_model strix-weight Threads::Threads)
+    strix_target_warnings(strix-gemma4-rot-lut-tests)
+    target_compile_options(strix-gemma4-rot-lut-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
+    add_test(NAME gemma4-rot-lut-host COMMAND strix-gemma4-rot-lut-tests)
+    set_tests_properties(gemma4-rot-lut-host PROPERTIES LABELS "cpu;gemma4" TIMEOUT 120)
     # Cohort route adapter (Gemma4CohortDecoder over FixedKvCohort + CohortDecoder) over a fake backend: every lane's
     # ids at 1/2/4/8 concurrent requests == the same request alone through the Coordinator.
     add_executable(strix-gemma4-cohort-tests tests/gemma4_cohort_tests.cpp)

@@ -9,6 +9,7 @@
 #include "attention_fast_decode.hpp"
 #include "core/null_perturb.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/hip_rot_lut_family.hpp"
 #include <array>
 #include <cstdio>
 #include <atomic>
@@ -22,6 +23,10 @@
 #include <optional>
 #include <set>
 #include <string_view>
+#include <string>
+#include <map>
+#include <utility>
+#include <initializer_list>
 #include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
@@ -188,6 +193,10 @@ struct DeviceTarget::Impl {
     DeviceStats stats;
     std::vector<Buffer> weights;
     std::map<const std::uint8_t*, LinearView> uploaded;
+    hip_rot_lut::family::DevicePack rot_pack;
+    std::map<const std::uint8_t*, hip_rot_lut::MatrixView> rot_matrices;
+    Buffer rot_codes, rot_scales;
+    std::uint32_t rot_scratch_columns = 0;  // input width rot_codes / rot_scales are allocated for (8 rows)
     Buffer sliding, global;
     unsigned table_positions = 0;
     Buffer residual, x, q, k, v, att, out, gate, up, ple, logits, taps, format_scratch;
@@ -213,6 +222,20 @@ struct DeviceTarget::Impl {
     std::vector<Candidate> selected;
     hipEvent_t start = nullptr, stop = nullptr;
     hipStream_t queue = nullptr;
+    // Single-flight invariant: forward_rows and head_logits share the activation buffers (x, logits, failure, the
+    // a8 slots) and this queue, and neither takes a lock. One pass at a time per target; a second entry while one
+    // is in flight is a caller defect and is refused instead of overwriting the other pass's rows.
+    std::atomic<bool> in_flight{false};
+    struct Flight {
+        std::atomic<bool>& flag;
+        explicit Flight(std::atomic<bool>& f) : flag(f) {
+            if (flag.exchange(true, std::memory_order_acquire))
+                throw std::logic_error("Gemma4 device target: a pass is already in flight on the shared activation buffers");
+        }
+        ~Flight() { flag.store(false, std::memory_order_release); }
+        Flight(const Flight&) = delete;
+        Flight& operator=(const Flight&) = delete;
+    };
     struct Graph {
         ::strix::serve::ForwardGraph executable;
         std::size_t traffic = 0;
@@ -248,6 +271,20 @@ struct DeviceTarget::Impl {
         stats.resident_weight_bytes += weights.back().size();
         uploaded.emplace(original, view);
         return view;
+    }
+    bool rotated(LinearView view) const { return view.data && rot_matrices.contains(view.data); }
+    void bind_rotated(LinearView view, const std::string& name) {
+        auto matrix = rot_pack.view(name);
+        if (matrix.rows == 0U) matrix = rot_pack.view(gguf_tensor_name(name));
+        if (matrix.rows == 0U) return;
+        if (!view.data || matrix.rows != view.outputs || matrix.columns != view.inputs ||
+            !rot_matrices.emplace(view.data, matrix).second)
+            throw std::invalid_argument("Gemma4 rot-lut: missing, aliased or mismatched matrix " + name);
+        // The activation pack of a projection writes columns / 4 code words and columns / 256 scales per row.
+        if (matrix.columns > rot_scratch_columns)
+            throw std::invalid_argument("Gemma4 rot-lut: matrix " + name + " has " + std::to_string(matrix.columns) +
+                                        " input columns, above the activation scratch width " +
+                                        std::to_string(rot_scratch_columns));
     }
     void run(const char* name, const std::function<void()>& f, bool keeps_a8 = false) {
         if (!keeps_a8)
@@ -317,6 +354,16 @@ struct DeviceTarget::Impl {
         return launched;
     }
     void dot(const char* name, LinearView matrix, const Buffer& input, Buffer& output, unsigned rows) {
+        if (const auto found = rot_matrices.find(matrix.data); found != rot_matrices.end()) {
+            const auto view = found->second;
+            stats.pass_weight_bytes += std::size_t(view.rows) * view.row_bytes();
+            run(name, [&] {
+                hip_checked(hip_rot_lut::family::project_rows(view, input.as<float>(), rows,
+                    {rot_codes.as<std::uint32_t>(), rot_scales.as<float>()}, output.as<float>(), queue));
+                finite(output, std::size_t(rows) * view.rows);
+            });
+            return;
+        }
         if (a8_dot(name, matrix, input, output, rows, {}))
             return;
         stats.pass_weight_bytes += weight_storage_bytes(matrix) * (options.shared_weights ? 1 : rows);
@@ -335,7 +382,7 @@ struct DeviceTarget::Impl {
         float* outputs[exl3::max_group];
         unsigned count = 0;
         for (const auto& [view, output] : members) {
-            if (view.format != WeightFormat::exl3_mul1 || count == exl3::max_group)
+            if (rotated(view) || view.format != WeightFormat::exl3_mul1 || count == exl3::max_group)
                 return false;
             views[count] = view;
             outputs[count++] = output->as<float>();
@@ -354,6 +401,7 @@ struct DeviceTarget::Impl {
     // A linear with its store/epilogue fused; false (nothing enqueued) selects the separate schedule.
     bool fused_dot(const char* name, LinearView matrix, const Buffer& input, Buffer& output, unsigned rows,
                    LinearEpilogue epilogue, bool quantize_output = false) {
+        if (rotated(matrix) || rotated(epilogue.extra[0]) || rotated(epilogue.extra[1])) return false;
         if (stats.a8 && a8::quantized(matrix.format))
             return a8_dot(name, matrix, input, output, rows, epilogue, quantize_output);
         if (!options.shared_weights)
@@ -499,6 +547,28 @@ DeviceTarget::DeviceTarget(const HostWeights& host, RopeTables tables, DeviceOpt
         y.scalar = b.upload(h.scalar);
         b.w.layer.push_back(y);
     }
+    if (options.rot_lut && options.rot_lut->enabled()) {
+        b.rot_pack = hip_rot_lut::family::DevicePack::upload(*options.rot_lut);
+        // Fixed before any matrix binds: bind_rotated refuses an input wider than the scratch allocated below.
+        b.rot_scratch_columns =
+            std::max({host.config.hidden, host.config.inter, host.config.heads * 512U, host.config.ple_dim});
+        b.bind_rotated(b.w.head.data ? b.w.head : b.w.embedding, "token_embd.weight");
+        for (unsigned layer = 0; layer < host.config.layers; ++layer) {
+            const auto& weights = b.w.layer[layer];
+            const auto prefix = "blk." + std::to_string(layer) + ".";
+            for (const auto& [leaf, view] : {
+                std::pair{"attn_q", weights.q}, {"attn_k", weights.k}, {"attn_v", weights.v},
+                {"attn_output", weights.o}, {"ffn_gate", weights.gate}, {"ffn_up", weights.up},
+                {"ffn_down", weights.down}, {"inp_gate", weights.ple_gate}, {"proj", weights.ple_projection}})
+                b.bind_rotated(view, prefix + leaf + ".weight");
+        }
+        if (b.rot_matrices.size() != b.rot_pack.entries().size())
+            throw std::invalid_argument("Gemma4 rot-lut: every pack entry must bind one executed matrix");
+        b.stats.resident_weight_bytes += b.rot_pack.device_bytes();
+        b.stats.identity += "+rot-lut:" + b.rot_pack.tag();
+        b.rot_codes.resize(hip_rot_lut::a8_code_words(8U, b.rot_scratch_columns) * sizeof(std::uint32_t));
+        b.rot_scales.resize(hip_rot_lut::a8_scales(8U, b.rot_scratch_columns) * sizeof(float));
+    }
     b.sliding.resize(tables.sliding.size_bytes());
     b.sliding.upload(tables.sliding.data(), b.sliding.size());
     b.global.resize(tables.global.size_bytes());
@@ -575,6 +645,26 @@ DeviceTarget::DeviceTarget(const HostWeights& host, RopeTables tables, DeviceOpt
     }
 }
 DeviceTarget::~DeviceTarget() = default;
+void DeviceTarget::head_logits(std::span<const float> hidden, std::vector<float>& logits) {
+    auto& b = *impl_;
+    if (hidden.size() != b.w.config.hidden)
+        throw std::invalid_argument("Gemma4 head hidden width");
+    // b.x, b.logits, b.failure and the queue are the forward pass's own: hold the single-flight guard and drain
+    // anything a finished pass left queued before the row is overwritten.
+    const Impl::Flight flight(b.in_flight);
+    hip_checked(hipStreamSynchronize(b.queue));
+    b.x.upload(hidden.data(), hidden.size_bytes());
+    b.a8_source[0] = b.a8_source[1] = nullptr;
+    b.failure.zero();
+    b.dot("head", b.w.head.data ? b.w.head : b.w.embedding, b.x, b.logits, 1U);
+    cap_logits(b.logits.as<float>(), b.w.config.vocab, b.queue);
+    hip_checked(hipStreamSynchronize(b.queue));
+    unsigned failed = 0;
+    b.failure.download(&failed, sizeof(failed));
+    if (failed != 0U) throw std::runtime_error("nonfinite head logits");
+    logits.resize(b.w.config.vocab);
+    b.logits.download(logits.data(), logits.size() * sizeof(float));
+}
 LinearView DeviceTarget::resident_embedding() const { return impl_->w.embedding; }
 LinearView DeviceTarget::resident_head() const { return impl_->w.head.data ? impl_->w.head : impl_->w.embedding; }
 const HostWeights& DeviceTarget::borrow_device_weights() const { return impl_->w; }
@@ -639,6 +729,7 @@ const std::vector<Candidate>& DeviceTarget::selected() const {
 }
 ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
     auto& b = *impl_;
+    const Impl::Flight flight(b.in_flight);
     const auto& w = b.w;
     const auto& c = w.config;
     std::vector<const RowPlan*> rows;
@@ -1012,7 +1103,8 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                     });
                     b.normalize("pre_ffn_norm", b.residual, y.pre_ffn_norm, b.x, n, c.hidden, true);
                 }
-                if (b.options.fusion && y.gate.format != WeightFormat::exl3_mul1 && y.up.format != WeightFormat::exl3_mul1) {
+                if (b.options.fusion && !b.rotated(y.gate) && !b.rotated(y.up) &&
+                    y.gate.format != WeightFormat::exl3_mul1 && y.up.format != WeightFormat::exl3_mul1) {
                     b.stats.pass_weight_bytes +=
                         std::size_t(y.gate.outputs) * y.gate.row_bytes * (b.options.shared_weights ? 1 : n);
                     b.stats.pass_weight_bytes +=
@@ -1054,7 +1146,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                 // FFN epilogue and PLE gate/activation in one launch when admitted.
                 bool gated = false;
                 if (b.stats.a8_ffn_ple_fuse && b.options.fusion && b.stats.norm_group && b.stats.store_fusion &&
-                    b.options.shared_weights && a8::quantized(y.ple_gate.format)) {
+                    b.options.shared_weights && !b.rotated(y.ple_gate) && a8::quantized(y.ple_gate.format)) {
                     const bool quantized_output = y.ple_gate.outputs % 32U == 0;
                     b.run("a8_ffn_epilogue_ple_gate", [&] {
                         gated = a8_ffn_ple_gate(b.out.as<float>(), y.post_ffn_norm, b.residual.as<float>(), y.ple_gate,
@@ -1074,6 +1166,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                     }
                 }
                 if (!gated && b.options.fusion && b.stats.norm_group && b.stats.store_fusion && b.options.shared_weights &&
+                    !b.rotated(y.ple_gate) &&
                     y.ple_gate.format != WeightFormat::exl3_mul1 && !(b.stats.a8 && a8::quantized(y.ple_gate.format)))
                     b.run("ffn_epilogue_ple_gate", [&] {
                         gated = ffn_ple_gate(b.out.as<float>(), y.post_ffn_norm, b.residual.as<float>(), y.ple_gate,

@@ -9,6 +9,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 
 namespace pr = strix::gemma4::profile;
@@ -447,6 +448,20 @@ void product_table() {
         }
         check(lines.size() == pending + ladder, "one stderr line per pending row and ladder diagnostic");
     }
+    // MTP assistant matrices: Q8_0 in every profile (drafts only; the target verifies every emitted token);
+    // STRIX_G4_MTP_Q8=0 / off keeps the checkpoint's BF16 matrices.
+    for (const auto tier : {pr::Name::standard, pr::Name::fast, pr::Name::turbo}) {
+        r = pr::resolve(tier, pr::App::engine, in());
+        check(value(r, "mtp_q8") == "1" && status(r, "mtp_q8") != pr::Status::off && status(r, "mtp_q8") != pr::Status::pending,
+              "Q8_0 assistant matrices are on in every profile");
+        for (const auto off : {"0", "off"}) {
+            r = pr::resolve(tier, pr::App::engine, in({}, {}, lookup({{"STRIX_G4_MTP_Q8", off}})));
+            check(status(r, "mtp_q8") == pr::Status::off && !r.active("mtp_q8"), "STRIX_G4_MTP_Q8=0 keeps the BF16 assistant");
+        }
+        r = pr::resolve(tier, pr::App::engine, in({}, {}, lookup({{"STRIX_G4_MTP_Q8", "1"}})));
+        check(value(r, "mtp_q8") == "1" && r.qualification().find("mtp_q8") == std::string::npos,
+              "an explicit STRIX_G4_MTP_Q8=1 is the qualified default");
+    }
     // Decode attention at depth: gate v2 failed FAST and passed TURBO, so FAST (and --allow-pending) runs the exact
     // attention and TURBO runs g4-dattn-f2 exactly in the bands of its band receipts (bound to the run's own FAST
     // reference by the shared binder); outside a band, or with no known regime, TURBO keeps the FAST cell.
@@ -534,6 +549,32 @@ void product_table() {
             off.regime = {shared::Phase::decode, 32768, 1, "gfx1151", "fixture-exec"};
             check(status(pr::resolve(pr::Name::turbo, app, off), "decode_attention") == pr::Status::off,
                   "explicit exact stays off for every request");
+        }
+        // Several live requests (C2..C8): the automatic TURBO rows stay inside their C1 timing receipts, and the explicit
+        // form is admitted at every lane count in FAST and TURBO (each stream owns its int8 KV mirror). EXACT refuses it
+        // at any width; =exact stays the OFF switch.
+        for (const unsigned lanes : {2U, 4U, 8U}) {
+            pr::Inputs wide = in();
+            wide.regime = {shared::Phase::decode, 32768, lanes, "gfx1151", "fixture-exec"};
+            r = pr::resolve(pr::Name::turbo, app, wide);
+            check(value(r, "decode_attention") == "exact" && status(r, "decode_attention") == pr::Status::builtin,
+                  "automatic g4-dattn-f2 needs a timing receipt of its lane count");
+            wide.env = lookup({{"STRIX_G4_DECODE_ATTN", "g4-dattn-f2"}});
+            for (const auto tier : {pr::Name::fast, pr::Name::turbo}) {
+                r = pr::resolve(tier, app, wide);
+                check(value(r, "decode_attention") == "g4-dattn-f2" && status(r, "decode_attention") == pr::Status::explicit_env &&
+                      r.active("decode_attention"), "explicit g4-dattn-f2 runs at C2..C8 in FAST and TURBO");
+            }
+            bool refused = false;
+            try {
+                (void)pr::resolve(pr::Name::standard, app, wide);
+            } catch (const std::invalid_argument&) {
+                refused = true;
+            }
+            check(refused, "EXACT refuses g4-dattn-f2 at every lane count");
+            wide.env = lookup({{"STRIX_G4_DECODE_ATTN", "exact"}});
+            check(status(pr::resolve(pr::Name::turbo, app, wide), "decode_attention") == pr::Status::off,
+                  "=exact is the OFF switch at every lane count");
         }
         r = pr::resolve(pr::Name::fast, app, in({}, {}, lookup({{"STRIX_G4_DECODE_ATTN", "exact"}})));
         check(status(r, "decode_attention") == pr::Status::off && !r.active("decode_attention"), "STRIX_G4_DECODE_ATTN=exact is OFF");

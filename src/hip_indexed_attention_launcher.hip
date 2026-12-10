@@ -7531,7 +7531,9 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
     // STRIX_QSA_WINDOW_SELECT=1 (EXACT, opt-in): a 2/4/8-row verify window selects from 4-block group maxima as prefill
     // groups and the serial decode row do (rows_maxima_kernel, then select_kernel's select_row_body: the same set, order
     // and -inf writes as select_rows_kernel's select_blocks_parallel_body). The maxima live in the committed pool's
-    // selector scratch (lease held through this enqueue) or the persistent window pool's maxima buffer.
+    // selector scratch (lease held through the two selection launches only, so it neither serializes other sessions'
+    // attention parts nor ties a later fault of this enqueue to the committed key service) or the persistent window
+    // pool's maxima buffer.
     // STRIX_QSA_MTP_POOL_CHECK=1 compares every row's selection and scores with select_blocks_kernel.
     std::unique_ptr<HipQsaCommittedAccess> window_select_lease;
     float* window_maxima = nullptr;
@@ -7575,6 +7577,9 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
             stream, select, s0.ratio, s0.block_topk, window_maxima, window_maxima_stride);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::select_kernel<Rows>), dim3(Rows), dim3(kSelectThreads), 0, stream, select,
             static_cast<const float*>(window_maxima), window_maxima_stride, s0.ratio, s0.block_topk);
+        // Release the role-13 scratch now: its destructor records the done event on this stream after the select
+        // launch, so the next holder still waits for these reads (same ordering as holding it to the end).
+        window_select_lease.reset();
         qsa_window_select_witness(Rows, config.committed_pool != nullptr);
     } else if (subparts & 8U) {
         if (Rows >= 16U && !cohort_slot && qpf2k_trace_enabled()) qpf2k_launch_prod_select.fetch_add(1U, std::memory_order_relaxed);

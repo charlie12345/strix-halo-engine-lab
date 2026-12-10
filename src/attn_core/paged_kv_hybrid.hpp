@@ -1,6 +1,6 @@
 #pragma once
 // Hybrid sink + recent BF16 / int8-middle slots of the block-tiled paged KV (policy and lifecycle:
-// strix/session/paged_kv_hybrid_pool.hpp, identity kv-int8-hybrid-sink-recent-v1): the per-page dispatch of the
+// strix/session/paged_kv_hybrid_pool.hpp, identity kv-int8-hybrid-s<sink>-r<recent>-v1): the per-page dispatch of the
 // existing form statements (attn_core/paged_kv_block_tiled.hpp), the two page conversions, the host reference and (HIP)
 // the kernels. No new arithmetic: a BF16 page is read and written by the exact_bf16 statements, a middle page by the
 // turbo_int8 statements, and the element addressing of both is that header's.

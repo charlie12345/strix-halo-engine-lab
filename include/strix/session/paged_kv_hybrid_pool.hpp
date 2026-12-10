@@ -1,6 +1,7 @@
 #pragma once
 // Hybrid sink + recent BF16 / int8-middle page policy on the 64-token block-tiled paged KV pool
-// (strix/session/paged_kv_pool.hpp): identity kv-int8-hybrid-sink-recent-v1, slot form fast_hybrid_int8.
+// (strix/session/paged_kv_pool.hpp): identity kv-int8-hybrid-s<sink_pages>-r<recent_pages>-v1 (identity(policy); the
+// default policy is kv-int8-hybrid-s4-r4-v1), slot form fast_hybrid_int8.
 //
 // A slot of this form holds every logical page (64 positions) in one of two existing page layouts:
 //   exact_bf16  (kv-bf16-block64-v1)  the sink pages [0, sink_pages) and every page at or past the demotion frontier
@@ -36,16 +37,22 @@
 //     backend rewrites its live rows as BF16 of the int8 reader value (code x scale, round to nearest even). New rows
 //     then append to it in BF16. A caller that still has the canonical rows can instead rewind to the page boundary and
 //     append them again.
-// A BF16 page for the promotion is always available: the rewind has just returned at least recent_pages of them.
+// The promotion needs one BF16 page. It comes from the BF16 pages the same rewind returns (the pages at or past the
+// old frontier) or from the free pages of the arena. Neither is guaranteed: a slot whose table ends at its frontier
+// (after an earlier rewind to a page boundary inside the middle, or a rewind inside the window followed by trim())
+// returns only int8 pages, and other slots may hold the rest of an oversubscribed BF16 arena. truncate() decides this
+// before it writes anything and throws std::runtime_error with the slot, both arenas and the table epoch exactly as
+// they were; promotion_blocked() is the same test without the throw. A pool provisioned at provision_pages() per slot
+// never refuses.
 //
 // Budget. resident_pages() is the exact page split of a slot state; provision_pages() is the exact worst case of a
 // slot (both arenas), given the largest number of rows a slot appends between two demotion passes (a prefill chunk or
 // a draft window). Bytes are pages x the page bytes of the kind; every other byte count is an input.
 //
-// Host bookkeeping only, like the pool it sits on. All calls are externally serialized; a failed append or demotion
-// changes nothing. The source page id of a move is free when the call returns: the backend runs the conversion before
-// it stores into any page mapped after the call (stream order is enough). Pre-reservation of a whole context is not
-// offered: it would map the context in BF16.
+// Host bookkeeping only, like the pool it sits on. All calls are externally serialized; a failed append, demotion or
+// truncate changes nothing. The source page id of a move is free when the call returns: the backend runs the
+// conversion before it stores into any page mapped after the call (stream order is enough). Pre-reservation of a whole
+// context is not offered: it would map the context in BF16.
 //
 // This form changes bits (the middle pages are the int8 statement), so it is a FAST candidate under its own identity
 // and needs its gate; nothing here enables it.
@@ -56,7 +63,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
-#include <string_view>
+#include <string>
 #include <vector>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -67,8 +74,6 @@
 
 namespace strix::session::paged_kv {
 
-inline constexpr std::string_view kHybridIdentity = "kv-int8-hybrid-sink-recent-v1";
-
 struct HybridPagePolicy {
     std::uint32_t sink_pages = 4U;    // leading pages kept in BF16
     std::uint32_t recent_pages = 4U;  // trailing pages kept in BF16 (>= 1)
@@ -77,7 +82,11 @@ struct HybridPagePolicy {
 [[nodiscard]] STRIX_PAGED_KV_HYBRID_HD constexpr bool valid(const HybridPagePolicy& policy) noexcept {
     return policy.recent_pages != 0U;
 }
-[[nodiscard]] constexpr std::string_view identity(const HybridPagePolicy&) noexcept { return kHybridIdentity; }
+// Versioned identity of the form under `policy`: both counts change which pages hold int8 values, so two policies are
+// two numerical policies and never share a cache or receipt key.
+[[nodiscard]] inline std::string identity(const HybridPagePolicy& policy) {
+    return "kv-int8-hybrid-s" + std::to_string(policy.sink_pages) + "-r" + std::to_string(policy.recent_pages) + "-v1";
+}
 
 // First page of the recent window of `committed` positions.
 [[nodiscard]] STRIX_PAGED_KV_HYBRID_HD constexpr std::uint64_t recent_first_page(const HybridPagePolicy& policy,
@@ -252,32 +261,41 @@ public:
     // Roll the slot back to `length` positions. At or past the committed length this is the rollback of rejected draft
     // rows: nothing but the length and the seal count changes. Below it, it is a rewind to a shorter prefix (header
     // comment); when that leaves a partial int8 tail page the page is promoted and the move is returned for the
-    // backend to run before the next append.
+    // backend to run before the next append. Throws std::out_of_range (length past the end) or std::runtime_error (no
+    // BF16 page for the promotion, promotion_blocked()) before the first write: a throwing call changes nothing.
     std::optional<PageMove> truncate(std::uint32_t slot, std::uint32_t length) {
         auto& s = live(slot);
-        if (length > s.length) throw std::out_of_range("paged KV hybrid pool: truncate past the end");
-        s.length = length;
-        s.sealed = std::min(s.sealed, length / kBlockTokens);
-        if (length >= s.committed) return std::nullopt;
-        s.committed = length;
-        const auto sink = policy().sink_pages;
-        const auto keep = static_cast<std::uint32_t>(pages_for(length));
-        const bool partial = (length & (kPageTokens - 1U)) != 0U;
-        if (s.demoted_end == sink || keep > s.demoted_end || (keep == s.demoted_end && !partial)) return std::nullopt;
-        // The rewind lands at or inside the demoted region: every page past the new end goes back to its arena.
-        for (auto page = static_cast<std::uint32_t>(s.table.size()); page > keep; --page)
-            (page_kind(sink, s.demoted_end, page - 1U) == LayoutKind::turbo_int8 ? int8_ : bf16_).release(s.table[page - 1U]);
-        s.table.resize(keep);
-        s.demoted_end = std::max(sink, keep);
-        ++s.epoch;
-        if (!partial || keep <= sink) return std::nullopt;
-        // keep - 1 is a partial int8 page: it becomes the BF16 tail. At least recent_pages BF16 pages were just freed.
-        const std::uint32_t tail = keep - 1U;
-        const PageMove move{tail, s.table[tail], bf16_.acquire(), length & (kPageTokens - 1U)};
+        const Rewind plan = plan_rewind(s, length);  // throws; nothing is written before this line returns
+        if (!plan.promotes) {
+            apply_rewind(s, length, plan);
+            return std::nullopt;
+        }
+        // keep - 1 is a partial int8 page: it becomes the BF16 tail. Its BF16 page is secured before the slot changes:
+        // a free page of the arena when there is one, else the first BF16 page this rewind returns (the page at the old
+        // frontier; plan_rewind() refused the rewind that has neither).
+        const std::uint32_t tail = plan.keep - 1U;
+        std::uint32_t to_page = 0;
+        std::uint32_t reused = kNoPage;  // logical page whose BF16 page is handed to the tail without leaving the arena
+        if (bf16_.free() != 0U) {
+            to_page = bf16_.acquire();
+        } else {
+            reused = s.demoted_end;
+            to_page = s.table[reused];
+        }
+        const PageMove move{tail, s.table[tail], to_page, length & (kPageTokens - 1U)};
+        apply_rewind(s, length, plan, reused);
         int8_.release(move.from_page);
         s.table[tail] = move.to_page;
         s.demoted_end = tail;
         return move;
+    }
+    // True when truncate(slot, length) would throw for want of a BF16 page: the rewind leaves a partial int8 tail
+    // page, returns no BF16 page of its own and the BF16 arena has none free. Free a BF16 page (another slot's trim()
+    // or close()) or rewind to the page boundary below instead. Throws std::out_of_range as truncate() does.
+    [[nodiscard]] bool promotion_blocked(std::uint32_t slot, std::uint32_t length) const {
+        const auto& s = live(slot);
+        if (length > s.length) throw std::out_of_range("paged KV hybrid pool: truncate past the end");
+        return rewind_of(s, length).blocked;
     }
 
     // Release the mapped pages past the last position (all BF16). Returns the number released.
@@ -398,6 +416,52 @@ private:
     };
     [[nodiscard]] LayoutKind kind_of_page(const Slot& s, std::uint32_t page) const noexcept {
         return page_kind(policy().sink_pages, s.demoted_end, page);
+    }
+    // What truncate(length <= s.length) does to the pages of `s`; reads only.
+    struct Rewind {
+        std::uint32_t keep = 0;  // pages of the new length
+        bool releases = false;   // the pages past `keep` go back to their arenas and the frontier moves
+        bool promotes = false;   // page keep - 1 is a partial int8 page and becomes the BF16 tail
+        bool blocked = false;    // promotes, and no BF16 page is or becomes available for it
+    };
+    static constexpr std::uint32_t kNoPage = 0xffffffffU;
+    [[nodiscard]] Rewind rewind_of(const Slot& s, std::uint32_t length) const noexcept {
+        Rewind plan;
+        plan.keep = static_cast<std::uint32_t>(pages_for(length));
+        if (length >= s.committed) return plan;  // draft rollback: no page changes
+        const auto sink = policy().sink_pages;
+        const bool partial = (length & (kPageTokens - 1U)) != 0U;
+        plan.releases = s.demoted_end != sink && plan.keep <= s.demoted_end && (plan.keep != s.demoted_end || partial);
+        plan.promotes = plan.releases && partial && plan.keep > sink;
+        // With keep <= demoted_end the released pages [keep, table.size()) are int8 below the frontier and BF16 at or
+        // past it: the rewind itself returns table.size() - demoted_end BF16 pages.
+        plan.blocked = plan.promotes && s.table.size() == s.demoted_end && bf16_.free() == 0U;
+        return plan;
+    }
+    [[nodiscard]] Rewind plan_rewind(const Slot& s, std::uint32_t length) const {
+        if (length > s.length) throw std::out_of_range("paged KV hybrid pool: truncate past the end");
+        const Rewind plan = rewind_of(s, length);
+        if (plan.blocked) throw std::runtime_error("paged KV hybrid pool: no BF16 page to promote the rewind tail");
+        return plan;
+    }
+    // The length, seal count, committed length and page release of truncate(); the promotion is the caller's. The
+    // physical page of logical page `reused` (a BF16 page past the new end) stays live: the caller maps it to the tail.
+    void apply_rewind(Slot& s, std::uint32_t length, const Rewind& plan, std::uint32_t reused = kNoPage) {
+        s.length = length;
+        s.sealed = std::min(s.sealed, length / kBlockTokens);
+        if (length >= s.committed) return;
+        s.committed = length;
+        if (!plan.releases) return;
+        // The rewind lands at or inside the demoted region: every page past the new end goes back to its arena.
+        const auto sink = policy().sink_pages;
+        for (auto page = static_cast<std::uint32_t>(s.table.size()); page > plan.keep; --page) {
+            if (page - 1U == reused) continue;
+            const bool middle = page_kind(sink, s.demoted_end, page - 1U) == LayoutKind::turbo_int8;
+            (middle ? int8_ : bf16_).release(s.table[page - 1U]);
+        }
+        s.table.resize(plan.keep);
+        s.demoted_end = std::max(sink, plan.keep);
+        ++s.epoch;
     }
     [[nodiscard]] Slot& at(std::uint32_t slot) {
         if (slot >= slots_.size()) throw std::out_of_range("paged KV hybrid pool: slot");

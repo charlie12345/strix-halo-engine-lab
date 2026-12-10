@@ -1,5 +1,5 @@
 // Host unit and oracle tests of the hybrid sink + recent BF16 / int8-middle page policy of the paged KV pool
-// (strix/session/paged_kv_hybrid_pool.hpp, attn_core/paged_kv_hybrid.hpp; identity kv-int8-hybrid-sink-recent-v1):
+// (strix/session/paged_kv_hybrid_pool.hpp, attn_core/paged_kv_hybrid.hpp; identity kv-int8-hybrid-s<sink>-r<recent>-v1):
 // policy and window arithmetic, exact page / byte accounting and the cohort budget at 4K / 8K / 32K / 256K, sink
 // preservation, the sliding demotion of the recent window, a demoted page against the turbo_int8 page of the same rows,
 // draft rollback across a page boundary, the rewind below the committed length (promotion), small / large / zero /
@@ -17,6 +17,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -60,8 +61,17 @@ static_assert(kHybrid.bf16.page_bytes == 1351680U && kHybrid.int8.page_bytes == 
 
 // ---- policy and window arithmetic ------------------------------------------------------------------------------------
 void check_policy() {
-    require(pkv::kHybridIdentity == "kv-int8-hybrid-sink-recent-v1" && pkv::identity(kDefault) == pkv::kHybridIdentity,
-        "identity");
+    // The identity carries both counts: two policies are two numerical policies and never share a key.
+    {
+        const std::string a = pkv::identity(HybridPagePolicy{4U, 4U}), b = pkv::identity(HybridPagePolicy{4U, 2U}),
+                          c = pkv::identity(HybridPagePolicy{0U, 1U});
+        require(a == "kv-int8-hybrid-s4-r4-v1" && b == "kv-int8-hybrid-s4-r2-v1" && c == "kv-int8-hybrid-s0-r1-v1",
+            "identity strings");
+        require(a != b && a != c && b != c && pkv::identity(kDefault) == a, "policies have distinct identities");
+        require(pkv::identity(HybridPagePolicy{1U, 11U}) != pkv::identity(HybridPagePolicy{11U, 1U}) &&
+                pkv::identity(HybridPagePolicy{4U, 2U}) != pkv::identity(HybridPagePolicy{2U, 4U}),
+            "the two counts are not interchangeable in the identity");
+    }
     // The existing forms keep their identities.
     require(pkv::identity(LayoutKind::exact_bf16) == "kv-bf16-block64-v1" &&
             pkv::identity(LayoutKind::fast_f16v) == "kv-f16v-block64-v1" &&
@@ -619,6 +629,201 @@ void check_rewind() {
     require(pool.used_pages() == HybridPages{0U, 0U}, "close returns both arenas");
 }
 
+// ---- a rewind whose promotion has no BF16 page: refused before anything changes ------------------------------------------
+// Everything a caller can observe of a pool: every slot and both arenas.
+struct PoolState {
+    struct SlotState {
+        bool open = false;
+        std::uint32_t length = 0, committed = 0, sealed = 0, demoted_end = 0;
+        std::uint64_t epoch = 0;
+        std::vector<std::uint32_t> table;
+        std::vector<LayoutKind> kinds;
+        friend bool operator==(const SlotState&, const SlotState&) = default;
+    };
+    std::vector<SlotState> slots;
+    HybridPages used, free, peak, committed;
+    friend bool operator==(const PoolState&, const PoolState&) = default;
+};
+PoolState state_of(const pkv::HybridPagedKvPool& pool) {
+    PoolState state;
+    for (std::uint32_t slot = 0; slot < pool.slots(); ++slot) {
+        PoolState::SlotState s;
+        s.open = pool.is_open(slot);
+        s.epoch = pool.table_epoch(slot);
+        if (s.open) {
+            s.length = pool.length(slot);
+            s.committed = pool.committed(slot);
+            s.sealed = pool.sealed_blocks(slot);
+            s.demoted_end = pool.demoted_end(slot);
+            s.table.assign(pool.page_table(slot).begin(), pool.page_table(slot).end());
+            for (std::uint32_t page = 0; page < s.table.size(); ++page) s.kinds.push_back(pool.kind_of_page(slot, page));
+        }
+        state.slots.push_back(std::move(s));
+    }
+    state.used = pool.used_pages();
+    state.free = pool.free_pages();
+    state.peak = pool.peak_pages();
+    state.committed = pool.committed_pages();
+    return state;
+}
+
+void check_rewind_without_bf16_page() {
+    constexpr HybridPagePolicy kPolicy{1U, 1U};
+    // (a) Two slots, 6 BF16 pages (provision_pages() of one slot is 3: the arena is oversubscribed), data checked.
+    {
+        Rig rig(kPolicy, kSmall, HybridPages{6U, 4U}, 2U);
+        auto& pool = rig.pool;
+        require(rig.fill(0U, 6U * kTokens) == 4U && pool.demoted_end(0U) == 5U && pool.used_pages() == HybridPages{2U, 4U},
+            "slot 0: sink page, middle pages 1 .. 4, one recent page");
+        // Rewind to a page boundary inside the middle (the header's own advice): the table now ends at the frontier.
+        require(!rig.truncate(0U, 4U * kTokens) && pool.page_table(0U).size() == 4U && pool.demoted_end(0U) == 4U &&
+                pool.used_pages() == HybridPages{1U, 3U}, "slot 0: boundary rewind, no BF16 page past the frontier");
+        require(!pool.promotion_blocked(0U, 4U * kTokens - 1U), "a free BF16 page: the promotion is possible");
+        // The other slot takes every free BF16 page (draft rows, so they can be rolled back below).
+        require(rig.append(1U, 5U * kTokens) && pool.free_pages().bf16 == 0U && !pool.append(1U, 1U), "slot 1 holds the BF16 arena");
+        rig.seal(1U);
+        rig.verify(0U, "before the refused rewind");
+
+        const auto before = state_of(pool);
+        const std::vector<std::uint8_t> bf16_before = rig.bf16_arena, int8_before = rig.int8_arena;
+        for (const std::uint32_t length : {4U * kTokens - 1U, 3U * kTokens + 1U, 2U * kTokens + 33U, kTokens + 1U}) {
+            require(pool.promotion_blocked(0U, length), "promotion_blocked() names the refusal");
+            bool refused = false;
+            try {
+                (void)pool.truncate(0U, length);
+            } catch (const std::runtime_error& error) {
+                refused = std::string(error.what()).find("no BF16 page") != std::string::npos;
+            }
+            require(refused, "a rewind that needs a BF16 page the arena does not have throws std::runtime_error");
+            require(state_of(pool) == before, "a refused rewind changes no length, committed length, seal count, epoch, "
+                "frontier, page table, page kind or arena count");
+            require(rig.bf16_arena == bf16_before && rig.int8_arena == int8_before, "a refused rewind writes no page");
+        }
+        require(pool.length(0U) == 4U * kTokens && pool.committed(0U) == 4U * kTokens && pool.sealed_blocks(0U) == 64U &&
+                pool.kind_of_page(0U, 3U) == LayoutKind::turbo_int8 && pool.slot_pages(0U) == HybridPages{1U, 3U},
+            "slot 0 is the slot it was");
+        require(throws([&] { (void)pool.truncate(0U, 4U * kTokens + 1U); }) && state_of(pool) == before,
+            "truncate past the end changes nothing either");
+        rig.verify(0U, "after the refused rewinds");
+        rig.verify(1U, "the other slot after the refused rewinds");
+        // The refusals that need no BF16 page still run: a page boundary, and the sink.
+        require(!pool.promotion_blocked(0U, 3U * kTokens) && !pool.promotion_blocked(0U, 17U) && !pool.promotion_blocked(0U, 0U),
+            "boundary and sink rewinds need no BF16 page");
+        // The slot is still usable: its next row is refused for want of a page (not appended to an int8 page), and once
+        // the other slot gives a BF16 page back the same rewind runs and promotes.
+        require(!pool.append(0U, 1U) && state_of(pool) == before, "no BF16 page: the append is refused too");
+        require(!rig.truncate(1U, 4U * kTokens) && pool.trim(1U) == 1U && pool.free_pages().bf16 == 1U, "slot 1 returns one page");
+        require(!pool.promotion_blocked(0U, 4U * kTokens - 1U) && rig.truncate(0U, 4U * kTokens - 1U) && rig.promotions == 1U,
+            "the rewind runs once a BF16 page is free");
+        require(pool.length(0U) == 4U * kTokens - 1U && pool.committed(0U) == 4U * kTokens - 1U && pool.demoted_end(0U) == 3U &&
+                pool.kind_of_page(0U, 3U) == LayoutKind::exact_bf16 && pool.slot_pages(0U) == HybridPages{2U, 2U} &&
+                pool.used_pages() == HybridPages{6U, 2U}, "promoted tail");
+        rig.verify(0U, "promoted after the retry");
+        rig.verify(1U, "the other slot after the retry");
+        pool.close(0U);
+        pool.close(1U);
+        require(pool.used_pages() == HybridPages{0U, 0U} && pool.free_pages() == HybridPages{6U, 4U}, "no page leaked");
+    }
+    // (b) A full BF16 arena does not refuse the rewind that returns a BF16 page of its own: the tail takes that page.
+    {
+        Rig rig(kPolicy, kSmall, HybridPages{6U, 4U}, 2U);
+        auto& pool = rig.pool;
+        require(rig.fill(0U, 6U * kTokens) == 4U && rig.append(1U, 4U * kTokens) && pool.free_pages().bf16 == 0U,
+            "full BF16 arena, slot 0 has one BF16 page past its frontier");
+        const std::uint32_t recent_page = pool.page_table(0U)[5U];
+        require(!pool.promotion_blocked(0U, 3U * kTokens + 10U) && rig.truncate(0U, 3U * kTokens + 10U),
+            "the rewind's own BF16 page serves the promotion");
+        require(pool.page_table(0U).size() == 4U && pool.page_table(0U)[3U] == recent_page && pool.demoted_end(0U) == 3U &&
+                pool.slot_pages(0U) == HybridPages{2U, 2U} && pool.used_pages() == HybridPages{6U, 2U} &&
+                pool.committed_pages().bf16 == 6U, "tail mapped to the returned page, arenas exact");
+        rig.verify(0U, "promotion in a full arena");
+        rig.verify(1U, "the other slot");
+        pool.close(0U);
+        pool.close(1U);
+        require(pool.used_pages() == HybridPages{0U, 0U}, "no page leaked in a full arena");
+    }
+    // (c) Random traffic of three slots in an under-provisioned BF16 arena (bookkeeping only): every truncate either
+    // runs or throws with the pool unchanged, and promotion_blocked() says which beforehand.
+    {
+        constexpr std::uint32_t kSlots = 3U, kMaxTokens = 12U * kTokens, kBf16Pages = 8U, kInt8Pages = 30U;
+        const auto layout = pkv::make_hybrid_layout(kPolicy, kSmall);
+        require(kSlots * pkv::provision_pages(kPolicy, kMaxTokens, kTokens).bf16 > kBf16Pages, "the BF16 arena is under-provisioned");
+        pkv::HybridPagedKvPool pool(pkv::HybridPoolConfig{layout, kBf16Pages, kInt8Pages, kSlots, kMaxTokens});
+        for (std::uint32_t slot = 0; slot < kSlots; ++slot) pool.open(slot);
+        std::mt19937 random(354U);
+        std::uint32_t refused = 0, promoted = 0, refused_appends = 0;
+        for (std::uint32_t step = 0; step < 20000U; ++step) {
+            const std::uint32_t slot = static_cast<std::uint32_t>(random() % kSlots);
+            const std::uint32_t length = pool.length(slot), committed = pool.committed(slot);
+            const std::uint32_t action = static_cast<std::uint32_t>(random() % 100U);
+            const auto before = state_of(pool);
+            if (action < 30U) {
+                if (!pool.append(slot, 1U + static_cast<std::uint32_t>(random() % 100U))) {
+                    require(state_of(pool) == before, "a refused append changes nothing");
+                    ++refused_appends;
+                }
+            } else if (action < 70U) {
+                pool.commit(slot, committed + static_cast<std::uint32_t>(random() % (length - committed + 1U)));
+                while (pool.demote_next(slot)) {}
+            } else if (action < 88U) {
+                // Rewinds of up to three pages, half of them to a page boundary (the state whose next rewind needs a page).
+                std::uint32_t target = length - static_cast<std::uint32_t>(random() % (std::min(length, 3U * kTokens) + 1U));
+                if (random() % 2U == 0U) target &= ~(kTokens - 1U);
+                // A slot whose table ends at its frontier (after such a boundary rewind) mostly rewinds into its last
+                // int8 page next: the rewind that needs a BF16 page and returns none.
+                if (pool.page_table(slot).size() == pool.demoted_end(slot) && length > kPolicy.sink_pages * kTokens && random() % 4U != 0U)
+                    target = length - 1U - static_cast<std::uint32_t>(random() % (kTokens - 1U));
+                const bool blocked = pool.promotion_blocked(slot, target);
+                require(state_of(pool) == before, "promotion_blocked() only reads");
+                bool threw = false;
+                try {
+                    promoted += pool.truncate(slot, target) ? 1U : 0U;
+                } catch (const std::runtime_error&) {
+                    threw = true;
+                }
+                require(threw == blocked, "promotion_blocked() predicts the refusal");
+                if (threw) {
+                    require(state_of(pool) == before, "a refused rewind changes nothing under random traffic");
+                    ++refused;
+                } else {
+                    require(pool.length(slot) == target && pool.committed(slot) == std::min(committed, target), "the rewind ran");
+                }
+            } else if (action < 94U) {
+                (void)pool.trim(slot);
+            } else if (action < 99U) {
+                // Draft rows of one slot take every free BF16 page (refused, with nothing changed, past the slot bound).
+                if (!pool.append(slot, static_cast<std::uint32_t>(pool.free_pages().bf16) * kTokens))
+                    require(state_of(pool) == before, "a refused append changes nothing");
+            } else {
+                pool.close(slot);
+                pool.open(slot);
+            }
+            // Invariants of every state, refused call or not.
+            const std::uint32_t now = pool.length(slot);
+            require(pool.page_table(slot).size() >= pkv::pages_for(now) && pool.demoted_end(slot) >= kPolicy.sink_pages &&
+                    pool.demoted_end(slot) <= std::max<std::uint64_t>(kPolicy.sink_pages, pkv::pages_for(pool.committed(slot))),
+                "mapped pages and frontier range");
+            require(pool.kind_of(slot, now) == LayoutKind::exact_bf16, "the next row never goes to an int8 page");
+            HybridPages sum;
+            std::vector<int> owner_bf16(kBf16Pages, 0), owner_int8(kInt8Pages, 0);
+            for (std::uint32_t s = 0; s < kSlots; ++s) {
+                sum.bf16 += pool.slot_pages(s).bf16;
+                sum.int8 += pool.slot_pages(s).int8;
+                for (std::uint32_t page = 0; page < pool.page_table(s).size(); ++page)
+                    ++(pool.kind_of_page(s, page) == LayoutKind::turbo_int8 ? owner_int8 : owner_bf16)[pool.page_table(s)[page]];
+            }
+            require(sum == pool.used_pages() && sum.bf16 <= kBf16Pages && sum.int8 <= kInt8Pages, "pool totals are the slots' sum");
+            require(std::all_of(owner_bf16.begin(), owner_bf16.end(), [](int n) { return n <= 1; }) &&
+                    std::all_of(owner_int8.begin(), owner_int8.end(), [](int n) { return n <= 1; }), "pages have one owner");
+        }
+        require(refused >= 10U && promoted >= 100U && refused_appends >= 100U,
+            "the under-provisioned traffic refused and promoted: " + std::to_string(refused) + " refused rewinds, " +
+                std::to_string(promoted) + " promotions, " + std::to_string(refused_appends) + " refused appends");
+        for (std::uint32_t slot = 0; slot < kSlots; ++slot) pool.close(slot);
+        require(pool.used_pages() == HybridPages{0U, 0U}, "no page leaked under random traffic");
+    }
+}
+
 // ---- small, large, zero and non-finite BF16 rows -------------------------------------------------------------------------------
 void check_value_range() {
     // One page per class, three times: the pages land in the sink (0 .. 3), the middle and the recent window.
@@ -915,6 +1120,7 @@ int main() {
         check_demoted_page_bytes();
         check_draft_rollback();
         check_rewind();
+        check_rewind_without_bf16_page();
         check_value_range();
         check_refusals();
         check_provisioning();
@@ -924,6 +1130,6 @@ int main() {
         std::cerr << "paged_kv_hybrid_tests: FAIL: " << error.what() << '\n';
         return 1;
     }
-    std::cout << "paged_kv_hybrid_tests: PASS (" << pkv::kHybridIdentity << ")\n";
+    std::cout << "paged_kv_hybrid_tests: PASS (" << pkv::identity(kDefault) << ")\n";
     return 0;
 }

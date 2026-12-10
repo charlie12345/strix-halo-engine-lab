@@ -1,5 +1,5 @@
 // Device fixture of the hybrid sink + recent BF16 / int8-middle paged KV kernels (src/attn_core/paged_kv_hybrid.hpp,
-// identity kv-int8-hybrid-sink-recent-v1): BF16 append, per-page-kind gather and index seal, page demotion (BF16 ->
+// identity kv-int8-hybrid-s<sink>-r<recent>-v1): BF16 append, per-page-kind gather, index seal, page demotion (BF16 ->
 // int8) and promotion of a partial tail page (int8 -> BF16) against the host reference of the same header, through the
 // interleaved page tables of two slots at the Qwen4 sparse-attention shape. Rows run from 2e-38 (a subnormal FP32 int8
 // scale) to 1e7 in amplitude, with one infinite row; one step appends draft rows across a page boundary and rejects
@@ -214,7 +214,7 @@ struct Fixture {
         check(host_status == strix::attn::kv_int8_token::status_nonfinite, "the infinite row was demoted and flagged");
         check(demotions >= 6U && promotions == 1U && rejected_rows != 0U && mixed, "the run demoted, promoted and rolled back");
         std::printf("hip_paged_kv_hybrid_tests: %s, %u + %u rows, %u demotions, %u promotion, %u rejected draft rows, status 0x%x\n",
-            std::string(pkv::kHybridIdentity).c_str(), pool.length(0U), pool.length(1U), demotions, promotions, rejected_rows,
+            pkv::identity(kPolicy).c_str(), pool.length(0U), pool.length(1U), demotions, promotions, rejected_rows,
             host_status);
     }
 };

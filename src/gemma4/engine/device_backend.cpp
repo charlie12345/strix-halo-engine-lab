@@ -46,8 +46,12 @@ public:
     std::uint64_t frontier() const override { return state_.frontier(); }
     std::string digest() const override { return state_.digest(); }
     std::optional<std::uint64_t> retained_bytes() const override {
-        const auto payload=state_.memory_payload();
-        return payload ? std::optional<std::uint64_t>(payload->total()+sizeof(DeviceState)) : std::nullopt;
+        const auto p=native_payload();return p?std::optional<std::uint64_t>(p->total()):std::nullopt;
+    }
+    // The physical payload whether or not native accounting is active: the cohort route's prefix retention.
+    std::optional<std::uint64_t> payload_bytes() const override {
+        auto p=state_.memory_payload();if(!p)return std::nullopt;
+        memory::add(p->host,sizeof(DeviceState));return p->total();
     }
     std::optional<memory::Payload> native_payload() const override {
         // Legacy default callers retain their historical estimate-only receipt

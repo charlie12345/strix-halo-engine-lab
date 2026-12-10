@@ -257,7 +257,7 @@ void Gemma4CohortDecoder::capture_slot(std::uint32_t index, std::span<const std:
     auto state = s.state->fork(static_cast<std::uint32_t>(rows));
     if (!state) return skip();
     // A state that cannot state its bytes is not charged to a budget, so it is not kept.
-    const auto payload = state->retained_bytes();
+    const auto payload = state->payload_bytes();
     if (!payload || *payload > prefix_.max_bytes) return skip();
     Retained entry;
     entry.tokens.assign(committed.begin(), committed.begin() + static_cast<std::ptrdiff_t>(rows));
@@ -750,7 +750,8 @@ strix::serve::CohortConfig cohort_config(const Backend& backend, const Gemma4Coh
         // The attached draft session owns model offers at every width, including C1.
         config.exact_schedule = true;
         lanes.max_live = Gemma4CohortDecoder::kPassRows;
-        lanes.max_rows = std::min(config.max_draft, MultiStreamConfig::from_environment().max_k) + 1U;
+        // The cohort route shares rows: its cap is the shared-row default (7) unless STRIX_G4_DRAFT_MULTI_K is set.
+        lanes.max_rows = std::min(config.max_draft, MultiStreamConfig::from_environment(true).max_k) + 1U;
         lanes.verify_pass = cohort_verify_pass();
     } else if (config.max_draft) {
         config.max_draft_by_live = {config.max_draft, 0U};

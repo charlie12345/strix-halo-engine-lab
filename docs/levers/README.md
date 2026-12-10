@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2052. Undocumented: 946. Unreferenced candidates: 201.
+Switches: 2052. Undocumented: 945. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -743,7 +743,7 @@ Removal candidates, not proven dead.
 | `STRIX_G4_KV_PUBLISH` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_KV_PUBLISH_GRID` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_KV_QUEUE` | text | site | unclassified | `docs/measured-gains.es.md` |
-| `STRIX_G4_LANE_SPEC` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_G4_LANE_SPEC` | flag | off | unclassified | `docs/engine/gemma4-parity-bindings.md` |
 | `STRIX_G4_LOGITS_DIGEST` | text | site | unclassified | `docs/models/nemotron-3.5-bolt-e4b/README.es.md` |
 | `STRIX_G4_LOOKUP` | text | site | profile | `docs/measured-gains.es.md` |
 | `STRIX_G4_LOOKUP_MARGIN` | number | site | unclassified | **UNDOCUMENTED** |

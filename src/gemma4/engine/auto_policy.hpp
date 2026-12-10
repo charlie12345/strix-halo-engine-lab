@@ -70,6 +70,8 @@ private:
 
 // multi-stream drafting. All tuning knobs live here; env overrides are read once per
 // Coordinator. A cap admits candidate windows; the measured batch-rate and draft-cost gates still choose the window.
+// Legacy Coordinator cap k=1: one-node C4 EN forced-k aggregate OFF 131.0 / k1 144.0 / k2 127.4 / k3 113.3 tok/s.
+// The shared-row routes (wide lane speculation, the cohort serve route) admit windows up to k=7.
 // Logical cohort pass capacity (32) is independent of this native decode forward's physical width (8).
 inline constexpr std::size_t kDecodePassRows = 8U;
 [[nodiscard]] bool wide_lane_speculation();
@@ -78,12 +80,17 @@ inline constexpr std::size_t kDecodePassRows = 8U;
 struct MultiStreamConfig {
     bool shared_rows = false;
     bool enabled = true;           // STRIX_G4_DRAFT_MULTI=0 -> the previous behaviour: auto stays k=0 whenever >1 stream is live
-    std::uint32_t max_k = 7;       // STRIX_G4_DRAFT_MULTI_K (integer 1..7): window cap while >1 stream is live
+    static constexpr std::uint32_t kLegacyMaxK = 1U, kSharedRowsMaxK = 7U;
+    std::uint32_t max_k = kLegacyMaxK; // STRIX_G4_DRAFT_MULTI_K (integer 1..7): window cap while >1 stream is live;
+                                   // unset: 1 on the legacy Coordinator route, 7 on a shared-row route
     double max_draft_share = 0.25; // STRIX_G4_DRAFT_MULTI_COST (0..1): a stream may draft only if its fitted k-window
                                    // draft cost <= share x (plain batch step / live streams): cheap per depth (MTP)
     double min_gain = 1.05;        // STRIX_G4_DRAFT_MULTI_GAIN (1..4): measured batch rate must beat plain by this
     std::uint32_t max_streams = 8; // widest batch that drafts: the shared lane-speculation regime (<= 8 measured rows)
+    // The Coordinator's configuration: shared rows follow wide_lane_speculation().
     [[nodiscard]] static MultiStreamConfig from_environment();
+    // The configuration of a named route: shared_rows = true is a shared-row route (the cohort serve route).
+    [[nodiscard]] static MultiStreamConfig from_environment(bool shared_rows);
     [[nodiscard]] strix::serve::Json json() const;
 };
 // Drafter-confidence-gated C1 window (MTP; drafters that report a per-depth top-1 probability). Replaces the C1

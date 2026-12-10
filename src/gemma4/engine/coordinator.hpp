@@ -58,6 +58,10 @@ public:
     // Retained object + backing allocation bytes, excluding allocator bookkeeping.
     // Unknown payloads must not claim a complete host retention budget.
     [[nodiscard]] virtual std::optional<std::uint64_t> retained_bytes() const { return std::nullopt; }
+    // The same bytes where the state can state them even though retained_bytes() is withheld by the backend's
+    // accounting activation (the device's legacy default route keeps its estimate-only receipt). Read by the cohort
+    // route's prefix retention; the Coordinator's prefix and turn caches charge through retained_bytes() only.
+    [[nodiscard]] virtual std::optional<std::uint64_t> payload_bytes() const { return retained_bytes(); }
     [[nodiscard]] virtual std::optional<memory::Payload> native_payload() const { return {}; }
     // Called once by the coordinator right after the stream is created or forked for a request (before any pass):
     // `prompt_tokens` of the request and `lanes` = requests live on the coordinator including this one. A backend

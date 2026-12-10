@@ -9,7 +9,9 @@ rows and taps are concatenated in logical row order.
 
 Split verification is the cohort default. `STRIX_SERVE_MIXED_SINGLE_PASS=1`
 restores the single-frame bound. `STRIX_G4_DRAFT_MULTI_K` caps multi-lane draft
-depth at 1 through 7 (default 7); `STRIX_G4_DRAFT_MULTI=0` disables multi-lane
+depth at 1 through 7. Unset, the legacy Coordinator route keeps its recorded
+cap of 1 and the shared-row routes (the cohort serve route and
+`STRIX_G4_LANE_SPEC=1`) use 7; `STRIX_G4_DRAFT_MULTI=0` disables multi-lane
 drafting. The Coordinator retains its eight-row native budget and measured
 admission policy. A 32-row logical budget does not enlarge device workspaces.
 
@@ -42,6 +44,10 @@ keeps it off. Burst and paged lookup retain their shared explicit controls,
 only states whose backend prefill matches decode and whose complete payload is
 known. Reuse requires a matching committed token prefix and a seedable drafter;
 otherwise the request starts fresh. A byte budget never changes context or slots.
+The adapter charges a state through the stream's `payload_bytes()`; the
+Coordinator's prefix and turn caches keep charging through `retained_bytes()`,
+which the device still reports only under native accounting, so default-route
+charging and eviction are unchanged.
 
 `--serve-route cohort` or `STRIX_G4_SERVE_COHORT=1` selects this route;
 `--serve-route coordinator` or `STRIX_G4_SERVE_COHORT=0` preserves the incumbent

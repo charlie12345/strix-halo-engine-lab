@@ -514,7 +514,7 @@
 {"STRIX_G4_KV_PUBLISH", "text", "site", "unclassified", ""},
 {"STRIX_G4_KV_PUBLISH_GRID", "flag", "off", "unclassified", ""},
 {"STRIX_G4_KV_QUEUE", "text", "site", "unclassified", "docs/measured-gains.es.md"},
-{"STRIX_G4_LANE_SPEC", "flag", "off", "unclassified", ""},
+{"STRIX_G4_LANE_SPEC", "flag", "off", "unclassified", "docs/engine/gemma4-parity-bindings.md"},
 {"STRIX_G4_LOGITS_DIGEST", "text", "site", "unclassified", "docs/models/nemotron-3.5-bolt-e4b/README.es.md"},
 {"STRIX_G4_LOOKUP", "text", "site", "profile", "docs/measured-gains.es.md"},
 {"STRIX_G4_LOOKUP_MARGIN", "number", "site", "unclassified", ""},

@@ -196,6 +196,7 @@ struct DeviceTarget::Impl {
     hip_rot_lut::family::DevicePack rot_pack;
     std::map<const std::uint8_t*, hip_rot_lut::MatrixView> rot_matrices;
     Buffer rot_codes, rot_scales;
+    std::uint32_t rot_scratch_columns = 0;  // input width rot_codes / rot_scales are allocated for (8 rows)
     Buffer sliding, global;
     unsigned table_positions = 0;
     Buffer residual, x, q, k, v, att, out, gate, up, ple, logits, taps, format_scratch;
@@ -265,6 +266,11 @@ struct DeviceTarget::Impl {
         if (!view.data || matrix.rows != view.outputs || matrix.columns != view.inputs ||
             !rot_matrices.emplace(view.data, matrix).second)
             throw std::invalid_argument("Gemma4 rot-lut: missing, aliased or mismatched matrix " + name);
+        // The activation pack of a projection writes columns / 4 code words and columns / 256 scales per row.
+        if (matrix.columns > rot_scratch_columns)
+            throw std::invalid_argument("Gemma4 rot-lut: matrix " + name + " has " + std::to_string(matrix.columns) +
+                                        " input columns, above the activation scratch width " +
+                                        std::to_string(rot_scratch_columns));
     }
     void run(const char* name, const std::function<void()>& f, bool keeps_a8 = false) {
         if (!keeps_a8)
@@ -529,6 +535,9 @@ DeviceTarget::DeviceTarget(const HostWeights& host, RopeTables tables, DeviceOpt
     }
     if (options.rot_lut && options.rot_lut->enabled()) {
         b.rot_pack = hip_rot_lut::family::DevicePack::upload(*options.rot_lut);
+        // Fixed before any matrix binds: bind_rotated refuses an input wider than the scratch allocated below.
+        b.rot_scratch_columns =
+            std::max({host.config.hidden, host.config.inter, host.config.heads * 512U, host.config.ple_dim});
         b.bind_rotated(b.w.head.data ? b.w.head : b.w.embedding, "token_embd.weight");
         for (unsigned layer = 0; layer < host.config.layers; ++layer) {
             const auto& weights = b.w.layer[layer];
@@ -543,9 +552,8 @@ DeviceTarget::DeviceTarget(const HostWeights& host, RopeTables tables, DeviceOpt
             throw std::invalid_argument("Gemma4 rot-lut: every pack entry must bind one executed matrix");
         b.stats.resident_weight_bytes += b.rot_pack.device_bytes();
         b.stats.identity += "+rot-lut:" + b.rot_pack.tag();
-        const auto widest = std::max({host.config.hidden, host.config.inter, host.config.heads * 512U, host.config.ple_dim});
-        b.rot_codes.resize(hip_rot_lut::a8_code_words(8U, widest) * sizeof(std::uint32_t));
-        b.rot_scales.resize(hip_rot_lut::a8_scales(8U, widest) * sizeof(float));
+        b.rot_codes.resize(hip_rot_lut::a8_code_words(8U, b.rot_scratch_columns) * sizeof(std::uint32_t));
+        b.rot_scales.resize(hip_rot_lut::a8_scales(8U, b.rot_scratch_columns) * sizeof(float));
     }
     b.sliding.resize(tables.sliding.size_bytes());
     b.sliding.upload(tables.sliding.data(), b.sliding.size());

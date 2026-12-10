@@ -84,7 +84,10 @@ public:
         return copy;
     }
     void bind_request(std::uint32_t, std::uint32_t lanes) override { form = banded_ && lanes > 1U ? 1U : 0U; }
-    [[nodiscard]] std::optional<std::uint64_t> retained_bytes() const override { return rows.size() * sizeof(Row); }
+    // As the device's default route: the accounting gate withholds retained_bytes() (the Coordinator's caches keep
+    // their estimate), and the cohort's prefix retention charges the physical payload through its own accessor.
+    [[nodiscard]] std::optional<std::uint64_t> retained_bytes() const override { return std::nullopt; }
+    [[nodiscard]] std::optional<std::uint64_t> payload_bytes() const override { return rows.size() * sizeof(Row); }
     std::vector<Row> rows;
     std::uint32_t form = 0;
 

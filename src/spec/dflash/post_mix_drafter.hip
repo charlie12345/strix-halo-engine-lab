@@ -53,6 +53,17 @@ using Stream = device_ops::gpu::Stream;
 
 }  // namespace
 
+// The drafter operations of the speculation arm (spec::dflash::BlockProposalController).
+struct SpeculationOps {
+    PostMixDrafter::Impl* self = nullptr;
+    [[nodiscard]] bool commit_through(std::uint64_t end);
+    [[nodiscard]] std::string closed() const;
+    void restart(std::uint32_t anchor, std::uint64_t position);
+    void draft(std::uint32_t depth, std::vector<std::uint32_t>& out);
+    void accept(std::span<const std::uint32_t> emitted);
+    [[nodiscard]] std::uint32_t max_depth() const;
+};
+
 struct PostMixDrafter::Impl {
     explicit Impl(const PostMixDrafterBinding& b)
         : config(admitted_config(b)), state(make_state(b, config)),
@@ -64,7 +75,28 @@ struct PostMixDrafter::Impl {
     PostMixShadow shadow;
     bool started = false;
     std::vector<std::uint32_t> none;
+    std::shared_ptr<BlockProposalController<SpeculationOps>> speculation;
 };
+
+// Taps arrive on the target's producer streams (serial rows, verify windows, prompt blocks); the drafter reads the
+// plane on its own stream. The commit is a device-wide completion, so every tap of a committed row precedes the read.
+// The plane's capacity (PostMixDrafterBinding::max_positions, 32-bit) bounds every committed position.
+bool SpeculationOps::commit_through(std::uint64_t end) {
+    auto& state = *self->state;
+    device_ops::check(hipDeviceSynchronize(), "post-mix drafter: tap completion");
+    return state.commit_through(end) && state.healthy() && state.committed() == end;
+}
+std::string SpeculationOps::closed() const { return self->state->closed(); }
+void SpeculationOps::restart(std::uint32_t anchor, std::uint64_t position) {
+    self->drafter.restart_sequence();
+    self->drafter.start(anchor, static_cast<std::uint32_t>(position));
+    self->started = true;
+}
+void SpeculationOps::draft(std::uint32_t depth, std::vector<std::uint32_t>& out) {
+    self->drafter.draft(self->none, depth, out);
+}
+void SpeculationOps::accept(std::span<const std::uint32_t> emitted) { self->drafter.accept(emitted); }
+std::uint32_t SpeculationOps::max_depth() const { return self->config.block - 1U; }
 
 PostMixDrafter::PostMixDrafter(const PostMixDrafterBinding& binding) : impl_(std::make_unique<Impl>(binding)) {}
 PostMixDrafter::~PostMixDrafter() = default;
@@ -81,6 +113,7 @@ void PostMixDrafter::commit(std::uint64_t position) { impl_->state->commit(posit
 
 void PostMixDrafter::observe(std::uint32_t token, std::uint64_t position, bool generated) {
     auto& self = *impl_;
+    if (self.speculation) throw std::logic_error("post-mix drafter: the speculation arm owns this drafter");
     auto& stats = self.shadow.stats();
     if (!stats.closed.empty()) return;
     // A draft reads the plane of every position below this one: all of them committed with their taps, finite.
@@ -106,5 +139,20 @@ void PostMixDrafter::observe(std::uint32_t token, std::uint64_t position, bool g
 }
 
 const PostMixShadowStats& PostMixDrafter::stats() const noexcept { return impl_->shadow.stats(); }
+
+std::shared_ptr<spec::BlockProposer> PostMixDrafter::block_proposer() {
+    auto& self = *impl_;
+    if (!self.speculation) {
+        if (self.started || self.shadow.stats().rounds != 0U)
+            throw std::logic_error("post-mix drafter: the acceptance arm owns this drafter");
+        if (self.config.block < 2U) throw std::invalid_argument("post-mix drafter: a block of one row proposes nothing");
+        self.speculation = std::make_shared<BlockProposalController<SpeculationOps>>(SpeculationOps{&self});
+    }
+    return self.speculation;
+}
+
+BlockProposalStats PostMixDrafter::block_stats() const {
+    return impl_->speculation ? impl_->speculation->stats() : BlockProposalStats{};
+}
 
 }  // namespace strix::spec::dflash

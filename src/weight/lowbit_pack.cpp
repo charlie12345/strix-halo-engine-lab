@@ -2,6 +2,7 @@
 
 #include "core/sha256.hpp"
 #include "strix/lowprec/q6p32.hpp"
+#include "strix/weight/formats/rot_lut_g32.hpp"
 #include "strix/weight/host_q8.hpp"
 #include "strix/weight/pack_source.hpp"
 
@@ -46,12 +47,13 @@ std::uint64_t align_up(std::uint64_t v) { return (v + kAlign - 1U) / kAlign * kA
 
 bool supported(FormatId id) {
     return id == kQ4G64WeightStorage || id == kQ6G64WeightStorage || id == kQ6P32WeightStorage ||
-        id == kSP4TWeightStorage || is_strixpack_storage(id);
+        id == kSP4TWeightStorage || is_strixpack_storage(id) || is_rot_lut_storage(id);
 }
 
 std::optional<FormatId> parse_format(std::string_view name, std::uint32_t version) {
     for (const auto id : {kQ4G64WeightStorage, kQ6G64WeightStorage, kQ6P32WeightStorage, kSP4TWeightStorage,
-                          kSP4WeightStorage, kSP3WeightStorage, kSP2WeightStorage})
+                          kSP4WeightStorage, kSP3WeightStorage, kSP2WeightStorage, kRotLut4G32WeightStorage,
+                          kRotLut6G32WeightStorage})
         if (name == id.name && version == id.revision) return id;
     return std::nullopt;
 }
@@ -81,9 +83,7 @@ bool parse_hex(std::string_view s, Digest256& d) {
     return true;
 }
 
-std::string header_hex(const sp::Header& h) {
-    std::uint8_t bytes[sp::kHeaderBytes];
-    h.write(bytes);
+std::string bytes_hex(std::span<const std::uint8_t> bytes) {
     static constexpr char digits[] = "0123456789abcdef";
     std::string s;
     for (const auto b : bytes) {
@@ -91,6 +91,32 @@ std::string header_hex(const sp::Header& h) {
         s.push_back(digits[b & 15U]);
     }
     return s;
+}
+
+std::string header_hex(const sp::Header& h) {
+    std::uint8_t bytes[sp::kHeaderBytes];
+    h.write(bytes);
+    return bytes_hex(bytes);
+}
+
+// Lowercase hex of exactly the storage's header size -> bytes; the header rules are rot_lut_header_defect's.
+std::string parse_rot_lut_header(std::string_view s, FormatId storage, std::vector<std::uint8_t>& out) {
+    const std::size_t want = rot_lut_bits(storage) == 4U ? rot_lut::Lut4Storage::header_bytes : rot_lut::Lut6Storage::header_bytes;
+    if (s.size() != 2U * want) return "rot-lut header hex has the wrong length";
+    std::vector<std::uint8_t> bytes(want);
+    for (std::size_t i = 0; i < want; ++i) {
+        unsigned v = 0;
+        for (std::size_t d = 0; d < 2U; ++d) {
+            const char c = s[2U * i + d];
+            if (c >= '0' && c <= '9') v = v * 16U + static_cast<unsigned>(c - '0');
+            else if (c >= 'a' && c <= 'f') v = v * 16U + static_cast<unsigned>(c - 'a' + 10);
+            else return "bad header hex";
+        }
+        bytes[i] = static_cast<std::uint8_t>(v);
+    }
+    if (auto why = rot_lut_header_defect(storage, bytes); !why.empty()) return why;
+    out = std::move(bytes);
+    return {};
 }
 
 // 32 lowercase hex digits -> a header of the storage's bit width: "" on success, otherwise the first violated rule.
@@ -134,6 +160,7 @@ std::vector<std::string_view> split(std::string_view line) {
 }
 
 Status expected_bytes(FormatId storage, std::uint64_t rows, std::uint64_t columns, std::uint64_t& bytes) {
+    if (is_rot_lut_storage(storage)) return rot_lut_payload_bytes(storage, rows, columns, bytes);
     if (storage == kQ6P32WeightStorage) {
         if (rows > UINT32_MAX || columns > UINT32_MAX)
             return fail(Error::unsupported_shape, "Q6P32 matrix dimensions exceed the resident range");
@@ -179,9 +206,9 @@ std::string pack_header(std::size_t count, const Digest256& checkpoint, PackVers
 }
 
 void describe_scales(LowbitPackEntry& entry) {
-    const bool sp = lowbit_storage_has_header(entry.storage);
-    entry.group_size = sp || entry.storage == kQ6P32WeightStorage ? 32U : 64U;
-    entry.scale_form = sp ? "e5m3+tensor-base" : "fp16";
+    const bool sp = lowbit_storage_has_header(entry.storage), rot = is_rot_lut_storage(entry.storage);
+    entry.group_size = sp || rot || entry.storage == kQ6P32WeightStorage ? 32U : 64U;
+    entry.scale_form = rot ? "fp32-row+tier4" : sp ? "e5m3+tensor-base" : "fp16";
 }
 
 bool label(std::string_view s) {
@@ -196,6 +223,7 @@ std::string entry_line(const LowbitPackEntry& e, std::uint64_t offset, PackVersi
            std::to_string(e.columns) + " " + std::to_string(offset) + " " + std::to_string(e.bytes) +
            " " + hex(e.source);
     if (e.sp_header) line += " " + header_hex(*e.sp_header);
+    else if (!e.rot_lut_header.empty()) line += " " + bytes_hex(e.rot_lut_header);
     else if (version == PackVersion::checked) line += " -";
     if (version == PackVersion::checked)
         line += " " + std::to_string(e.group_size) + " " + std::string(e.scale_form) + " " +
@@ -208,6 +236,8 @@ Status validate_entry(const LowbitPackEntry& e, std::set<std::string>& names) {
         return fail(Error::malformed, "invalid tensor name in low-bit pack: " + e.tensor);
     if (!supported(e.storage)) return fail(Error::unknown_format, "unsupported pack format for " + e.tensor);
     if (const auto why = lowbit_header_defect(e.storage, e.sp_header); !why.empty())
+        return fail(Error::malformed, e.tensor + ": " + why);
+    if (const auto why = rot_lut_header_defect(e.storage, e.rot_lut_header); !why.empty())
         return fail(Error::malformed, e.tensor + ": " + why);
     std::uint64_t want = 0;
     if (const auto status = expected_bytes(e.storage, e.rows, e.columns, want); !status) return status;
@@ -227,6 +257,7 @@ bool lowbit_storage_has_header(FormatId storage) noexcept { return storage_bits(
 std::string lowbit_header_defect(FormatId storage, const std::optional<sp::Header>& header) {
     if (!lowbit_storage_has_header(storage)) {
         if (!header) return "";
+        if (is_rot_lut_storage(storage)) return "a rot-lut entry carries its own tensor header, not a Strix pack header";
         return storage == kQ6P32WeightStorage ? "a Q6P32 entry carries no header" : "a q4_g64 / q6_g64 entry carries no header";
     }
     if (!header) return "a Strix pack entry needs its tensor header";
@@ -235,6 +266,32 @@ std::string lowbit_header_defect(FormatId storage, const std::optional<sp::Heade
     if (storage == kSP4TWeightStorage && header->table != sp::default_table<4>())
         return "strix.sp4t needs 4 bits and the fixed table {1,3,5,8,10,14,18,24}";
     return {};
+}
+
+std::string rot_lut_header_defect(FormatId storage, std::span<const std::uint8_t> header) {
+    const unsigned bits = rot_lut_bits(storage);
+    if (bits == 0U) return header.empty() ? "" : "only a rot-lut entry carries a rot-lut tensor header";
+    if (header.empty()) return "a rot-lut entry needs its tensor header";
+    if (bits == 4U) {
+        if (header.size() != rot_lut::Lut4Storage::header_bytes) return "rot-lut header has the wrong size";
+        rot_lut::Lut4Header parsed;
+        return rot_lut::Lut4Header::read(header, parsed);
+    }
+    if (header.size() != rot_lut::Lut6Storage::header_bytes) return "rot-lut header has the wrong size";
+    rot_lut::Lut6Header parsed;
+    return rot_lut::Lut6Header::read(header, parsed);
+}
+
+Status rot_lut_payload_bytes(FormatId storage, std::uint64_t rows, std::uint64_t columns, std::uint64_t& bytes) {
+    const unsigned bits = rot_lut_bits(storage);
+    if (bits == 0U) return fail(Error::unknown_format, "expected a rot-lut storage");
+    // The device evaluations index rows and columns with 32 bits.
+    if (rows == 0U || rows > UINT32_MAX || columns > UINT32_MAX || !rot_lut::admits(static_cast<std::size_t>(columns)))
+        return fail(Error::unsupported_shape, "a rot-lut matrix needs rows > 0 and a width that is a positive multiple of 256");
+    const std::uint64_t row = (bits == 4U ? rot_lut::Lut4Storage::row_bytes(columns) : rot_lut::Lut6Storage::row_bytes(columns)) + 4U;
+    if (rows > UINT64_MAX / row) return fail(Error::memory_budget, "rot-lut matrix byte count overflow");
+    bytes = rows * row;
+    return kOk;
 }
 
 struct LowbitPackWriter::Staging {
@@ -291,7 +348,8 @@ LowbitPackWriter::~LowbitPackWriter() = default;
 
 void LowbitPackWriter::add(std::string tensor, FormatId storage, std::uint64_t rows, std::uint64_t columns,
                            const Digest256& source, std::vector<std::uint8_t> bytes,
-                           std::optional<sp::Header> sp_header, PackCoding coding) {
+                           std::optional<sp::Header> sp_header, PackCoding coding,
+                           std::vector<std::uint8_t> rot_lut_header) {
     Item item;
     item.entry.tensor = std::move(tensor);
     item.entry.storage = storage;
@@ -300,6 +358,7 @@ void LowbitPackWriter::add(std::string tensor, FormatId storage, std::uint64_t r
     item.entry.bytes = bytes.size();
     item.entry.source = source;
     item.entry.sp_header = sp_header;
+    item.entry.rot_lut_header = std::move(rot_lut_header);
     if (staging_) {
         auto& stage = *staging_;
         if (!stage.remaining.contains(item.entry.tensor))
@@ -497,10 +556,15 @@ Status LowbitPack::open_impl(const std::string& path, const Digest256* checkpoin
         e.tensor = std::string(f[1]);
         if (!host && is_strixpack_storage({f[2], version}))
             return fail(Error::unsupported_arithmetic, "Strix pack storage requires the Strix pack loader for " + e.tensor);
+        if (!host && is_rot_lut_storage({f[2], version}))
+            return fail(Error::unsupported_arithmetic, "rot-lut storage requires the rot-lut pack loader for " + e.tensor);
         const auto storage = parse_format(f[2], version);
         if (!storage) return fail(Error::unknown_format, "unsupported low-bit pack format for " + e.tensor);
         e.storage = *storage;
-        if (f.size() >= 10U && (!checked || f[9] != "-")) {
+        if (f.size() >= 10U && (!checked || f[9] != "-") && is_rot_lut_storage(e.storage)) {
+            if (const auto why = parse_rot_lut_header(f[9], e.storage, e.rot_lut_header); !why.empty())
+                return fail(Error::malformed, e.tensor + ": rot-lut header: " + why);
+        } else if (f.size() >= 10U && (!checked || f[9] != "-")) {
             sp::Header tensor_header;
             if (const auto why = parse_header(f[9], storage_bits(e.storage), tensor_header); !why.empty())
                 return fail(Error::malformed, e.tensor + ": Strix pack header: " + why);

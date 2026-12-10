@@ -207,8 +207,13 @@ std::size_t MtpMinPWindowController::choose(std::span<const float> p,std::size_t
             }
         }
     }
+    const bool external_block = external_first_ == 0U && !external_.empty();
     std::uint32_t want=1;
-    while(want-1U<p.size() && p[want-1U]>=min_probability_) ++want;
+    if(external_block) {
+        want = static_cast<std::uint32_t>(candidates + 1U);
+    } else {
+        while(want-1U<p.size() && p[want-1U]>=min_probability_) ++want;
+    }
     std::size_t cap=n-1U;
     for(std::size_t o=0;o<n;++o) if(owners_[o].rows>=want){cap=o;break;}
     const bool serial_only=want==1U;
@@ -216,6 +221,12 @@ std::size_t MtpMinPWindowController::choose(std::span<const float> p,std::size_t
         (!seed_short_prompt_costs_ || owners_.front().cost.samples() || serial_.samples())?paid_draft_ms:0.0;
     // Unmeasured options (without a prior) are tried once before the cost model ranks them.
     // So is an owner whose robust estimate is one timed sample: one slow first sample must not rank it out.
+    // An external block proposer (already drafted in one pass) probes each unmeasured fitting width once
+    // so the synthetic +25%/row short-prompt prior cannot lock it onto the narrowest owner forever.
+    if(external_block) {
+        for(std::size_t o=cap+1U; o-->0;)
+            if(fits[o] && (!owners_[o].cost.samples() || single_sample(owners_[o]))) return use(o);
+    }
     if(fits[cap] && (owner_cost(owners_[cap])<=0.0 || single_sample(owners_[cap]))) return use(cap);
     if(serial_only && !known(serial_,serial_prior_)) return serial;
     std::size_t best=serial;double best_rate=0.0;

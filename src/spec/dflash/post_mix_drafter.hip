@@ -42,6 +42,7 @@ using Stream = device_ops::gpu::Stream;
     facts.target_layers = b.target_layers;
     facts.vocab = b.vocab;
     facts.tap_layers.assign(config.target_layers.begin(), config.target_layers.end());
+    facts.point = b.tap_point;
     facts.max_positions = b.max_positions;
     facts.shortlist = b.shortlist;
     facts.pressure = b.pressure;
@@ -103,6 +104,7 @@ PostMixDrafter::~PostMixDrafter() = default;
 
 const Config& PostMixDrafter::config() const noexcept { return impl_->config; }
 bool PostMixDrafter::taps(std::uint32_t layer) const noexcept { return impl_->state->taps(layer); }
+spec::TargetTapPoint PostMixDrafter::tap_point() const noexcept { return impl_->state->contract().point; }
 
 void PostMixDrafter::capture(std::uint32_t layer, const void* mixed, unsigned element_bytes, std::uint64_t position,
                              void* producer) {

@@ -985,9 +985,82 @@ void test_replay_lane_ladder() {
            rc.submissions() == 7U, "every result is counted once, mismatches included");
 }
 
+// The Q8_0 head (Q8HeadRows): one element per token id scores every hidden row of the launch, so a call reads the
+// table once per launch of up to kRows rows, not once per hidden row. Each logit is the scalar statement, bit for bit,
+// whatever the row count and however the rows are grouped into launches.
+void test_q8_head_rows() {
+    constexpr std::uint32_t ids = 37U, width = 96U;
+    std::mt19937 rng(11U);
+    std::uniform_int_distribution<int> code(-127, 127);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    // GGML Q8_0 rows: per 32 values an FP16 scale (little endian) then 32 signed bytes.
+    std::vector<std::uint8_t> table(Q8Rows::byte_size(ids, width));
+    constexpr std::array<std::uint16_t, 4U> scales{0x3c00U, 0x3800U, 0xbc00U, 0x2e66U};  // 1, 0.5, -1, ~0.1
+    for (std::size_t block = 0U; block < table.size() / 34U; ++block) {
+        const auto scale = scales[rng() % scales.size()];
+        table[block * 34U] = static_cast<std::uint8_t>(scale & 0xffU);
+        table[block * 34U + 1U] = static_cast<std::uint8_t>(scale >> 8U);
+        for (unsigned c = 0U; c < 32U; ++c) table[block * 34U + 2U + c] = static_cast<std::uint8_t>(code(rng));
+    }
+    const Q8Rows head{table.data(), ids, width};
+    expect(head.valid(), "the Q8_0 head fixture is a valid table");
+    // The statement, written independently: blocks in order, each scale times its column-order partial sum.
+    const auto oracle = [&](const float* x, std::uint32_t id) {
+        float sum = 0.0F;
+        for (std::uint32_t b = 0U; b < width / 32U; ++b) {
+            const auto* block = table.data() + (std::size_t{id} * (width / 32U) + b) * 34U;
+            float part = 0.0F;
+            for (std::uint32_t c = 0U; c < 32U; ++c)
+                part += static_cast<float>(static_cast<std::int8_t>(block[2U + c])) * x[b * 32U + c];
+            const auto half = static_cast<std::uint16_t>(block[0] | (block[1] << 8U));
+            sum += strix::weight::ieee_half::decode(half) * part;
+        }
+        return sum;
+    };
+    for (const unsigned count : {1U, 7U, 8U, 9U, 16U, 17U}) {
+        std::vector<float> hidden(std::size_t{count} * width), logits(std::size_t{count} * ids, -7.0F);
+        for (auto& x : hidden) x = normal(rng);
+        unsigned launches = 0U, covered = 0U;
+        std::size_t elements = 0U;
+        q8_head_launches(count, [&](unsigned first, unsigned take) {
+            expect(first == covered && take >= 1U && take <= Q8HeadRows::kRows, "launches cover the rows in order");
+            const Q8HeadRows launch{head, hidden.data() + std::size_t{first} * width,
+                                    logits.data() + std::size_t{first} * ids, take};
+            for (std::uint32_t id = 0U; id < ids; ++id) launch(id);
+            elements += ids;  // one element per id: the table is read once by this launch
+            covered += take;
+            ++launches;
+        });
+        expect(covered == count && launches == (count + Q8HeadRows::kRows - 1U) / Q8HeadRows::kRows,
+               "a call takes ceil(rows / kRows) launches");
+        // The regression: the element count does not grow with the hidden rows of a launch (it was rows * ids, one
+        // full pass over the table per hidden row).
+        expect(elements == std::size_t{launches} * ids, "one table pass per launch");
+        bool exact = true;
+        for (unsigned row = 0U; row < count; ++row)
+            for (std::uint32_t id = 0U; id < ids; ++id)
+                exact = exact && std::bit_cast<std::uint32_t>(logits[std::size_t{row} * ids + id]) ==
+                                     std::bit_cast<std::uint32_t>(oracle(hidden.data() + std::size_t{row} * width, id));
+        expect(exact, "each logit is the scalar statement, bit for bit, at any row count");
+    }
+    // A row's logits do not depend on its neighbours in the launch.
+    std::vector<float> hidden(std::size_t{8U} * width), together(std::size_t{8U} * ids), alone(ids);
+    for (auto& x : hidden) x = normal(rng);
+    const Q8HeadRows all{head, hidden.data(), together.data(), 8U};
+    for (std::uint32_t id = 0U; id < ids; ++id) all(id);
+    bool same = true;
+    for (unsigned row = 0U; row < 8U; ++row) {
+        const Q8HeadRows one{head, hidden.data() + std::size_t{row} * width, alone.data(), 1U};
+        for (std::uint32_t id = 0U; id < ids; ++id) one(id);
+        same = same && std::memcmp(alone.data(), together.data() + std::size_t{row} * ids, ids * sizeof(float)) == 0;
+    }
+    expect(same, "a row scored alone equals the row scored in a full launch");
+}
+
 }  // namespace
 
 int main() {
+    test_q8_head_rows();
     test_block_row_window();
     test_block_key_splits();
     test_draft_graph_metadata();

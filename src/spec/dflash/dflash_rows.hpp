@@ -13,6 +13,7 @@
 #include "strix/spec/draft/pick_confidence.hpp"
 #include "strix/spec/round_frontier.hpp"
 #include "strix/token_sampling_device.hpp"
+#include "strix/weight/formats/ggml_exact.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -518,6 +519,86 @@ struct EmbedBlocks {
         body.anchor = lanes[lane].anchor;
         body.output += lane * stride;
         body(i % stride);
+    }
+};
+
+// A GGML Q8_0 matrix read in place: [rows][width] as width / 32 blocks of 34 bytes per row (FP16 scale, 32 signed
+// bytes; value = scale * code, weight::ggml_exact::q8_0_value). A target whose embedding or head is stored this way
+// lends the resident bytes instead of a BF16 copy of the table.
+struct Q8Rows {
+    const std::uint8_t* bytes = nullptr;
+    std::uint32_t rows = 0U, width = 0U;
+
+    [[nodiscard]] static constexpr std::uint64_t row_bytes(std::uint32_t width) { return std::uint64_t{width} / 32U * 34U; }
+    [[nodiscard]] static constexpr std::uint64_t byte_size(std::uint32_t rows, std::uint32_t width) {
+        return std::uint64_t{rows} * row_bytes(width);
+    }
+    [[nodiscard]] constexpr bool valid() const { return bytes != nullptr && rows != 0U && width != 0U && width % 32U == 0U; }
+    [[nodiscard]] STRIX_DFLASH_HD float value(std::uint32_t row, std::uint32_t column) const {
+        return weight::ggml_exact::q8_0_value(bytes + std::size_t{row} * (std::size_t{width} / 32U * 34U) +
+                                              std::size_t{column / 32U} * 34U, column % 32U);
+    }
+};
+
+// EmbedBlock over a Q8_0 table: the same rows (row 0 the anchor, the others the fill token), each value the
+// table's own decoded value.
+struct Q8EmbedBlock {
+    Q8Rows table;
+    std::uint32_t anchor, fill;
+    unsigned width;
+    float* output;               // [rows][width]
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto r = static_cast<unsigned>(i / width), c = static_cast<unsigned>(i % width);
+        output[i] = table.value(r == 0U ? anchor : fill, c);
+    }
+};
+
+struct Q8EmbedBlocks {
+    Q8EmbedBlock block;
+    const LaneInput* lanes;
+    unsigned rows;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto stride = std::size_t{rows} * block.width;
+        const auto lane = i / stride;
+        auto body = block;
+        body.anchor = lanes[lane].anchor;
+        body.output += lane * stride;
+        body(i % stride);
+    }
+};
+
+// Raw head logits of `rows` hidden rows against a Q8_0 head: element i = (row, id), logits[row][id] =
+// sum over the 32-value blocks, in block order, of scale_b * (sum_c code_c * x_c in column order). One statement on
+// the host and the device; the order is fixed, so the bits do not depend on the launch shape.
+struct Q8HeadRows {
+    Q8Rows head;
+    const float* rows;           // [row][head.width]
+    float* logits;               // [row][head.rows]
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto row = i / head.rows;
+        const auto id = static_cast<std::uint32_t>(i % head.rows);
+        const auto* x = rows + row * head.width;
+        const auto* block = head.bytes + std::size_t{id} * (std::size_t{head.width} / 32U * 34U);
+        float sum = 0.0F;
+        for (std::uint32_t b = 0U; b < head.width / 32U; ++b, block += 34U, x += 32U) {
+            float part = 0.0F;
+            for (std::uint32_t c = 0U; c < 32U; ++c) {
+                const int code = block[2U + c] < 128U ? block[2U + c] : int(block[2U + c]) - 256;
+                part += float(code) * x[c];
+            }
+            sum += weight::ieee_half::decode(weight::ggml_exact::load16(block)) * part;
+        }
+        logits[i] = sum;
+    }
+};
+
+// A Q8_0 table as BF16 rows (RNE of each decoded value): the image a BF16-only consumer of the same table reads.
+struct Q8RowsToBf16 {
+    Q8Rows table;
+    std::uint16_t* output;       // [rows][width]
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        output[i] = attn::cache_rows::encode(table.value(static_cast<std::uint32_t>(i / table.width),
+                                                         static_cast<std::uint32_t>(i % table.width)));
     }
 };
 

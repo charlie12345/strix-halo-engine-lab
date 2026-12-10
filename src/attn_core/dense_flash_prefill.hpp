@@ -37,6 +37,8 @@
 //   unsigned position(const Args&)                  absolute position of row 0
 //   unsigned window(const Args&)                    sliding window (keys p-window+1 .. p), 0 = full causal
 //   mask::Range key_range(const Args&)               optional fixed key range for all queries
+//   unsigned row_key_last(const Args&, row)          optional last key a row of a fixed key range sees (a causal
+//                                                    block: its own position); absent = the range's last key
 //   const float* query(const Args&, row, head)      FP32 [D], 16-B aligned
 //   float* out(const Args&, row, head)              FP32 [D]
 //   const uint16_t* key(const Args&, pos, kv_head)  kOp [D] of key pos, 16-B aligned (finite for every pos of a
@@ -336,7 +338,12 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
         else
             return fixed_keys ? fixed.begin : window_lo(my_pos, window);
     }();
-    const unsigned my_last = fixed_keys ? key_last : my_pos;
+    unsigned row_last = fixed_keys ? key_last : my_pos;
+    if constexpr (requires { P::row_key_last(a, my_row); }) {
+        static_assert(fixed_keys, "a per-row last key bounds a fixed key range");
+        row_last = P::row_key_last(a, my_row < rows ? my_row : rows - 1U);
+    }
+    const unsigned my_last = row_last;
     const bool live = wave_live && (cohort || single_query ? rr == 0U : sub + rr < block_rows);
     const unsigned d0 = piece * S::slice;
     bool bad_half = false;

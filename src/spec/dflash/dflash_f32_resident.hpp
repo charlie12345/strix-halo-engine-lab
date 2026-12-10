@@ -258,7 +258,7 @@ private:
 
     static const Model& validated(const Model& m) {
         const auto& c = m.config;
-        if (c.block != kBlock || c.window != kWindow || c.heads != c.kv_heads * Policy::kGroup || c.layers == 0U ||
+        if (c.causal_block || c.block != kBlock || c.window != kWindow || c.heads != c.kv_heads * Policy::kGroup || c.layers == 0U ||
             c.layers != m.layers.size() || c.target_layers.empty() || c.head_dim == 0U || m.head_outputs == 0U ||
             m.table_positions < kBlock)
             throw std::invalid_argument("DFlash FP32 drafter: geometry outside the bound policy");

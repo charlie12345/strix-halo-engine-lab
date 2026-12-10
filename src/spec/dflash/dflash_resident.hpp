@@ -6,7 +6,8 @@
 // target supplies its boundary through a small adapter (the Target concept below): its BF16 dense rows, its embedding
 // table + embedding norm, its head and its committed tap plane. The composition reuses shared device pieces only: the
 // backend's BF16 dense rows, the RMS rows, split-half RoPE, the prepared BF16 attention (bidirectional block + preceding
-// window bounded by the block or query position through attn_core::mask::block_row_range), SwiGLU, and the KV row
+// window bounded by the block or query position through attn_core::mask::block_row_range; with the config's is_causal
+// each block row stops at its own position, attn_core::mask::block_causal_row_range, HIP only), SwiGLU, and the KV row
 // store. Its own pointwise functors cover grouped convolution, canonical top-k, selector edge scores and path, so
 // one body serves CUDA and HIP.
 //
@@ -51,6 +52,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/lowprec/q6p32.hpp"
 #include "strix/spec/dflash/linears.hpp"
+#include "strix/spec/dflash/packed_projector.hpp"
 #include "strix/spec/dflash/width_planner.hpp"
 #include "strix/spec/target_tap.hpp"
 #include "strix/weight/resident_slices.hpp"
@@ -330,14 +332,23 @@ struct HipAttentionPolicy
     static constexpr float kScaleLog2 = 0.08838834764831845F * 1.4426950408889634F;
 };
 
+// is_causal (Config::causal_block): the same policy with each block row stopped at its own position. A separate
+// type, so the bidirectional kernels keep their names and machine code.
 template <unsigned Group, bool RowWindow>
+struct HipCausalAttentionPolicy : attn_core::dense::PreparedBf16CausalBlock<HipAttentionPolicy<Group, RowWindow>> {};
+
+template <unsigned Group, bool RowWindow, bool Causal>
+using HipBlockPolicy = std::conditional_t<Causal, HipCausalAttentionPolicy<Group, RowWindow>,
+                                          HipAttentionPolicy<Group, RowWindow>>;
+
+template <unsigned Group, bool RowWindow, bool Causal = false>
 hipError_t attend_hip_block(unsigned kv_heads, unsigned window, const attn_core::PreparedGqaAttentionRows& block,
                             const attn_core::dense::PreparedBf16Cache& view, const KvRing& ring,
                             unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor,
                             std::span<float> split_workspace, std::span<float> window_workspace = {},
                             bool staged_block = false) {
     namespace dense = attn_core::dense;
-    using Policy = HipAttentionPolicy<Group, RowWindow>;
+    using Policy = HipBlockPolicy<Group, RowWindow, Causal>;
     // STRIX_DFLASH_SPLIT_HALF: 8-query half tiles over the clean ring. The block's K / V are read from the pass's
     // own rows; nothing is stored, so the ring keeps committed context only (no rollback after a rejected draft).
     if (staged_block) {
@@ -379,7 +390,7 @@ hipError_t attend_hip_block(unsigned kv_heads, unsigned window, const attn_core:
     return dense::launch<Replay, true>({args, device_anchor}, heads, stream, split_workspace.data(), splits);
 }
 
-template <bool RowWindow>
+template <bool RowWindow, bool Causal = false>
 hipError_t dispatch_hip_block(unsigned heads, unsigned kv_heads, unsigned window,
                               const attn_core::PreparedGqaAttentionRows& block,
                               const attn_core::dense::PreparedBf16Cache& view, const KvRing& ring,
@@ -389,17 +400,17 @@ hipError_t dispatch_hip_block(unsigned heads, unsigned kv_heads, unsigned window
     if (kv_heads == 0U || heads % kv_heads != 0U) return hipErrorInvalidValue;
     switch (heads / kv_heads) {
     case 4U:
-        return attend_hip_block<4U, RowWindow>(kv_heads, window, block, view, ring, failure, stream, device_anchor,
-                                               split_workspace, window_workspace, staged_block);
+        return attend_hip_block<4U, RowWindow, Causal>(kv_heads, window, block, view, ring, failure, stream,
+                                                       device_anchor, split_workspace, window_workspace, staged_block);
     case 8U:
-        return attend_hip_block<8U, RowWindow>(kv_heads, window, block, view, ring, failure, stream, device_anchor,
-                                               split_workspace, window_workspace, staged_block);
+        return attend_hip_block<8U, RowWindow, Causal>(kv_heads, window, block, view, ring, failure, stream,
+                                                       device_anchor, split_workspace, window_workspace, staged_block);
     default:
         return hipErrorInvalidValue;
     }
 }
 
-template <unsigned Group>
+template <unsigned Group, bool Causal = false>
 void attend_hip_blocks(unsigned kv_heads, unsigned window, bool row_window, unsigned rows,
                        std::span<const attn::lanes::PreparedBf16Lane> lanes, const float* q, const float* k,
                        const float* v, float* output, const std::uint16_t* zeros, unsigned* failure,
@@ -417,10 +428,12 @@ void attend_hip_blocks(unsigned kv_heads, unsigned window, bool row_window, unsi
             check(hipErrorInvalidValue, "attend DFlash split-half block lanes");
         const skw::StagedBlock staged{k, v};
         const auto status = row_window
-            ? skw::launch_half_lanes<HipAttentionPolicy<Group, true>, true>(image, lanes, staged, window_workspace,
-                                                                            stream, positions, caches)
-            : skw::launch_half_lanes<HipAttentionPolicy<Group, false>, false>(image, lanes, staged, window_workspace,
-                                                                              stream, positions, caches);
+            ? skw::launch_half_lanes<HipBlockPolicy<Group, true, Causal>, true>(image, lanes, staged,
+                                                                                window_workspace, stream, positions,
+                                                                                caches)
+            : skw::launch_half_lanes<HipBlockPolicy<Group, false, Causal>, false>(image, lanes, staged,
+                                                                                  window_workspace, stream, positions,
+                                                                                  caches);
         check(status, "attend DFlash split-half block lanes");
         check(attn_core::enqueue_validate_prepared_finite(
             {q, k, v, nullptr, nullptr, output, 0U, rows * static_cast<unsigned>(lanes.size())},
@@ -429,10 +442,10 @@ void attend_hip_blocks(unsigned kv_heads, unsigned window, bool row_window, unsi
     }
     if (!window_workspace.empty() && skw::admits(rows, window, Group)) {
         const auto status = row_window
-            ? skw::launch_lanes<HipAttentionPolicy<Group, true>, true>(image, lanes, window_workspace, stream,
-                                                                       positions, caches)
-            : skw::launch_lanes<HipAttentionPolicy<Group, false>, false>(image, lanes, window_workspace, stream,
-                                                                         positions, caches);
+            ? skw::launch_lanes<HipBlockPolicy<Group, true, Causal>, true>(image, lanes, window_workspace, stream,
+                                                                           positions, caches)
+            : skw::launch_lanes<HipBlockPolicy<Group, false, Causal>, false>(image, lanes, window_workspace, stream,
+                                                                             positions, caches);
         check(status, "attend DFlash split-KV window block lanes");
         check(attn_core::enqueue_validate_prepared_finite(
             {q, k, v, nullptr, nullptr, output, 0U, rows * static_cast<unsigned>(lanes.size())},
@@ -440,29 +453,36 @@ void attend_hip_blocks(unsigned kv_heads, unsigned window, bool row_window, unsi
         return;
     }
     const auto status = row_window
-        ? dense::launch_prepared_bf16_blocks<HipAttentionPolicy<Group, true>>(image, lanes, stream, positions, caches)
-        : dense::launch_prepared_bf16_blocks<HipAttentionPolicy<Group, false>>(image, lanes, stream, positions, caches);
+        ? dense::launch_prepared_bf16_blocks<HipBlockPolicy<Group, true, Causal>>(image, lanes, stream, positions,
+                                                                                  caches)
+        : dense::launch_prepared_bf16_blocks<HipBlockPolicy<Group, false, Causal>>(image, lanes, stream, positions,
+                                                                                   caches);
     check(status, "attend DFlash block lanes");
 }
 #endif
 
-// Block rows always attend every block row. The per-query form bounds the preceding context by each position.
+// Block rows attend every block row, or with `causal` (Config::causal_block) the block rows up to their own.
+// The per-query form bounds the preceding context by each position.
 inline void attend(unsigned heads, unsigned kv_heads, unsigned window, bool row_window, unsigned anchor,
                    unsigned rows, const KvRing& ring,
                    const float* q, const float* k, const float* v, float* output, const std::uint16_t* zeros,
                    unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor = nullptr,
                    std::span<float> split_workspace = {}, std::span<float> window_workspace = {},
-                   bool staged_block = false) {
+                   bool staged_block = false, bool causal = false) {
 #if defined(__HIPCC__)
     const attn_core::PreparedGqaAttentionRows block{q, k, v, nullptr, nullptr, output, anchor, rows};
     const attn_core::dense::PreparedBf16Cache view{ring.keys.data(), ring.values.data(), zeros, ring.slots, true};
-    const auto status = row_window
-        ? dispatch_hip_block<true>(heads, kv_heads, window, block, view, ring, failure, stream, device_anchor,
-                                   split_workspace, window_workspace, staged_block)
-        : dispatch_hip_block<false>(heads, kv_heads, window, block, view, ring, failure, stream, device_anchor,
-                                    split_workspace, window_workspace, staged_block);
+    const auto dispatch = [&]<bool RowWindow, bool Causal>() {
+        return dispatch_hip_block<RowWindow, Causal>(heads, kv_heads, window, block, view, ring, failure, stream,
+                                                     device_anchor, split_workspace, window_workspace, staged_block);
+    };
+    const auto status = causal
+        ? (row_window ? dispatch.template operator()<true, true>() : dispatch.template operator()<false, true>())
+        : (row_window ? dispatch.template operator()<true, false>() : dispatch.template operator()<false, false>());
     check(status, "attend DFlash block");
 #else
+    // The CUDA block flash has no causal form: Resident refuses such a config before any pass.
+    if (causal) throw std::invalid_argument("DFlash device drafter: causal block rows are bound on HIP only");
     (void)zeros;
     (void)window_workspace;
     (void)staged_block;  // HIP only: the drafter refuses the switch on this backend
@@ -511,7 +531,8 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     std::span<const attn::lanes::PreparedBf16Lane> lanes, const float* q, const float* k, const float* v,
     float* output, const std::uint16_t* zeros, unsigned* failure, gpu::Stream stream,
     attn::lanes::DeviceLanePositions positions = {}, attn::lanes::DeviceLaneCaches caches = {},
-    const LaneInput* inputs = nullptr, std::span<float> window_workspace = {}, bool staged_block = false) {
+    const LaneInput* inputs = nullptr, std::span<float> window_workspace = {}, bool staged_block = false,
+    bool causal = false) {
     // One store launch per block lane band, the band of the flash below (attention_prefill_prepared_bf16_blocks).
     // A staged block (STRIX_DFLASH_SPLIT_HALF, HIP) stores nothing: its rows are read from k / v by the attention.
     constexpr auto band = attn::lanes::kMaxPreparedBf16BlockLanes;
@@ -535,19 +556,24 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     }
 #if defined(__HIPCC__)
     if (kv_heads == 0U || heads % kv_heads != 0U) check(hipErrorInvalidValue, "attend DFlash block lanes");
+    const auto blocks = [&]<unsigned Group, bool Causal>() {
+        attend_hip_blocks<Group, Causal>(kv_heads, window, row_window, rows, lanes, q, k, v, output, zeros, failure,
+                                         stream, positions, caches, window_workspace, staged_block);
+    };
     switch (heads / kv_heads) {
     case 4U:
-        attend_hip_blocks<4U>(kv_heads, window, row_window, rows, lanes, q, k, v, output, zeros, failure, stream,
-                              positions, caches, window_workspace, staged_block);
+        if (causal) blocks.template operator()<4U, true>();
+        else blocks.template operator()<4U, false>();
         break;
     case 8U:
-        attend_hip_blocks<8U>(kv_heads, window, row_window, rows, lanes, q, k, v, output, zeros, failure, stream,
-                              positions, caches, window_workspace, staged_block);
+        if (causal) blocks.template operator()<8U, true>();
+        else blocks.template operator()<8U, false>();
         break;
     default:
         check(hipErrorInvalidValue, "attend DFlash block lanes");
     }
 #else
+    if (causal) throw std::invalid_argument("DFlash device drafter: causal block rows are bound on HIP only");
     (void)zeros;
     (void)window_workspace;
     const cuda_core::AttentionDims dims{heads, kv_heads, kHeadDim, 1.0F / std::sqrt(static_cast<float>(kHeadDim)), 0U};
@@ -612,6 +638,16 @@ bool draft_w8a8_band(const Target& target, profile::Name tier) {
         return tier == profile::Name::turbo && target.draft_w8a8_band() &&
                envcfg::flag("STRIX_DRAFT_W8A8_BAND", true, EnvFlagMatch::exact);
     return false;
+}
+
+// Projection matrices the target adapter holds as images of its own (strix/spec/dflash/packed_projector.hpp):
+// draft_projector() returns the holder or nullptr. The drafter does not upload the matrices it names.
+template <class Target>
+std::span<const std::string> draft_projector_replaced(Target& target) {
+    if constexpr (requires { { target.draft_projector() } -> std::convertible_to<PackedProjector*>; }) {
+        if (PackedProjector* projector = target.draft_projector()) return projector->replaced();
+    }
+    return {};
 }
 
 // Opt-in on every backend: no measured receipt decides a default yet (drafter only; target ids do not depend on it).
@@ -726,18 +762,22 @@ public:
     ResidentWeights(Asset asset, device_ops::gpu::Stream stream, bool layer_w6,
                     lowprec::TensorWeight format = lowprec::TensorWeight::bf16,
                     lowprec::TensorSchedule schedule = lowprec::TensorSchedule::incumbent,
-                    bool keep_context_kv = false, bool w8a8_band = false)
+                    bool keep_context_kv = false, bool w8a8_band = false,
+                    std::span<const std::string> projector_replaced = {})
         : config_(std::move(asset.config)), lookup_(std::move(asset.tensors)),
           tensor_(pack_tensor_layers(config_, lookup_, stream, format, schedule, keep_context_kv, w8a8_band)),
           tensor_workspace_(tensor_.scratch),
 #if defined(__HIPCC__)
           packed_(pack_layers(config_, lookup_, stream, layer_w6 && !tensor_bound(), keep_context_kv)),
-          plan_(resident_plan(config_, lookup_, 256U, tensor_bound() ? tensor_.replaced : packed_.replaced)),
+          plan_(resident_plan(config_, lookup_, 256U,
+                              not_uploaded(tensor_bound() ? tensor_.replaced : packed_.replaced, projector_replaced))),
 #else
-          plan_(resident_plan(config_, lookup_, 256U, tensor_.replaced)),
+          plan_(resident_plan(config_, lookup_, 256U, not_uploaded(tensor_.replaced, projector_replaced))),
 #endif
           storage_(plan_.bytes()), tensors_(weight::ResidentSlices::bind(plan_, storage_.span())),
           bf16_context_kv_(keep_context_kv && packed_layer_weights()) {
+        if (!projector_replaced.empty() && packed_layer_weights())
+            throw std::invalid_argument("DFlash: the adapter's projector images and packed layer weights are both bound");
 #if defined(__HIPCC__)
         core::HipWeightUploader uploader;
 #else
@@ -802,6 +842,13 @@ public:
     }
 
 private:
+    // Names left out of the resident plan: the drafter's own packed images plus the adapter's projector images.
+    [[nodiscard]] static std::vector<std::string> not_uploaded(const std::vector<std::string>& packed,
+                                                               std::span<const std::string> projector) {
+        auto names = packed;
+        names.insert(names.end(), projector.begin(), projector.end());
+        return names;
+    }
     [[nodiscard]] bool packed_layer_weights() const noexcept {
 #if defined(__HIPCC__)
         return tensor_bound() || w6_bound();
@@ -900,7 +947,8 @@ private:
                 profile::drafter::context_rows(tier, env)),
           w6_options_(device_ops::w6_options(target_, tier)),
           weights_(std::move(asset), stream_, w6_options_.layers, draft_tensor_format(target_, tier),
-                   draft_tensor_schedule(target_, tier), context_bf16_requested(tier), draft_w8a8_band(target_, tier)),
+                   draft_tensor_schedule(target_, tier), context_bf16_requested(tier), draft_w8a8_band(target_, tier),
+                   draft_projector_replaced(target_)),
           c_(weights_.config()),
 #if defined(__HIPCC__)
           w6_head_(selector_w6()), w6_activations_(w6_scratch_elements()),
@@ -939,6 +987,10 @@ private:
         device_ops::gpu::clear(zero_.data(), zero_.span().size_bytes(), stream_);
         device_ops::gpu::synchronize(stream_);
         reserve_solo_reply();
+#if !defined(__HIPCC__)
+        // Refused at construction, before a draft: the causal block form of the attention kernels is HIP only.
+        if (c_.causal_block) throw std::invalid_argument("DFlash resident: causal block rows are bound on HIP only");
+#endif
         tap_contract_ = bind_tap_contract();
         bind_width_planner();
         // The block drafter levers resolve through the shared profile resolver (strix/profile/drafter.hpp) over the
@@ -2315,6 +2367,19 @@ private:
     template <std::size_t Count>
     void layer_dense(const float* input, unsigned width, unsigned rows, unsigned layer,
                      const std::array<LayerProjection, Count>& projections) {
+        // The adapter's own images of this layer (a whole layer or none): raw products, then the row rounding.
+        if constexpr (requires(Target& target) { { target.draft_projector() } -> std::convertible_to<PackedProjector*>; }) {
+            if (PackedProjector* projector = target_.draft_projector(); projector && projector->holds_layer(layer)) {
+                std::array<PackedProjector::LayerOutput, Count> held{};
+                for (std::size_t i = 0U; i < Count; ++i)
+                    held[i] = {projections[i].role, projections[i].outputs, projections[i].output};
+                projector->project_layer(layer, input, width, rows, held, static_cast<void*>(stream_));
+                for (const auto& p : projections)
+                    device_ops::transform(std::size_t{rows} * p.outputs, core::row_transforms::Bf16Round{p.output},
+                                          stream_, "round DFlash projector rows");
+                return;
+            }
+        }
         if (weights_.tensor_bound()) {
             auto slice = projections;
             for (unsigned first = 0U; first < rows;) {
@@ -2402,8 +2467,19 @@ private:
     template <class Store>
     void project_context_rows(unsigned rows, Store store) {
         const auto tw = c_.tap_width();
-        const std::array fc{Projection{weights_.get("fc.weight"), c_.hidden, fused_.data(), true}};
-        dense(wide_.data(), tw, rows, fc);
+        bool fc_held = false;
+        if constexpr (requires(Target& target) { { target.draft_projector() } -> std::convertible_to<PackedProjector*>; }) {
+            if (PackedProjector* projector = target_.draft_projector(); projector && projector->holds_fc()) {
+                projector->project_fc(wide_.data(), tw, rows, c_.hidden, fused_.data(), static_cast<void*>(stream_));
+                device_ops::transform(std::size_t{rows} * c_.hidden, core::row_transforms::Bf16Round{fused_.data()},
+                                      stream_, "round DFlash projector rows");
+                fc_held = true;
+            }
+        }
+        if (!fc_held) {
+            const std::array fc{Projection{weights_.get("fc.weight"), c_.hidden, fused_.data(), true}};
+            dense(wide_.data(), tw, rows, fc);
+        }
         device_ops::rms(fused_.data(), weights_.get("hidden_norm.weight"), fused_.data(), rows, c_.hidden, c_.eps, stream_);
         for (unsigned l = 0; l < c_.layers; ++l) {
             const std::array kv{LayerProjection{LayerLinear::k, plan_.kv_width, ck_.data()},
@@ -2629,7 +2705,7 @@ private:
             device_ops::attend_blocks(c_.heads, c_.kv_heads, plan_.attention_window(), plan_.row_window, c_.block,
                 attention_lanes_, q_.data(), k_.data(), v_.data(), att_.data(), zero_.data(), failure_.data(),
                 stream_, positions, replay_caches(l, inputs, indirect), inputs, window_workspace_.span(),
-                split_half_);
+                split_half_, c_.causal_block);
         } else {
             for (unsigned block = 0; block < blocks; ++block) {
                 const auto row = std::size_t{block} * c_.block;
@@ -2649,7 +2725,7 @@ private:
                                    position, c_.block, ring, q_.data() + q_offset, k_.data() + kv_offset,
                                    v_.data() + kv_offset, att_.data() + q_offset, zero_.data(), failure_.data(),
                                    stream_, device_position, split_workspace_.span(), window_workspace_.span(),
-                                   split_half_);
+                                   split_half_, c_.causal_block);
             }
         }
         device_ops::transform(std::size_t{R} * plan_.query_width, core::row_transforms::Bf16Round{att_.data()}, stream_,
@@ -2752,17 +2828,41 @@ private:
         refresh(taps, append);
     }
 
+    // The block embedding rows of the target's table: BF16 rows (embed_table()), or the target's Q8_0 table read in
+    // place when the adapter lends one (embed_q8(): no BF16 copy of the table exists).
+    template <class Launch>
+    void with_embed_block(std::uint32_t token, float* output, Launch&& launch) {
+        if constexpr (requires(Target& target) { { target.embed_q8() } -> std::convertible_to<device_ops::Q8Rows>; }) {
+            const device_ops::Q8Rows table = target_.embed_q8();
+            if (!table.valid() || table.width != c_.hidden || table.rows < c_.vocab)
+                throw std::invalid_argument("DFlash resident: the target's Q8_0 embedding is not [vocab][hidden]");
+            launch(device_ops::Q8EmbedBlock{table, token, c_.mask_token, c_.hidden, output});
+        } else {
+            launch(device_ops::EmbedBlock{target_.embed_table(), token, c_.mask_token, c_.hidden, output});
+        }
+    }
+    [[nodiscard]] static device_ops::EmbedBlocks lane_blocks(const device_ops::EmbedBlock& block,
+                                                             const device_ops::LaneInput* lanes, unsigned rows) {
+        return {block, lanes, rows};
+    }
+    [[nodiscard]] static device_ops::Q8EmbedBlocks lane_blocks(const device_ops::Q8EmbedBlock& block,
+                                                               const device_ops::LaneInput* lanes, unsigned rows) {
+        return {block, lanes, rows};
+    }
+
     template <class Input = exec::ResidentDraftVerifyInput>
     void forward_block(std::uint32_t token, std::uint32_t anchor, unsigned k, bool fuse_tail,
                        const Input* device_input = nullptr) {
         serve::step_family(serve::StepFamily::drafter, stream_);  // STRIX_STEP_FAMILY_TIMER (a static load when off)
         const auto R = c_.block;
         const auto elements = std::size_t{R} * c_.hidden;
-        const device_ops::EmbedBlock embedding{target_.embed_table(), token, c_.mask_token, c_.hidden, x_.data()};
-        if (device_input)
-            device_ops::transform(elements, device_ops::AtResidentAnchor{embedding, device_input}, stream_, "DFlash block embedding");
-        else
-            device_ops::transform(elements, embedding, stream_, "DFlash block embedding");
+        with_embed_block(token, x_.data(), [&](const auto& embedding) {
+            if (device_input)
+                device_ops::transform(elements, device_ops::AtResidentAnchor{embedding, device_input}, stream_,
+                                      "DFlash block embedding");
+            else
+                device_ops::transform(elements, embedding, stream_, "DFlash block embedding");
+        });
         if (const auto* gain = target_.embed_norm())
             device_ops::rms(x_.data(), gain, x_.data(), R, c_.hidden, target_.embed_eps(), stream_);
         for (unsigned l = 0; l < c_.layers; ++l) run_layer(l, anchor, device_input ? &device_input->frontier : nullptr);
@@ -2831,19 +2931,20 @@ private:
         const auto rows = blocks * c_.block;
         const auto hidden_elements = std::size_t{c_.block} * c_.hidden;
         if (inputs) {
-            const device_ops::EmbedBlock embed{target_.embed_table(), 0U, c_.mask_token, c_.hidden, x_.data()};
-            device_ops::transform(blocks * hidden_elements, device_ops::EmbedBlocks{embed, inputs, c_.block},
-                                  stream_, "DFlash batch embedding");
+            with_embed_block(0U, x_.data(), [&](const auto& embed) {
+                device_ops::transform(blocks * hidden_elements, lane_blocks(embed, inputs, c_.block), stream_,
+                                      "DFlash batch embedding");
+            });
         } else {
-            for (unsigned lane = 0U; lane < blocks; ++lane) {
-                const device_ops::EmbedBlock embedding{target_.embed_table(), lanes[lane].anchor, c_.mask_token,
-                                                        c_.hidden, x_.data() + lane * hidden_elements};
-                if (device_lanes)
-                    device_ops::transform(hidden_elements, device_ops::AtResidentAnchor{embedding, device_lanes + lane},
-                                          stream_, "DFlash lane embedding");
-                else
-                    device_ops::transform(hidden_elements, embedding, stream_, "DFlash lane embedding");
-            }
+            for (unsigned lane = 0U; lane < blocks; ++lane)
+                with_embed_block(lanes[lane].anchor, x_.data() + lane * hidden_elements, [&](const auto& embedding) {
+                    if (device_lanes)
+                        device_ops::transform(hidden_elements,
+                                              device_ops::AtResidentAnchor{embedding, device_lanes + lane}, stream_,
+                                              "DFlash lane embedding");
+                    else
+                        device_ops::transform(hidden_elements, embedding, stream_, "DFlash lane embedding");
+                });
         }
         if (const auto* gain = target_.embed_norm())
             device_ops::rms(x_.data(), gain, x_.data(), rows, c_.hidden, target_.embed_eps(), stream_);

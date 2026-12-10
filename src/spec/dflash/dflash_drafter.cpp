@@ -140,8 +140,7 @@ Config Config::from_json_text(std::string_view text) {
     c.eps = f32_or(root, "rms_norm_eps", 1e-6F);
     if (const auto* rope = root.find("rope_parameters"); rope && rope->is_object()) c.rope_theta = f32_or(*rope, "rope_theta", c.rope_theta);
     c.rope_theta = f32_or(root, "rope_theta", c.rope_theta);
-    if (const auto* causal = root.find("is_causal"); causal && causal->is_bool() && causal->as_bool())
-        throw std::invalid_argument("DFlash config: causal block rows are not implemented");
+    if (const auto* causal = root.find("is_causal"); causal && !causal->is_null()) c.causal_block = causal->as_bool();
     if (const auto* act = root.find("hidden_act"); act && act->is_string() && act->as_string() != "silu")
         throw std::invalid_argument("DFlash config: hidden_act " + act->as_string());
     if (const auto* use = root.find("use_sliding_window"); use && use->is_bool() && use->as_bool())
@@ -163,6 +162,14 @@ Config Config::from_json_text(std::string_view text) {
         c.softcap_after_correction = false;  // the published default
     }
     c.embed_scale = f32_or(d, "input_embedding_scale", 1.0F);
+    // Arithmetic this forward does not implement is refused, never ignored: a null or absent key is the default.
+    for (const auto* key : {"attention_value_scale", "projector_type"})
+        for (const auto* object : {&d, &root})
+            if (const auto* value = object->find(key); value && !value->is_null())
+                throw std::invalid_argument(std::string("DFlash config: unsupported ") + key);
+    for (const auto* object : {&d, &root})
+        if (const auto* sink = object->find("attention_sink_bias"); sink && !sink->is_null() && sink->as_bool())
+            throw std::invalid_argument("DFlash config: unsupported attention_sink_bias");
     if (!c.hidden || !c.heads || !c.kv_heads || !c.head_dim || c.heads % c.kv_heads || c.head_dim % 2U || !c.layers ||
         c.block < 2U || c.target_layers.empty() || c.mask_token >= c.vocab || (c.conv_taps && (!c.conv_group || c.hidden % c.conv_group)) ||
         (c.selector_rank && (c.selector_top_k < 1U || c.selector_top_k > 64U)))
@@ -392,6 +399,8 @@ BlockPolicy Drafter::policy(const Config& c) {
     p.fill_token = c.mask_token;
     p.kv = KvSource::own_ring;
     p.ring = c.window;
+    // The row schedule of one pass (the whole block, every pass): a causal attention mask (Config::causal_block)
+    // does not shorten it, so the controller's block shape is unchanged.
     p.mask = BlockMask::bidirectional;
     p.draft_layers = std::min<std::uint32_t>(c.layers, static_cast<std::uint32_t>(max_draft_layers));
     p.target_layer_count = static_cast<std::uint32_t>(std::min(c.target_layers.size(), max_draft_layers));
@@ -560,20 +569,22 @@ void Drafter::draft_impl(std::uint32_t anchor, std::uint32_t k, Draft& out, Path
             for (std::uint32_t item = begin; item < end; ++item) {
                 const std::uint32_t r = item / c.heads, hd = item % c.heads, kh = hd / group;
                 const float* qr = &q[std::size_t{r} * qw + std::size_t{hd} * c.head_dim];
-                const auto visible = attn_core::mask::block_row_range(P, R, r, c.window);
+                const auto visible = c.causal_block ? attn_core::mask::block_causal_row_range(P, R, r, c.window, true)
+                                                    : attn_core::mask::block_row_range(P, R, r, c.window);
                 const std::uint32_t first = visible.begin;
                 const std::uint32_t ctx = P - first, context_offset = first - impl_->first_position;
-                w.resize(std::size_t{ctx} + R);
+                const std::uint32_t own = visible.end - P;  // block rows this row sees (R, or r + 1 when causal)
+                w.resize(std::size_t{ctx} + own);
                 double m = -std::numeric_limits<double>::infinity();
                 for (std::uint32_t j = 0; j < ctx; ++j)
                     m = std::max(m, w[j] = scale * dot(qr, &ck[std::size_t{context_offset + j} * kvw + std::size_t{kh} * c.head_dim], c.head_dim));
-                for (std::uint32_t j = 0; j < R; ++j)
+                for (std::uint32_t j = 0; j < own; ++j)
                     m = std::max(m, w[ctx + j] = scale * dot(qr, &kb[std::size_t{j} * kvw + std::size_t{kh} * c.head_dim], c.head_dim));
                 double sum = 0.0;
                 for (auto& e : w) sum += (e = std::exp(e - m));
                 float* o = &att[std::size_t{r} * qw + std::size_t{hd} * c.head_dim];
                 std::vector<double> acc(c.head_dim, 0.0);
-                for (std::uint32_t j = 0; j < ctx + R; ++j) {
+                for (std::uint32_t j = 0; j < ctx + own; ++j) {
                     const float* vr = j < ctx ? &cv[std::size_t{context_offset + j} * kvw + std::size_t{kh} * c.head_dim]
                                               : &vb[std::size_t{j - ctx} * kvw + std::size_t{kh} * c.head_dim];
                     for (std::uint32_t d = 0; d < c.head_dim; ++d) acc[d] += w[j] * static_cast<double>(vr[d]);

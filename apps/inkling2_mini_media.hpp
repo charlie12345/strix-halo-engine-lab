@@ -59,9 +59,13 @@ inline std::unique_ptr<serve::SerialMediaInput> make_mini_media(std::shared_ptr<
     auto adapter = std::make_unique<VisionAdapter>(
         config, "shard-bytes-" + std::to_string(shard_bytes), identity);
     return std::make_unique<vision::SerialMedia>(std::move(adapter), std::move(spec),
-        [](const vision::EncoderConfig& c, const vision::EncoderWeights& w) -> std::unique_ptr<vision::EncoderBackend> {
+        [identity](const vision::EncoderConfig& c, const vision::EncoderWeights& w) -> std::unique_ptr<vision::EncoderBackend> {
+            (void)identity;  // read by the HIP runner only
 #if defined(__HIPCC__)
-            auto encoder = std::make_unique<vision::Encoder>(c);
+            vision::EncoderOptions vision_tower_options;
+            // axial_v1 projects packed cells: the arithmetic identity states the projector that runs
+            vision_tower_options.packed_cell_projector = identity == VisionIdentity::axial_v1;
+            auto encoder = std::make_unique<vision::Encoder>(c, vision_tower_options);
             encoder->load(w);
             return encoder;
 #elif defined(__CUDACC__)

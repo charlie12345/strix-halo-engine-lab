@@ -446,6 +446,13 @@ void test_arithmetic_identity() {
     same.forms.hilo = same.forms.mlp_pair = same.forms.norm_wave = same.forms.column_fast = true;
     same.mlp_workspace_bytes = 1U << 20U;
     CHECK(Encoder::effective_arithmetic(same) == Encoder::effective_arithmetic(o));
+    // A packed-cell projector without the packed device form runs the host graph: no device projector suffix.
+    EncoderOptions cells = o;
+    cells.packed_cell_projector = true;
+    CHECK(std::strcmp(Encoder::effective_arithmetic(cells), "vision-f16-attn2-v1") == 0);
+    cells.forms.packed_project = true;
+    CHECK(std::strcmp(Encoder::effective_arithmetic(cells),
+                      device ? "vision-f16-attn2-v1-project-device-f64-v1-packed-v1" : "vision-f16-attn2-v1") == 0);
     // Every combination of the options that change bits has its own string (the pointer is interned).
     std::vector<std::string> seen;
     for (const unsigned terms : {1U, 2U})

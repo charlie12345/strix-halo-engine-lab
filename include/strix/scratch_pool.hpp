@@ -12,6 +12,10 @@
 // Sizes are rounded up to a power of two (at least 4 KiB) so requests of different images share capacity. The pool
 // is never destroyed (no device call after the runtime's teardown); trim() frees what is reusable.
 //
+// Bound. The reusable set holds at most kReusableBytes: when a drain makes buffers reusable, the oldest reusable
+// buffers above that are freed (they are drained, so no reader is left). The pool therefore keeps the capacity of the
+// current load and gives back what an earlier, larger one left behind.
+//
 // This header is the device-neutral rule (Device supplies allocate / free / synchronize); the HIP binding and the
 // process pool are in strix/hip_scratch_pool.hpp.
 #include <cstddef>
@@ -22,6 +26,7 @@ namespace strix::scratch {
 
 inline constexpr std::size_t kParkedBuffers = 16;
 inline constexpr std::size_t kParkedBytes = std::size_t{256} << 20U;
+inline constexpr std::size_t kReusableBytes = std::size_t{256} << 20U;
 inline constexpr std::size_t kMinBytes = 4096;
 
 constexpr std::size_t size_class(std::size_t bytes) noexcept {
@@ -77,11 +82,16 @@ public:
         }
         // Buffers parked after the swap were not covered by this wait: they stay parked.
         Device::synchronize();
-        const std::lock_guard lock(mutex_);
-        for (const Buffer& b : waiting) {
-            reusable_bytes_ += b.bytes;
-            reusable_.push_back(b);
+        std::vector<Buffer> out;
+        {
+            const std::lock_guard lock(mutex_);
+            for (const Buffer& b : waiting) {
+                reusable_bytes_ += b.bytes;
+                reusable_.push_back(b);
+            }
+            shed(out);
         }
+        for (const Buffer& b : out) Device::free(b.p);
     }
     // Frees the reusable buffers (parked ones first drain). For a caller that gives the memory back.
     void trim() noexcept {
@@ -124,6 +134,15 @@ private:
         ++stats_.reuses;
         return b.p;
     }
+    // Moves the oldest reusable buffers above kReusableBytes to `out` (the caller frees them). Mutex held.
+    void shed(std::vector<Buffer>& out) {
+        std::size_t n = 0;
+        while (n < reusable_.size() && reusable_bytes_ > kReusableBytes) reusable_bytes_ -= reusable_[n++].bytes;
+        if (n == 0) return;
+        out.assign(reusable_.begin(), reusable_.begin() + static_cast<std::ptrdiff_t>(n));
+        reusable_.erase(reusable_.begin(), reusable_.begin() + static_cast<std::ptrdiff_t>(n));
+        stats_.frees += n;
+    }
     void* allocate(std::size_t want) {
         void* p = Device::allocate(want);
         if (p == nullptr) {
@@ -138,7 +157,12 @@ private:
                 }
                 parked_.clear();
                 parked_bytes_ = 0;
-                if (void* q = take(want)) return q;
+                if (void* q = take(want)) {
+                    std::vector<Buffer> out;
+                    shed(out);
+                    for (const Buffer& b : out) Device::free(b.p);
+                    return q;
+                }
             }
             // Then give the device back what the pool holds reusable, and try once more.
             for (const Buffer& b : reusable_) Device::free(b.p);

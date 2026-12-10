@@ -115,6 +115,27 @@ void byte_budget_and_fit() {
     require(Counting::live_bytes == 0, "trim returns every buffer");
 }
 
+// The reusable set is capped: a drain frees the oldest reusable buffers above kReusableBytes, the newest stay.
+void reusable_is_capped() {
+    Counting::reset();
+    TestPool pool;
+    constexpr std::size_t each = std::size_t{64} << 20U;
+    std::vector<void*> held;
+    for (unsigned i = 0; i < 6; ++i) held.push_back(pool.acquire(each));
+    for (void* p : held) pool.release(p);
+    require(Counting::frees == 0 && pool.stats().parked == 6, "release parks, nothing is freed");
+    pool.drain();
+    const Stats s = pool.stats();
+    require(s.reusable_bytes == kReusableBytes && s.reusable == 4 && Counting::frees == 2 && s.frees == 2,
+            "a drain frees the reusable buffers above the cap");
+    require(Counting::live_bytes == kReusableBytes, "the device holds the cap, not the high-water mark");
+    void* again = pool.acquire(each);
+    require(again == held[2] && Counting::allocations == 6, "the oldest went back: the kept buffers serve the next request");
+    pool.release(again);
+    pool.trim();
+    require(Counting::live_bytes == 0, "trim returns every buffer");
+}
+
 void out_of_room() {
     Counting::reset();
     TestPool pool;
@@ -182,6 +203,7 @@ int main() {
         parked_is_not_reused();
         steady_state_is_amortised();
         byte_budget_and_fit();
+        reusable_is_capped();
         out_of_room();
         out_of_room_drains_parked();
         threads();

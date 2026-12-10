@@ -39,9 +39,13 @@ const char* Encoder::effective_arithmetic(const EncoderOptions& o) {
         }
         return table;
     }();
+    // The projector suffix states the device chain (FP64 activation kernel). A packed-cell projector runs that chain
+    // only with forms.packed_project; without it merge_project() is the host graph, the rows are those of
+    // STRIX_VISION_PROJECT_DEVICE=0 and the string says so.
     const bool device = project_device();
+    const bool chain = device && (!o.packed_cell_projector || o.forms.packed_project);
     const unsigned index = (o.attention_terms == 2U ? 1U : 0U) | (o.split_activations ? 2U : 0U) | (o.forms.key_range ? 4U : 0U) |
-                           (device ? 8U : 0U) | (device && o.forms.packed_project ? 16U : 0U);
+                           (chain ? 8U : 0U) | (device && o.forms.packed_project ? 16U : 0U);
     return names[index].c_str();
 }
 

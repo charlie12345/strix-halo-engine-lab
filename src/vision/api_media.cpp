@@ -124,25 +124,33 @@ serve::ApiMediaSpan ApiMediaBridge::encode(const serve::media::MediaItem& item, 
         if (k.layout.role.size() > budget) over_budget(k.layout.role.size());
         span.preprocess_ms = ms_since(t0);
         lock.lock();  // the device stage and the bridge state: one request at a time
-        if (!started_) {
-            try {
-                if (options_.on_first_encode) options_.on_first_encode();
-            } catch (...) {
-                if (options_.on_first_encode_failure) options_.on_first_encode_failure();
-                throw;
+        // Another request with the same image may have encoded it while this one was in the unlocked host stage: its
+        // lease serves this request too (encode_cached() asks the cache, but a bridge without a cache has only this).
+        lease = interner_.find(digest);
+        if (lease) {
+            span.cache_hit = true;
+            bump(&Stats::lease_hits);
+        } else {
+            if (!started_) {
+                try {
+                    if (options_.on_first_encode) options_.on_first_encode();
+                } catch (...) {
+                    if (options_.on_first_encode_failure) options_.on_first_encode_failure();
+                    throw;
+                }
+                started_ = true;
             }
-            started_ = true;
+            const auto t1 = Clock::now();
+            auto encoded = encode_cached(adapter_, backend_, weights_, cache_, digest, grid);
+            span.encode_ms = ms_since(t1);
+            if (!encoded.rows || encoded.rows->width != options_.lm_width)
+                throw std::runtime_error("vision media bridge: the adapter's rows do not have the LM width");
+            lease = interner_.intern(span_embed_rows(k.layout, *encoded.rows, digest, options_.axes));
+            span.cache_hit = encoded.hit;
+            bump(encoded.hit ? &Stats::cache_hits : &Stats::encodes);
         }
-        const auto t1 = Clock::now();
-        auto encoded = encode_cached(adapter_, backend_, weights_, cache_, digest, grid);
-        span.encode_ms = ms_since(t1);
-        if (!encoded.rows || encoded.rows->width != options_.lm_width)
-            throw std::runtime_error("vision media bridge: the adapter's rows do not have the LM width");
-        lease = interner_.intern(span_embed_rows(k.layout, *encoded.rows, digest, options_.axes));
-        span.cache_hit = encoded.hit;
         span.grid_h = k.grid_h;
         span.grid_w = k.grid_w;
-        bump(encoded.hit ? &Stats::cache_hits : &Stats::encodes);
         if (known_.size() >= kKnownCap) known_.clear();
         known_[digest] = std::move(k);
     }

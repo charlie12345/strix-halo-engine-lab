@@ -59,10 +59,15 @@ CachedEncode encode_cached(VisionAdapter&, EncoderBackend&, const EncoderWeights
                            const PatchGrid&);
 
 // Start-time preparation of a loaded backend, so the first image pays only its own encode: the adapter's projector
-// linears are built now (prepare_linear), the workspace is sized for the largest admitted input (reserve) and, with
-// warm_up, one grey image goes through adapter.patches -> encode -> project (kernel first use; nothing is cached).
+// linears are built now (prepare_linear), the workspace is sized for the adapter's largest input up to
+// kPrepareEncoderRows (reserve) and, with warm_up, one grey image goes through adapter.patches -> encode -> project
+// (kernel first use; nothing is cached).
 // This reserves tower workspace only. Pinned staging and projector scratch grow with demand; other geometries
 // can still clear the workspace. Warm-up does not establish allocation-free or first-use-free largest requests.
+// kPrepareEncoderRows: tower rows of the start-time reservation (16384 = 4096 merged rows at a 2x2 merge). The
+// processor maximum of a family can be several times that and would hold its whole workspace from start on a
+// unified-memory device; an image above this floor is still admitted and the runner grows for it on demand.
+inline constexpr unsigned kPrepareEncoderRows = 16384;
 struct PrepareReport {
     std::size_t linears = 0;
     unsigned reserved_rows = 0, warmup_rows = 0;

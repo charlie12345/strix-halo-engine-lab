@@ -209,7 +209,9 @@ int gate(int argc, char** argv) {
     std::string why;
 #if defined(STRIX_QWEN_VISION_HIP)
     if (!vis::hip_supported(config, &why)) throw std::runtime_error("gate: the HIP tower does not take this shape: " + why);
-    vis::Encoder device(config);
+    vis::EncoderOptions vision_tower_options;
+    vision_tower_options.packed_cell_projector = true;  // the Qwen merger: the arithmetic identity states the projector that runs
+    vis::Encoder device(config, vision_tower_options);
     const char* backend = "hip";
 #else
     if (!vis::cuda_supported(config, &why)) throw std::runtime_error("gate: the CUDA tower does not take this shape: " + why);

@@ -75,13 +75,24 @@ struct ImagePromptPlan {
 // token. Text-only keys never meet an image key; two prompts share a cached prefix only with the same images at the
 // same positions. An empty plan returns the tokens unchanged.
 [[nodiscard]] inline std::uint64_t image_plan_digest(const ImagePromptPlan& plan) noexcept {
+    // One step per 64-bit word (xor, rotate, odd multiply: a bijection of the state, so two plans that differ in one
+    // word never meet), and the BF16 rows go in four samples per word: one step per four samples, where a byte-wise
+    // hash took eight steps per sample on every image request. The key is process state, never stored.
     std::uint64_t h = 14695981039346656037ULL;
     const auto mix = [&h](std::uint64_t v) {
-        for (unsigned i = 0; i < 8U; ++i) { h ^= (v >> (8U * i)) & 0xffU; h *= 1099511628211ULL; }
+        h ^= v;
+        h = (h << 27U) | (h >> 37U);
+        h *= 0x9e3779b97f4a7c15ULL;
     };
     mix(plan.width); mix(plan.token); mix(static_cast<std::uint64_t>(plan.delta)); mix(plan.spans.size());
     for (const auto& s : plan.spans) { mix(s.first); mix(s.count); mix(s.row); }
-    for (const auto v : plan.rows) mix(v);
+    mix(plan.rows.size());
+    const std::uint16_t* const r = plan.rows.data();
+    const std::size_t n = plan.rows.size();
+    std::size_t i = 0;
+    for (; i + 4U <= n; i += 4U)
+        mix(std::uint64_t{r[i]} | (std::uint64_t{r[i + 1U]} << 16U) | (std::uint64_t{r[i + 2U]} << 32U) | (std::uint64_t{r[i + 3U]} << 48U));
+    for (; i < n; ++i) mix(r[i]);
     const auto k = std::min<std::uint64_t>(plan.native_from(), plan.positions.size());
     for (std::uint64_t p = 0; p < k; ++p) for (const auto v : plan.positions[p]) mix(static_cast<std::uint64_t>(v));
     return h;

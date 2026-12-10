@@ -16,6 +16,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 
 namespace strix::vision {
@@ -33,10 +34,24 @@ void parallel_for(std::size_t n, std::size_t work_per_item, const std::function<
         fn(0, n);
         return;
     }
-    std::vector<std::thread> pool;
-    pool.reserve(workers);
-    for (std::size_t t = 0; t < workers; ++t) pool.emplace_back([&, t] { fn(n * t / workers, n * (t + 1U) / workers); });
-    for (auto& th : pool) th.join();
+    // The started threads are joined on every way out, so a thread that cannot start (std::system_error) never
+    // destroys a joinable thread (std::terminate); the ranges it and the later ones would have run, run here.
+    struct Joined {
+        std::vector<std::thread> threads;
+        ~Joined() {
+            for (auto& th : threads)
+                if (th.joinable()) th.join();
+        }
+    } pool;
+    pool.threads.reserve(workers);
+    std::size_t started = 0;
+    try {
+        for (; started < workers; ++started)
+            pool.threads.emplace_back([&fn, n, workers, t = started] { fn(n * t / workers, n * (t + 1U) / workers); });
+    } catch (const std::system_error&) {
+        fn(n * started / workers, n);  // disjoint from the started ranges: the split cannot change a value
+    }
+    for (auto& th : pool.threads) th.join();
 }
 
 void check(const Tensor& t, std::size_t rows, std::size_t cols, const char* name, bool required = true) {

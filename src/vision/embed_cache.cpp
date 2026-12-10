@@ -3,6 +3,7 @@
 
 #include "strix/vision/image.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <stdexcept>
@@ -109,7 +110,9 @@ PrepareReport prepare_backend(VisionAdapter& adapter, EncoderBackend& backend, c
         backend.prepare_linear(w, b);
         ++r.linears;
     }
-    r.reserved_rows = adapter.max_encoder_rows();
+    // The start-time workspace is sized for a serving image, not for the processor maximum: a larger admitted image
+    // still runs, the runner grows its workspace for it (EncoderBackend::reserve is a floor, never a limit).
+    r.reserved_rows = std::min(adapter.max_encoder_rows(), kPrepareEncoderRows);
     if (r.reserved_rows) backend.reserve(r.reserved_rows, 1U);
     r.prepare_ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
     if (!warm_up) return r;

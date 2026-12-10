@@ -58,7 +58,9 @@ it inside the adapter.
 The cache key ends with `EncoderBackend::arithmetic()`. For the HIP runner that string states every option that
 changes its rows (`Encoder::effective_arithmetic(const EncoderOptions&)`): the attention terms, split activations
 (`-split-v1`), the key order (`-keys-v1`), the device projector (`-project-device-f64-v1`) and the packed-cell
-device projector (`-packed-v1`). Two runners built with options that give other bits never share a key; the strings
+device projector (`-packed-v1`). The device projector suffix is present only when the device chain runs: a family
+with a packed-cell projector sets `EncoderOptions::packed_cell_projector`, and without `-packed-v1` its string is the
+one of the host projector graph. Two runners built with options that give other bits never share a key; the strings
 of the option sets without split activations are the ones recorded before.
 
 ### Forms of the HIP runner

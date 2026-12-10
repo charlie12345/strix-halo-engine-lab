@@ -9,6 +9,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <system_error>
 #include <thread>
 
 namespace strix::vision {
@@ -173,11 +174,23 @@ void parallel_for(std::size_t count, unsigned max_threads, const std::function<v
             }
         }
     };
-    std::vector<std::thread> pool;
-    pool.reserve(threads - 1);
-    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
+    // The started threads are joined on every way out: a thread that cannot start (std::system_error) leaves the
+    // work to this thread and the ones that did start, it never destroys a joinable thread (std::terminate).
+    struct Joined {
+        std::vector<std::thread> threads;
+        ~Joined() {
+            for (auto& t : threads)
+                if (t.joinable()) t.join();
+        }
+    } pool;
+    pool.threads.reserve(threads - 1);
+    try {
+        for (unsigned t = 1; t < threads; ++t) pool.threads.emplace_back(work);
+    } catch (const std::system_error&) {
+        // fewer host threads than asked: the items are claimed from `next`, so the result is the same
+    }
     work();
-    for (auto& t : pool) t.join();
+    for (auto& t : pool.threads) t.join();
     if (error) std::rethrow_exception(error);
 }
 

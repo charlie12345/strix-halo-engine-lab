@@ -264,6 +264,10 @@ struct EncoderOptions {
     std::size_t mlp_workspace_bytes = 160U << 20U;    // cap of the chunked MLP buffers (2304 rows split, 4352 single)
     void* stream = nullptr;                           // hipStream_t; null = default stream
     EncoderForms forms = EncoderForms::from_env();
+    // The family's merge projector is MergeProjector::Layout::packed_cells. Identity only (no kernel reads it): without
+    // forms.packed_project that layout runs the host graph, so effective_arithmetic() leaves the device projector
+    // suffix out. A family with the raster projector keeps false.
+    bool packed_cell_projector = false;
 };
 // Device bytes of one tower, exact for the runner: what a family reports to its memory budget before admission.
 struct EncoderPlan {
@@ -311,7 +315,8 @@ public:
     // EncoderForms::from_env().packed_project: what a packed-cell adapter's device_resident_hidden() returns.
     static bool project_packed_device();
     // Identity of everything that changes the rows this runner produces: the attention terms (1 or 2), split
-    // activations ("-split-v1"), the key order ("-keys-v1"), the projector placement ("-project-device-f64-v1") and the
+    // activations ("-split-v1"), the key order ("-keys-v1"), the projector placement ("-project-device-f64-v1", only
+    // when the device chain runs: not for a packed-cell projector on the host graph) and the
     // packed-cell device projector ("-packed-v1"). Two option sets with other bits never share a string, so they
     // never share an EmbedCache key. The strings of the incumbent option sets without split activations are
     // unchanged. The pointer stays valid for the process. Also available in host-only builds.

@@ -60,17 +60,27 @@ inline bool terminal_cone_enabled() noexcept {
 
 // The QSA prefill launcher groups the rows of ONE launch greedily from the launch's first row: 256-row input
 // launches while at least 256 rows are left, then 128, then the 64/32/16/8-row forms on the remainder. Two
-// launches therefore run every row in the same form as the single launch only when the first launch ends on the
-// coarsest group boundary: the single launch still had a whole coarsest group left at each earlier boundary, and
-// the second launch starts with exactly the rows the single launch had left there. This is that boundary (a
+// launches therefore keep the single launch's LADDER grouping only when the first launch ends on the coarsest
+// group boundary: the single launch still had a whole coarsest group left at each earlier boundary, and the
+// second launch starts with exactly the rows the single launch had left there. This is that boundary (a
 // multiple of the 32-row grid of the FP16 input and output groups).
+//
+// The grid does NOT keep every row in the single launch's kernel form. The tiled input and output projections
+// admit a launch by its own row count (q8_rows::tiled::min_rows, 512 by default, src/hip_dense_f16_tiled.hpp):
+// a full tail of fewer than 512 rows leaves the tiled form the unsplit step ran those rows in and takes the
+// 256/128-row input launches and the 64/32-row output groups instead, and these are the rows whose output
+// becomes logits. The output launch also chunks on a 4 GiB input span, so at T8192 the split and unsplit steps
+// can sit on different sides of that test. Identity for those rows rests on the incumbent routing contract
+// ("a call runs either form, the bits are the same"), the one short prompts already rely on, not on this grid.
+// The device receipt therefore has to cover full tails < 512 and >= 512 rows and one T8192 case.
 inline constexpr std::uint32_t kTerminalConeGridRows = 256U;
 
 // Returns the row at which to split the terminal-layer QSA step into [0, split) cache_only + [split, rows) full,
 // or 0 for no split. The split is cone_first rounded DOWN to the launch grid, so the cache-only prefix never
-// reaches a row the cone reads and neither launch changes which kernel form a row takes (a split off the grid
-// would move rows into remainder forms). The full tail keeps QSA prefill row admission: rows a multiple of 8 and
-// at least min_chunk_rows of them. grid_rows must be a non-zero multiple of 32.
+// reaches a row the cone reads and neither launch moves a row into a different ladder remainder form (a split
+// off the grid would). A full tail under the tiled row floor still changes from the tiled form to the ladder
+// form (see kTerminalConeGridRows). The full tail keeps QSA prefill row admission: rows a multiple of 8 and at
+// least min_chunk_rows of them. grid_rows must be a non-zero multiple of 32.
 [[nodiscard]] constexpr std::uint32_t terminal_cone_split_row(std::uint32_t rows,
                                                               std::uint32_t cone_first,
                                                               std::uint32_t grid_rows = kTerminalConeGridRows,

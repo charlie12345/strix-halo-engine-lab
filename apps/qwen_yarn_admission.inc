@@ -265,13 +265,14 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_PREFILL_MOE_MERGE_VEC", YarnEnvironmentClass::off_switch, "0|1"},
     YarnEnvironmentRule{"STRIX_QPF2K_WMMA_PIN", YarnEnvironmentClass::off_switch, "0|1"},
     YarnEnvironmentRule{"STRIX_QPF2K_HC_UPCOPY", YarnEnvironmentClass::off_switch, "0|1"},
-    // Residency-cached HC down/up weight packs and coalesced vec8 recompute loads: exact, no rotary work.
+    // Residency-cached HC down/up weight packs: exact, no rotary work.
     YarnEnvironmentRule{"STRIX_QPF2K_HC_WEIGHT_CACHE", YarnEnvironmentClass::off_switch, "0|1"},
     // The cache's declared byte budget: an admission figure only.
     YarnEnvironmentRule{"STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES", YarnEnvironmentClass::nonrotary, ""},
-    YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_VEC8", YarnEnvironmentClass::off_switch, "0|1"},
-    // GDN output/core16 tiled prefix: exact, no rotary work.
-    YarnEnvironmentRule{"STRIX_QPF2K_GDN_OUT_TILED_PREFIX", YarnEnvironmentClass::off_switch, "0|1"},
+    // Opt-in (code default OFF, "1" requests) until a device receipt: coalesced vec8 HC recompute loads and the GDN
+    // output/core16 tiled prefix. Load width and launch routing only, no rotary site.
+    YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_VEC8", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_QPF2K_GDN_OUT_TILED_PREFIX", YarnEnvironmentClass::nonrotary, "0|1"},
     // Scratch placement only (setup reservation vs first-use allocation); the copied bytes are the same.
     YarnEnvironmentRule{"STRIX_QPF2K_HC_UPCOPY_SETUP", YarnEnvironmentClass::off_switch, "0|1"},
     // HC_LOW32=1 keeps the FP32 low tail store an out16 projection skips by default (no reader; same bits either way);

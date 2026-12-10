@@ -27,7 +27,8 @@ static_assert(qco::input_skip_mask(false, true) == 0U);
 static_assert(qco::input_skip_mask(false, false) == 0U);
 
 // Terminal-layer QSA cone split: cone_first rounded down to the launch grid (256 rows, a multiple of the 32-row
-// grid), so neither launch moves a row into another kernel form; the full tail keeps row admission.
+// grid), so neither launch moves a row into another ladder remainder form; the full tail keeps row admission. A
+// full tail under the 512-row tiled floor still leaves the tiled form (kTerminalConeGridRows), e.g. 8192 - 7936.
 static_assert(qco::kTerminalConeGridRows % 32U == 0U);
 static_assert(qco::terminal_cone_split_row(8192U, 8064U) == 7936U);
 static_assert(qco::terminal_cone_split_row(16384U, 16256U) == 16128U);

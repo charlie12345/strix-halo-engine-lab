@@ -1052,10 +1052,12 @@ inline bool tiled_prefix_enabled() {
     static const bool on = strix::envcfg::flag("STRIX_QPF2K_GDN_TILED_PREFIX", true);
     return on;
 }
-// STRIX_QPF2K_GDN_OUT_TILED_PREFIX=0 disables the tiled prefix for GDN output projection and core16
-// independently (STRIX_QPF2K_GDN_TILED_PREFIX=0 disables both input and output tiled prefixes).
+// STRIX_QPF2K_GDN_OUT_TILED_PREFIX=1 requests the tiled prefix for the GDN output projection and core16 (default
+// OFF: calls off the 32-row grid keep every output row in its ladder launch). It stays opt-in until a same-build
+// device receipt shows it bit-identical to the ladder and an ABAB shows a win. STRIX_QPF2K_GDN_TILED_PREFIX=0
+// disables both the input and the output tiled prefix.
 inline bool tiled_out_prefix_enabled() {
-    static const bool on = strix::envcfg::flag("STRIX_QPF2K_GDN_OUT_TILED_PREFIX", true);
+    static const bool on = strix::envcfg::flag("STRIX_QPF2K_GDN_OUT_TILED_PREFIX", false);
     return tiled_prefix_enabled() && on;
 }
 struct GdnOutputTiledSite {

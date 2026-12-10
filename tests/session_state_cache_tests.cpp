@@ -560,7 +560,7 @@ int main() {
             set(saved ? saved->c_str() : nullptr);
         }
         for (const char* key : {"STRIX_QPF2K_T16K", "STRIX_QPF2K_INDEX_BATCH", "STRIX_EAGER_CODE_LOAD", "HIP_ENABLE_DEFERRED_LOADING", "STRIX_QPF2K_EARLY_SETUP", "STRIX_QPF2K_HC_LOWBAND", "STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT",
-                "STRIX_QPF2K_HC_WEIGHT_CACHE", "STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES", "STRIX_QPF2K_HC_OUT16_VEC8", "STRIX_QPF2K_GDN_OUT_TILED_PREFIX"}) {
+                "STRIX_QPF2K_HC_WEIGHT_CACHE", "STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES"}) {
             EnvGuard restore_startup_env(key);
             const char* old = std::getenv(key);
             const std::optional<std::string> saved = old ? std::optional<std::string>{old} : std::nullopt;
@@ -579,7 +579,8 @@ int main() {
             set(saved ? saved->c_str() : nullptr);
         }
         // Opt-in schedules without a state-digest receipt stay in the identity when requested; unset and OFF do not move it.
-        for (const char* key : {"STRIX_QSA_FINAL_CONE", "STRIX_QSA_CACHE_ONLY_SKIP_Q", "STRIX_QPF2K_T16K_SINGLE_PASS"}) {
+        for (const char* key : {"STRIX_QSA_FINAL_CONE", "STRIX_QSA_CACHE_ONLY_SKIP_Q", "STRIX_QPF2K_T16K_SINGLE_PASS",
+                "STRIX_QPF2K_HC_OUT16_VEC8", "STRIX_QPF2K_GDN_OUT_TILED_PREFIX"}) {
             EnvGuard restore_opt_in_env(key);
             const char* old = std::getenv(key);
             const std::optional<std::string> saved = old ? std::optional<std::string>{old} : std::nullopt;

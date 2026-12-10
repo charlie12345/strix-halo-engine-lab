@@ -12,17 +12,18 @@ bool qpf2k_hc_out16() {
     return strix::prefill_option_enabled(strix::PrefillOption::hc_output_wmma) && qpf2k_hc_mask() != 0U;
 }
 
-// STRIX_QPF2K_HC_OUT16_VEC8 (default on; =0, the baseline, STRIX_QPF2K_DEFAULTS=0 or a GSQ owner restore scalar
-// 2-byte recompute stream loads): coalesced 16-byte (8 x BF16) uint4 loads staged through the dead bs[0] LDS buffer.
-// Bit-identical to the scalar loads (same uint16_t bits, same pinned FP32 multiply order).
+// STRIX_QPF2K_HC_OUT16_VEC8 (default OFF, opt-in with =1; the baseline, STRIX_QPF2K_DEFAULTS=0 and a GSQ owner keep
+// the scalar 2-byte recompute stream loads whatever it says): coalesced 16-byte (8 x BF16) uint4 loads staged through
+// the dead bs[0] LDS buffer. Written to be bit-identical to the scalar loads (same uint16_t bits, same pinned FP32
+// multiply order); it stays opt-in until a same-build device receipt shows that identity and an ABAB shows a win.
 bool qpf2k_hc_out16_vec8() {
-    static const bool on = strix::envcfg::flag("STRIX_QPF2K_HC_OUT16_VEC8", true);
+    static const bool on = strix::envcfg::flag("STRIX_QPF2K_HC_OUT16_VEC8", false);
     return on && strix::qpf2k::long_context_item_enabled("STRIX_QPF2K_HC_OUT16_VEC8");
 }
 
 template <typename Storage, bool Recompute = false, class G = HcwGeometry>
 __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows, const unsigned char* __restrict__ up,
-    const _Float16* __restrict__ low16, unsigned hidden, [[maybe_unused]] bool vec8_recompute = true) {
+    const _Float16* __restrict__ low16, unsigned hidden, [[maybe_unused]] bool vec8_recompute = false) {
     using H = HcwShape<G>;
     constexpr unsigned Pitch = G::stage_pitch, Band = 16U;
     __shared__ __align__(16) _Float16 bs[2][128U * Pitch];

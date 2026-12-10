@@ -80,6 +80,7 @@ Options parse_options(
                     if (argv[i-1]==std::string_view("--generate")) generate=std::strtoull(arg.c_str(),nullptr,10);
                     else if (argv[i-1]==std::string_view("--prompt-ids")) prompt_ids_path=arg;
                 } else if ((sample_flag && eq==std::string::npos) || arg=="--generate" || arg=="--context" || arg=="--prefill-moe-route-bf16" ||
+                           arg=="--dflash" || arg=="--dflash-rot-lut" || arg=="--dflash-tap" || arg=="--dflash-head" ||
                            strix::session::speculation_neutral_value_option(arg) ||
                            strix::onfly_i4::weight_format_value_option(arg) || strix::rot_lut_manifest::value_option(arg)) {
                     value_next=true;
@@ -91,6 +92,7 @@ Options parse_options(
                     leading=false;
                     http_serve |= arg=="--http-serve";
                     plain &= sample_flag || draft_policy_flag || arg.starts_with("--context=") || arg=="--unqualified-context" ||
+                        arg=="--dflash-speculate" ||
                         strix::session::speculation_neutral_inline_option(arg) || strix::onfly_i4::weight_format_inline_option(arg) ||
                         strix::rot_lut_manifest::inline_option(arg) ||
                         arg=="--print-effective-config" || arg=="--mtp-bundle" || arg.starts_with("--mtp-bundle=");
@@ -388,6 +390,13 @@ Options parse_options(
             if (!options.dflash_tap.empty() || (value != "stream0" && value != "mean" && value != "block-input"))
                 throw std::invalid_argument("duplicate --dflash-tap, or a value that is not stream0, mean or block-input");
             options.dflash_tap = argv[++index];
+            continue;
+        }
+        if (argument == "--dflash-head") {
+            const std::string_view value = index + 1 < argc ? std::string_view(argv[index + 1]) : std::string_view();
+            if (!options.dflash_head.empty() || (value != "auto" && value != "stored"))
+                throw std::invalid_argument("duplicate --dflash-head, or a value that is not auto or stored");
+            options.dflash_head = argv[++index];
             continue;
         }
         if (argument == "--dflash-rot-lut") {

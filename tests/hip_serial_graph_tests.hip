@@ -1,3 +1,4 @@
+#include "strix/serial_graph_split.hpp"
 #include "strix/hip_serial_graph.hpp"
 #include "strix/hip_runtime_allocator.hpp"
 #include "strix/model_tensor_index.hpp"
@@ -194,7 +195,11 @@ void run(){
     // as its eager fallback, the captured PLE step gathers through the hot row cache with the n-gram history
     // resident on the device, and (STRIX_PLE_L0_OVERLAP=1) the gather is an event fork/join inside the graph.
     const bool device_ple=strix::ple_device_mode_enabled();
-    auto eager=std::make_shared<Owner>(m,weights,false),captured=std::make_shared<Owner>(m,weights,true,device_ple);
+    // STRIX_SERIAL_GRAPH_HOST_PREFIX=1 (without STRIX_PLE_DEVICE): the same comparison as a host-prefix split.
+    // The graph owner carries the host lookup, the steps up to and including the PLE step run eagerly at
+    // every token and the graph holds the steps after it (strix/serial_graph_split.hpp).
+    const bool host_prefix=!device_ple&&strix::serial_graph::host_prefix_enabled();
+    auto eager=std::make_shared<Owner>(m,weights,false),captured=std::make_shared<Owner>(m,weights,true,device_ple||host_prefix);
     auto eager_catalog=std::make_shared<strix::HipLauncherCatalog>(m);
     strix::HipLauncherCatalogConfig config;config.enable_device_graph_inputs=true;auto graph_catalog=std::make_shared<strix::HipLauncherCatalog>(m,config);
     strix::ExecutionLauncherRegistry eager_registry;eager_catalog->register_for_compiled_execution(eager->compiled,eager_registry);
@@ -223,7 +228,7 @@ void run(){
         "declared model view exceeding native allocation cannot capture");
     weights->binding.tensors[scalar_index].address=original_scalar_address;
     expect((graph_catalog->ple_device_gather()!=nullptr)==device_ple,"the catalog owns a device PLE gather exactly in device PLE mode");
-    if(!device_ple){
+    if(!device_ple&&!host_prefix){
         auto fallback=std::make_shared<Owner>(m,weights,true,true);
         rejects([&]{strix::HipSerialGraph denied(fallback->compiled,graph_catalog,fallback,memory);},
             "a host PLE lookup without device PLE mode stays refused");
@@ -332,8 +337,15 @@ void run(){
     check(hipMemcpy(weights->allocations[output_index],&nan,4,hipMemcpyHostToDevice),"nonfinite actual model weight negative control");
     rejects([&]{(void)graph.execute(gs,2);},"native nonfinite logits must fail graph execution");
     expect(graph.failed()&&gs.health==strix::SerialSessionHealth::poisoned&&gs.next_position==next&&gs.committed_tokens==tokens.size(),"failed native graph poisons without committing token metadata");
-    expect(captured->host_state()==host,"failed native graph cannot publish host ngram/position history");
+    if(host_prefix){
+        // The eager PLE step of the prefix publishes its n-gram history as the eager route does; the position
+        // is published by the replay owner only after the graph completed.
+        const auto where=strix::resolve_session_state(captured->layout,captured->state,strix::SessionStateComponent::position_history);
+        std::uint64_t recorded=UINT64_MAX;std::memcpy(&recorded,reinterpret_cast<const void*>(where.address),8);
+        expect(recorded+1U==next,"failed host-prefix graph cannot publish the host position");
+    }else expect(captured->host_state()==host,"failed native graph cannot publish host ngram/position history");
     rejects([&]{(void)graph.execute(gs,2);},"poisoned graph cannot replay");expect(graph.drain(),"completed failed graph retains quiescence proof");
+    if(host_prefix)std::cout<<"host-prefix split: eager steps through the PLE step, captured remainder.\n";
     std::cout<<"Actual complete synthetic serial graph/eager native comparison passed; no model qualification.\n";
 }
 }

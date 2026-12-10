@@ -112,4 +112,37 @@ struct Plan {
     return out;
 }
 
+// When the device copies of a pack are made, relative to the residency of the model they are bound to
+// (strix/hip_rot_lut_manifest_binding.hpp states why the order matters). Same copies and bits either way.
+enum class UploadOrder : std::uint8_t { before_model, after_model };
+[[nodiscard]] constexpr std::string_view upload_order_name(UploadOrder order) noexcept {
+    return order == UploadOrder::before_model ? "before_model" : "after_model";
+}
+// What the decision reads. The memory facts are optional observations (absent: not observed on this host).
+struct UploadFacts {
+    bool early_requested = true;             // STRIX_ROT_LUT_UPLOAD_EARLY (default on)
+    std::uint64_t pack_device_bytes = 0;     // BindingPlan::device_bytes
+    std::uint64_t model_backing_bytes = 0;   // what the model residency will register or copy after the pack
+    std::optional<std::uint64_t> host_available, device_limit, device_used;
+};
+struct UploadDecision {
+    UploadOrder order = UploadOrder::after_model;
+    std::string_view reason;
+};
+// before_model only when the pack and the model backing that follows it both fit every observed headroom: an early
+// upload must never take the memory the model registration needs. Otherwise the pack is made after the model, where
+// the owner's own admission check decides (and refuses a pack that does not fit).
+[[nodiscard]] constexpr UploadDecision upload_order(const UploadFacts& f) noexcept {
+    if (!f.early_requested) return {UploadOrder::after_model, "switch off"};
+    if (f.pack_device_bytes == 0U) return {UploadOrder::after_model, "no device bytes"};
+    if (f.model_backing_bytes > UINT64_MAX - f.pack_device_bytes) return {UploadOrder::after_model, "size overflow"};
+    const std::uint64_t both = f.pack_device_bytes + f.model_backing_bytes;
+    if (f.host_available && both > *f.host_available)
+        return {UploadOrder::after_model, "pack and model exceed the observed available memory"};
+    if (f.device_limit && f.device_used &&
+        (*f.device_used > *f.device_limit || both > *f.device_limit - *f.device_used))
+        return {UploadOrder::after_model, "pack and model exceed the observed device headroom"};
+    return {UploadOrder::before_model, "fits before the model"};
+}
+
 }  // namespace strix::rot_lut_manifest

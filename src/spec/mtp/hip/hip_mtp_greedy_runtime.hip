@@ -528,7 +528,11 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
                     require(b.tokens[r]<i.mtp->resources().model().vocab_size,"block proposal id is outside the vocabulary");
                 i.candidates.assign(b.tokens.begin(),b.tokens.begin()+static_cast<std::ptrdiff_t>(n));
                 i.ngram_acceptance.assign(b.acceptance.begin(),b.acceptance.begin()+static_cast<std::ptrdiff_t>(n));
-                for(auto& p:i.ngram_acceptance) p=std::clamp(p,0.0,1.0);
+                i.probabilities.resize(n);
+                for(std::size_t r=0;r<n;++r) {
+                    i.ngram_acceptance[r]=std::clamp(i.ngram_acceptance[r],0.0,1.0);
+                    i.probabilities[r]=static_cast<float>(i.ngram_acceptance[r]);
+                }
                 i.ds.block_first=i.ds.history_first=i.ds.copy_first=true;
             }
         }

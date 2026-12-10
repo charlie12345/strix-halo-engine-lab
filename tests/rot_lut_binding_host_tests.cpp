@@ -1,6 +1,7 @@
 // rot-lut pack binding (strix/weight/rot_lut_binding.hpp, strix/rot_lut_manifest_plan.hpp): tier admission, the
 // entry-to-matrix plan (plain matrices, banks, routed groups and every refusal), the receipt, the manifest plan of a
-// GGUF family on packs written here (the Qwen sites of strix/qwen_rot_lut.hpp) and the switch spellings.
+// GGUF family on packs written here (the Qwen sites of strix/qwen_rot_lut.hpp), the switch spellings and the order
+// of the pack upload relative to the model residency.
 #include "strix/qwen_rot_lut.hpp"
 #include "strix/rot_lut_manifest_plan.hpp"
 #include "strix/weight/pack_source.hpp"
@@ -416,6 +417,63 @@ void test_manifest_plan(const std::string& dir) {
 
 }  // namespace
 
+// The order of the pack upload relative to the model residency (rot_lut_manifest::upload_order): before the model
+// only when the pack and the model backing both fit every observed headroom; otherwise after it, where the owner's
+// own admission check decides.
+void test_upload_order() {
+    using man::UploadFacts;
+    using man::UploadOrder;
+    constexpr std::uint64_t gib = 1ULL << 30U;
+    const auto facts = [&](std::uint64_t pack, std::uint64_t model) {
+        UploadFacts f;
+        f.pack_device_bytes = pack;
+        f.model_backing_bytes = model;
+        return f;
+    };
+    // No observation at all (a host without the counters): the request decides.
+    check(man::upload_order(facts(17U * gib, 33U * gib)).order == UploadOrder::before_model,
+          "an unobserved host uploads before the model");
+    {
+        auto f = facts(17U * gib, 33U * gib);
+        f.early_requested = false;
+        const auto d = man::upload_order(f);
+        check(d.order == UploadOrder::after_model && d.reason == "switch off", "the switch keeps the upload after the model");
+    }
+    check(man::upload_order(facts(0U, 33U * gib)).order == UploadOrder::after_model, "a pack without device bytes has no early upload");
+    {
+        auto f = facts(17U * gib, 33U * gib);
+        f.host_available = 50U * gib;
+        f.device_limit = 100U * gib;
+        f.device_used = 1U * gib;
+        check(man::upload_order(f).order == UploadOrder::before_model, "pack + model equal to the available memory fits");
+        f.host_available = 50U * gib - 1U;
+        check(man::upload_order(f).order == UploadOrder::after_model, "one byte over the available memory waits for the model");
+        f.host_available = 60U * gib;
+        f.device_limit = 51U * gib;  // headroom 50 GiB: exactly the pack and the model
+        check(man::upload_order(f).order == UploadOrder::before_model, "pack + model equal to the device headroom fits");
+        f.device_used = 1U * gib + 1U;
+        check(man::upload_order(f).order == UploadOrder::after_model, "one byte over the device headroom waits for the model");
+        f.device_used = 52U * gib;  // an inconsistent reading (used above the limit) never admits the early upload
+        check(man::upload_order(f).order == UploadOrder::after_model, "a device reading above its limit waits for the model");
+        f.device_used.reset();  // half a device observation is no observation
+        check(man::upload_order(f).order == UploadOrder::before_model, "a device limit without its use is not a bound");
+    }
+    {
+        auto f = facts(17U * gib, UINT64_MAX - 16U * gib);
+        check(man::upload_order(f).order == UploadOrder::after_model, "a size sum that overflows waits for the model");
+    }
+    // The pack alone fitting is not enough: the model registration that follows must fit too.
+    {
+        auto f = facts(17U * gib, 33U * gib);
+        f.host_available = 20U * gib;
+        check(man::upload_order(f).order == UploadOrder::after_model, "a pack that fits alone does not take the model's memory");
+    }
+    check(man::upload_order_name(UploadOrder::before_model) == "before_model" &&
+              man::upload_order_name(UploadOrder::after_model) == "after_model",
+          "upload order names");
+    static_assert(man::upload_order(UploadFacts{true, 1U, 1U, {}, {}, {}}).order == UploadOrder::before_model);
+}
+
 int main() {
     const auto dir = std::filesystem::temp_directory_path() /
                      ("strix-rot-lut-binding-tests-" + std::to_string(std::random_device{}()));
@@ -427,6 +485,7 @@ int main() {
         test_switches();
         test_qwen_sites();
         test_manifest_plan(dir.string());
+        test_upload_order();
     } catch (const std::exception& e) {
         ++failures;
         std::cerr << "FAIL: exception: " << e.what() << '\n';

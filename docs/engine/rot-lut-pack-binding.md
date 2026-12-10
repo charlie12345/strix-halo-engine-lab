@@ -57,22 +57,38 @@ of the exact window union (touched experts, pair lists, status), in `src/moe_cor
 |---|---|---|
 | plan | the union's own | touched experts and their (row, slot) pairs |
 | input stage | (hidden / 256, rows) | A8 codes and scales of every row, once per step |
-| gate, up | (intermediate / 8, touched experts) each | one wave per output row of a touched expert |
-| activation | the family's kernel | every pair's [gate, up] slot |
+| gate, up, activation | (intermediate / 8, touched experts) | one wave per output row of a touched expert, both matrices; stores the activated [gate, up] slot |
 | activation stage | (intermediate / 256, pairs) | A8 codes and scales of every pair's activation row |
-| down | (hidden / 8, row bands) | every touched expert's rows, then each row's slot-ordered sum |
-| commit | the family's kernel | BF16 rows |
+| down | (hidden / 64, touched experts) | one wave per eight output rows of a touched expert; one FP32 down row per pair |
+| sum and commit | (hidden / 256, rows) | each row's slot-ordered sum of its pairs' down rows, the accumulation row and the BF16 row |
 
 - The launch count does not depend on the number of rows or touched experts: no launch per expert.
 - Single read: a wave decodes each tile of its matrix row once and applies it to every pair of the expert, in passes
-  of at most 32 pairs (gate and up keep one running sum per lane; down keeps the pair sums of its row band in LDS).
-  In a step of up to 32 rows every touched expert is read once per matrix. The down kernel keeps one band of up to
-  64 rows per block; a wider step walks the touched experts once per band.
+  of at most 32 pairs (one running sum per lane, in registers; no LDS). Every touched expert is read once per matrix
+  and step, whatever the row count. Gate and up share one read of a pair's activation words.
+- Loads ahead: the storage words of the next tiles are issued before the first of them is decoded (two tiles of each
+  of gate and up; four tiles of down, two rows of a 512-wide bank), then applied in order.
+- An expert with one pair runs the per-token chain itself (every lane on that pair, no lane permute). Otherwise the
+  pairs run in whole unrolled groups of two inside a pass, then one by one.
+- Scalars: what the lanes of a wave share is one scalar in the fused kernels: the wave's output row (so its matrix
+  rows, row scales and tile addresses) and a pair's staged row and prior sum, read from the lane that owns the pair.
+  Weight and activation loads take a scalar base and the lane offset, and no address is held once per lane. The
+  compiler reports 67 to 71 vector registers for the gate / up / activation kernel and 53 to 58 for the down kernel
+  (gfx1151, no scratch, no spill), inside the register budget of the device's full wave occupancy; before, 142 to 146
+  and 103 to 108. The values and their order are unchanged.
 - One identity: each (pair, output) value is the lane schedule of the per-token chain on the same staged row (the
-  same tile step and fold order), and the activation and accumulation chains are the family's. A row has the same
-  bits as a single token, in a window and in a cohort of any size.
-- Pairs run in unrolled groups of four inside a pass; a position past the pass repeats the group's first pair and
-  stores nothing. The group size is a compile-time constant of the trait and is not tuned on the device yet.
+  same tile step and fold order), and the activation and accumulation are the per-token chain's statements
+  (`routed_glu`, `routed_accumulate_step` in `src/core/lowprec_hip/rot_lut_bound_kernels.hpp`), neither contracted: the
+  accumulation is a product and a sum in every translation unit, never a fused multiply-add. A row has the same bits
+  as a single token, in a window and in a cohort of any size.
+- The group size, the tiles loaded ahead and the output rows per down wave are compile-time constants of the trait
+  and are not tuned on the device yet.
+
+`STRIX_ROT_LUT_ROWS_FUSED=0` restores the launches this schedule replaced, with the same bits: gate and up in two
+launches, the family's activation kernel, a down launch of grid (hidden / 8, row bands) that walks the touched experts
+inside every block and keeps the pair sums of its band in LDS (a step wider than one band reads the touched experts
+once per band), and the family's commit kernel. It is the off arm of a device comparison; read once at first use,
+restart to change it. This is an EXACT schedule change.
 
 An explicitly bound pack takes precedence over the A8 expert arithmetic: under an A8 expert configuration a layer
 whose three banks are bound runs the pack on the plain step and runs its decode windows and cohort unions as the
@@ -88,8 +104,38 @@ route, as the separate activation leaves it). A gate / up bank pair of two width
 
 Device parity fixture: `strix-hip-moe-rot-lut-rows-probe-tests` compares the grouped step with the per-token chain
 of every row byte for byte on random banks (windows of 2, 4 and 8 rows, cohorts of 8 to 32 and 128 rows, both
-widths), and the per-token chain's fused gate / up / activation launch with its separate launches. It needs a device
-and is not run yet.
+widths, gate and up banks of two widths, single-pair experts), in both schedules of the grouped step; it also compares
+the fused sum-and-commit rows with the family's commit kernel, and the per-token chain's fused gate / up / activation
+launch with its separate launches. It needs a device; the fused schedule is not run on a device yet.
+
+## Residency of the stored weights and upload order
+
+A bound matrix replaces its tensor at the decode sites listed above; it does not replace the tensor. The stored
+tensors of the bound matrices stay device-resident (registered with the model, as without a pack), because routes
+of the same session read them:
+
+| Reader of the stored tensor | Tensors |
+|---|---|
+| Prompt prefill (every prompt MoE form, the shared expert and dense prompt rows) | routed banks, shared expert, dense |
+| Rows under the reference scope and a calibration tap | every bound tensor |
+| A decode step the pack declines (table above, one `strix-decline/v1` record each) | the declining site's tensor |
+| The speculative drafter that shares the target's head | vocabulary head |
+
+A served run therefore holds the pack next to the complete stored model, and the receipt states both sizes:
+`resident_bytes` (the pack's device copies) and `stored_resident_bytes` (the stored tensors those copies stand in
+for at decode, still resident). Leaving the stored routed banks unregistered is correct only when no route of the
+session reads them, which requires prompt prefill and the declined decode steps of a bound layer to evaluate the pack.
+That is a numerical change of the prompt rows with its own gates and is not part of this binding.
+
+Upload order. The pack is the largest allocation beside the model. Its device copies need no model address, so they
+are made before the model is registered when the pack and the model backing both fit the observed host and device
+headroom, and are registered under their tensors' addresses once the model binding exists. Memory the allocation and
+the pack file's page cache displace is then found while nothing is registered, instead of under registered model
+pages (an invalidated registration evicts the queues of the process until it is revalidated). When the two do not
+both fit, or with `STRIX_ROT_LUT_UPLOAD_EARLY=0`, the pack is uploaded after the model as before, behind the same
+admission check. The startup stream prints the order and its reason, and the receipt carries `upload_order`
+(`before_model` or `after_model`). Same copies, same registry and same bits in either order; the effect on queue
+evictions is not measured yet.
 
 ## Identity and receipts
 

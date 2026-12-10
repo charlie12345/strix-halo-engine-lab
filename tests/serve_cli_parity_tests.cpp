@@ -883,8 +883,22 @@ void minimax() {
               std::string("MiniMax serving-only switch ") + control.name);
     }
 
-    check(cli.at("transport_capabilities") == "0" && server.at("transport_capabilities") == "0",
-          "MiniMax's unqualified transport capabilities stay off by default for both entry points");
+    check(cli.at("transport_capabilities") == "127" && server.at("transport_capabilities") == "127",
+          "MiniMax rank and serve default to the shared negotiated USB4 capability mask");
+    for (const auto* setting : {"none", "", "0"}) {
+        const md::Lookup caps_off = [setting](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_MM_USB4_CAPS" ? setting : nullptr;
+        };
+        check(md::transport_capabilities("usb4-auto", caps_off) == 0U,
+              "MiniMax USB4 capabilities retain explicit opt-outs");
+    }
+    for (const auto* key : {"STRIX_MM_BASELINE", "STRIX_BASELINE"}) {
+        const md::Lookup baseline_caps = [key](const char* name) -> const char* {
+            return std::string_view(name) == key ? "1" : nullptr;
+        };
+        check(md::transport_capabilities("usb4-auto", baseline_caps) == 0U,
+              "MiniMax baseline restores the capability-free pairing");
+    }
     const md::Lookup caps = [](const char* key) -> const char* {
         return std::string_view(key) == "STRIX_MM_USB4_CAPS" ? "streams,joint" : nullptr;
     };

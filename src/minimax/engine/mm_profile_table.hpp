@@ -54,7 +54,7 @@ inline constexpr const char* kIdxWmmaPolicy = "minimax-index-proj-wmma-v1";
 //   l30-v1  8K PASS (KL 0.0076, top-1 98.2 %, dNLL -0.0096); 32K FAIL (b32k KL 0.042, dNLL +0.012; c32k dNLL +0.016):
 //           explicit STRIX_MM_PF_MSA_FLASH_LAYERS=30-59 only, for prompts of at most 8K tokens. The layer set is
 //           resolved once per process, so the bundle cannot switch it by prompt length.
-// Any other mask / the two-term mode is reported by its ranges. Mode 3 (explicit only, not gated yet) = one-term
+// Any other mask / the two-term mode is reported by its ranges. Mode 3 (quality PASS at 8K/32K; valid speed evidence pending, explicit only) = one-term
 // operands on the shared core's row-group form (attn_core/sparse_flash_rowgroup.hpp: 4 neighbouring rows per
 // work-group share each K/V tile; one softmax stream per row): policy msa-flash-bf16-rg4-l<ranges>.
 struct MsaFlashPolicy {

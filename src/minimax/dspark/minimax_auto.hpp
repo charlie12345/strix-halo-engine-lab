@@ -10,14 +10,23 @@
 
 namespace strix::minimax::dspark {
 enum class Mode { off, automatic, on };
-enum class Prior { structural_v1, unqualified_v1 };
+// probe-v1: structural-v1, and a prompt the structural prior calls prose still gets a context where the route chooses
+// each round's drafts from observed acceptance (AutoAdmission::live_gate); without such a gate it is structural-v1.
+enum class Prior { structural_v1, unqualified_v1, probe_v1 };
 inline constexpr const char* auto_prior_version = "structural-v1";
 inline Prior parse_prior(const char* value) {
     if (value == nullptr || std::string_view(value) == "structural-v1") return Prior::structural_v1;
     if (std::string_view(value) == "unqualified-v1") return Prior::unqualified_v1;
-    throw std::invalid_argument("STRIX_MM_DSPARK_PRIOR / --dspark-prior: structural-v1 | unqualified-v1");
+    if (std::string_view(value) == "probe-v1") return Prior::probe_v1;
+    throw std::invalid_argument("STRIX_MM_DSPARK_PRIOR / --dspark-prior: structural-v1 | unqualified-v1 | probe-v1");
 }
-inline const char* prior_name(Prior p) { return p == Prior::structural_v1 ? auto_prior_version : "unqualified-v1"; }
+// The serving default (no --dspark-prior and no STRIX_MM_DSPARK_PRIOR): probe-v1; baseline mode keeps structural-v1.
+inline Prior serve_prior(const char* value, bool baseline) {
+    return value == nullptr && !baseline ? Prior::probe_v1 : parse_prior(value);
+}
+inline const char* prior_name(Prior p) {
+    return p == Prior::structural_v1 ? auto_prior_version : p == Prior::probe_v1 ? "probe-v1" : "unqualified-v1";
+}
 // Frozen structural-v1 constants. ASCII byte features; no language/prompt-ID lookup.
 inline constexpr std::uint64_t long_prompt_tokens = 6551;
 inline constexpr std::size_t json_min_pairs = 2, json_min_keys = 2, json_density_percent = 2;
@@ -115,6 +124,7 @@ struct AutoAdmission {
     bool room = false;
     Prior prior = Prior::structural_v1;
     Features structure;
+    bool live_gate = false;  // the route chooses each round's drafts from observed acceptance (probe-v1)
 };
 struct AutoRequest {
     enum class State { plain, active, plain_final };
@@ -126,6 +136,8 @@ struct AutoRequest {
                  a.live != 0 || a.competing ? "plain:concurrency" :
                  a.prompt > a.max_rows ? "plain:grouped_taps_unqualified" :
                  !a.room ? "plain:capacity" : a.remaining < 2 ? "plain:short_request" : a.prior == Prior::unqualified_v1 ? "plain:prior_unqualified" : structural_reason(a.structure, a.prompt);
+        if (a.prior == Prior::probe_v1 && a.live_gate && std::string_view(reason) == "plain:structural_v1_prose")
+            reason = "auto:probe_v1";
         state = std::string_view(reason).starts_with("auto:") ? State::active : State::plain_final;
     }
     void retire(const char* why) { state = State::plain_final; reason = why; }

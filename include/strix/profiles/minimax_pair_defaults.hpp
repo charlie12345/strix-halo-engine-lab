@@ -7,7 +7,7 @@ namespace strix::profile::minimax_pair {
 // MiniMax Pair's legacy startup defaults and their provenance. The common
 // resolver applies CLI, environment and baseline precedence to these rows.
 inline constexpr DefaultItem kItems[] = {
-    {"serve_dspark", "STRIX_MM_SERVE_DSPARK", "auto", "0", "Frozen structural-v1 admission; per-content node qualification pending", true, true, DefaultEvidence::policy},
+    {"serve_dspark", "STRIX_MM_SERVE_DSPARK", "auto", "0", "Structural admission (serve default probe-v1: prose probes where lane speculation gates drafts); per-content node qualification pending", true, true, DefaultEvidence::policy},
     {"serve_lookup", "STRIX_MM_LOOKUP", "1", "0",
      "Serve measurement: token ids identical in every arm; copy-heavy rewrite C1 without a DSpark draft 23.65/23.44 -> 26.01/25.69 tok/s, agent / prose / C4 neutral", true, true, DefaultEvidence::incumbent},
     {"serve_sched", "STRIX_MM_SERVE_SCHED", "interleave", "off", "Bounded serving policy; GPU qualification pending", true, true, DefaultEvidence::pending},

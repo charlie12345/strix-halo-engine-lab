@@ -87,7 +87,7 @@ sv::Json policy_json(Shared& shared, bool drafter) {
     b.set("dspark", sv::Json(drafter && (p.dspark_mode == ds::Mode::on || shared.dspark_contexts != 0)));
     b.set("dspark_mode", sv::Json(ds::mode_name(p.dspark_mode)));
     b.set("lookup", sv::Json(p.lookup));
-    b.set("dspark_effective", sv::Json(p.dspark_mode == ds::Mode::on && drafter ? "on" : p.dspark_mode == ds::Mode::automatic && p.dspark_prior == ds::Prior::structural_v1 && drafter ? "per_request" : "plain"));
+    b.set("dspark_effective", sv::Json(p.dspark_mode == ds::Mode::on && drafter ? "on" : p.dspark_mode == ds::Mode::automatic && p.dspark_prior != ds::Prior::unqualified_v1 && drafter ? "per_request" : "plain"));
     b.set("dspark_assets", sv::Json(drafter));
     b.set("dspark_live", sv::Json(static_cast<std::int64_t>(shared.dspark_live)));
     b.set("dspark_contexts", sv::Json(static_cast<std::int64_t>(shared.dspark_contexts)));
@@ -260,7 +260,9 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
         if (no_mtp || strix::session::speculation_environment_requested_off()) dspark_mode_value = "off";
         if (opt.rank > 1) throw std::invalid_argument("--rank: 0 or 1");
         if (opt.capacity == 0 || opt.max_rows == 0) throw std::invalid_argument("capacity and max-rows must be positive");
-        const auto dspark_prior = ds::parse_prior(dspark_prior_value.empty() ? ::strix::levers::raw("STRIX_MM_DSPARK_PRIOR") : dspark_prior_value.c_str());
+        const auto dspark_prior = ds::serve_prior(
+            dspark_prior_value.empty() ? ::strix::levers::raw("STRIX_MM_DSPARK_PRIOR") : dspark_prior_value.c_str(),
+            ms::serve_baseline([](const char* key) { return strix::envcfg::text(key); }));
         const char* const env_mode = ::strix::levers::raw("STRIX_MM_SERVE_DSPARK");
         const auto dspark_mode = ds::parse_mode(dspark_mode_value.empty() ? (env_mode ? env_mode : "auto") : dspark_mode_value);
         if (check_child_layers == 0 || (check_child_layers != ~0U && check_child_layers >= 60))
@@ -280,7 +282,7 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
         p.lane_spec = draft.lanes.mode;
         p.lane_spec_regime = draft.lanes.regime;
         p.grouped_draft = p.lane_spec == sv::PairLaneSpec::speculate &&
-            strix::envcfg::flag("STRIX_MM_SERVE_DSPARK_GROUPED", false, strix::EnvFlagMatch::exact);
+            ms::serve_grouped_draft(strix::envcfg::text("STRIX_MM_SERVE_DSPARK_GROUPED"), ms::serve_baseline(env));
         if (!p.token_prompts.empty() && (p.token_prompts.size() > opt.slots || max_tokens == 0U ||
             !p.session_arguments.empty() || !check.empty() || check_only))
             throw std::invalid_argument("--token-prompt requires at most --slots files, positive --max-tokens and a generation route");

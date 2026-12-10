@@ -73,11 +73,14 @@ filas). Las demás rutas siguen funcionando:
 defina ambas variables antes de que el motor cargue. Seleccionar una ruta cuya disposición no se cargó se rechaza
 con un error que pide recargar; un conjunto de disposiciones que no cabe en la memoria del dispositivo hace fallar la carga.
 
-Las capacidades del transporte USB4 son opcionales y están todas desactivadas en MiniMax: `STRIX_MM_USB4_CAPS`
-acepta una lista separada por comas de `streams`, `joint`, `ready`, `deferred-crc`, `chunks`, `crc-overlap`,
-`gpu-lean` (tabla de streams, calibración conjunta, disponibilidad escalonada, CRC diferido, chunk predeterminado
-del host, solapamiento de CRC predeterminado del host, cola de GPU ligera). Sin definir o vacía conserva el
-emparejamiento anterior. La selección viaja en el campo de versión hello/plan del emparejamiento cubierto por CRC,
+Las capacidades del transporte USB4 están todas activadas cuando `STRIX_MM_USB4_CAPS` no está definida en un
+transporte USB4 negociado (`usb4-auto`, `usb4gpu`), el mismo emparejamiento que abren los demás motores en pareja.
+La variable acepta una lista separada por comas de `streams`, `joint`, `ready`, `deferred-crc`, `chunks`,
+`crc-overlap`, `gpu-lean` (tabla de streams, calibración conjunta, disponibilidad escalonada, CRC diferido, chunk
+predeterminado del host, solapamiento de CRC predeterminado del host, cola de GPU ligera) y entonces selecciona
+exactamente esos nombres. `none`, un valor vacío o `STRIX_MM_BASELINE=1` conservan el emparejamiento anterior sin
+capacidades. Los bits organizan el transporte y no cambian la aritmética; la medición en pareja de la máscara
+completa está pendiente. La selección viaja en el campo de versión hello/plan del emparejamiento cubierto por CRC,
 sin trama ni byte adicionales; ambos ranks deben definir la misma lista o el emparejamiento se rechaza, los nombres
 desconocidos o vacíos se rechazan y la variable requiere transporte USB4. Se aplica a `strix-minimax-rank` y a la
 ruta de servicio. Con `STRIX_XPORT_TIMED_WAIT=1`, las esperas del host imprimen

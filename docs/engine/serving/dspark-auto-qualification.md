@@ -1,13 +1,26 @@
 # DSpark auto qualification
 
-Auto defaults to the frozen, language-independent `structural-v1` prior. Eligible C1 JSON,
-code and long prompts enter the existing legacy automatic controller. All other prompts
-(including ordinary English and Spanish prose/story) use plain with no neural probe.
+The frozen, language-independent `structural-v1` prior promotes eligible C1 JSON, code
+and long prompts. Its other prompts use plain without a neural probe. The historical
+measurement below used that prior and the one-chunk admission limit.
 Node qualification (pre-registered not-slower rule below): Serve, two Strix Halo nodes over 2x USB4 Gen3, PerfOpt kernel, one load with mode switched per request (off / auto / auto / off, twice per class), 256-token greedy C1 chat requests: generated token IDs (ids_fnv) and text identical in every visit of every class; wall time auto vs off: JSON -34.6 % (13.57 -> 8.87 s, 95 % interval -4.99..-4.40 s), code -17.5 % (-2.67..-1.90 s), Spanish prose plain (no drafts) +0.2 % (-0.08..+0.13 s), English story plain -0.1 % (-0.04..+0.03 s). Long prompts were not measured on serve (prompts above max_rows stay plain). No universal no-slowdown claim follows from these host features for unmeasured content.
+
+The server's default prior is `probe-v1` (no `--dspark-prior` and no `STRIX_MM_DSPARK_PRIOR`, outside
+baseline mode): the structural cells below, and a prompt they call prose also gets a context
+(`auto:probe_v1`) on a route that chooses each round's drafts from observed acceptance, which is the
+shared lane-speculation regime (`STRIX_SERVE_MIXED_ROUNDS`, the serving default where the cohort route,
+the drafter and its assets are present; `=0` or `STRIX_MM_SERVE_LANE_SPEC=0` keep the legacy schedule).
+Without such a gate `probe-v1` equals `structural-v1`. Prompts above `max_rows` keep a context: the
+prefill runs chunk-serial and streams each chunk's taps to the drafter, and such a context yields to a
+resident reusable prefix (`STRIX_MM_SERVE_DSPARK_LONG=0` restores the one-chunk limit and
+`plain:grouped_taps_unqualified`). The context cap defaults to 8. Generated tokens are the target's
+greedy tokens in every case. These serving defaults have host coverage only: the paired measurement
+below has not been run for `probe-v1`, long prompts or C2..C8, and
+`STRIX_MM_DSPARK_PRIOR=structural-v1` restores the frozen prior.
 
 `STRIX_MM_DSPARK_PRIOR=unqualified-v1` or `--dspark-prior unqualified-v1` selects the
 conservative prior with no promoted cells. CLI wins over environment; invalid versions
-fail host preflight on either app/rank. The default is structural-v1 in both rank and serve;
+fail host preflight on either app/rank. Rank keeps structural-v1; serve defaults to probe-v1.
 `--print-effective-config` prints the resolved version. The serve OFF switch remains unchanged.
 
 ### Frozen structural-v1 features
@@ -19,9 +32,9 @@ with a delimiter stack bounded by prompt bytes; no history or fitting occurs at 
 Thresholds are constants in `minimax_auto.hpp`; changing them requires a new prior version.
 
 - **Long:** at least **6551 prompt tokens**, including the boundary fixture. This length rule
-  supersedes the earlier design's proposal that length alone never promotes. Serve's existing
-  grouped-prefill guard still takes precedence: prompt tokens > max_rows stays
-  `plain:grouped_taps_unqualified`; do not enlarge max_rows for this policy.
+  supersedes the earlier design's proposal that length alone never promotes. With
+  `STRIX_MM_SERVE_DSPARK_LONG=0`, prompts above the engine chunk remain
+  `plain:grouped_taps_unqualified`; the default streams their taps without enlarging max_rows.
 - **JSON:** at least **2 matched delimiter pairs** and **2 quoted-key/colon patterns**,
   with `100 * (2 * pairs) >= 2 * byte_count` (2% delimiter density). Curly/square delimiters
   must be typed, balanced and outside double-quoted strings; backslash escapes are honored,
@@ -38,18 +51,17 @@ Thresholds are constants in `minimax_auto.hpp`; changing them requires a new pri
 Precedence after the safety guards is long, JSON, code, then plain prose. Route reasons are
 `auto:structural_v1_long`, `auto:structural_v1_json`, `auto:structural_v1_code`, and
 `plain:structural_v1_prose`; the fallback prior reports `plain:prior_unqualified`.
-Both ranks follow rank 0's existing agreement/control messages. C1 promotion uses legacy
-window/gate behavior (including its exploration), since request-local net-cost ACTIVE and
-negative-saving exit to PLAIN_FINAL are not implemented. Concurrency/policy retirement is
-permanent for that request; no stale-ring reactivation occurs after a burst drains. Serve
-checks queued competitors as well as live/parked work before promoting. Inflight=0 disables
-admission; raising the cap never enables automatic C2 speculation.
+Both ranks follow rank 0's agreement/control messages. The legacy cohort schedule keeps
+its one-context auto limit. The shared lane regime retains contexts up to the configured
+cap and prices draft rounds within its live-width limit; retaining eight contexts does
+not force draft rounds at every concurrency. Inflight=0 disables admission. Retirement
+is permanent for that request; no stale-ring reactivation occurs after a burst drains.
 
 Keep target model/profile, kernels, transport, capacity, slots, max_rows, tokenized prompts,
 stops and all unrelated defaults fixed. Never enlarge max_rows only for the speculative arm.
-Grouped passive trailing taps need a separate memory and byte-identity gate; current auto uses
-plain for grouped prompts. No recomputed prefill, extra target reduction or altered target row
-schedule is admitted by this implementation. Full asset-content hash agreement and extended
+Grouped passive trailing taps remain unqualified. A request holding a drafter context
+uses the chunk-serial prefill and its existing tap sink; it does not use a grouped
+no-tap prefill. Long-prompt and concurrent native identity checks remain pending. Full asset-content hash agreement and extended
 policy/action identity checks remain qualification work; startup currently agrees mode, asset
 presence, prior version, inflight cap and protocol, after target load and before drafter work.
 

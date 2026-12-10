@@ -84,10 +84,12 @@ the same bits as the previous tiled kernel in 0.67-0.70x its time per call (unit
 routes still work: set both variables before the engine loads. Selecting a route whose layout was not loaded is
 refused with an error that asks for a reload; a layout set that does not fit in device memory fails the load.
 
-The optional USB4 capability bits are off when unset: `STRIX_MM_USB4_CAPS` takes a comma list of
+The USB4 capability bits are all on when `STRIX_MM_USB4_CAPS` is unset on a negotiated USB4 transport
+(`usb4-auto`, `usb4gpu`), the pairing the other pair engines open. The variable takes a comma list of
 `streams`, `joint`, `ready`, `deferred-crc`, `chunks`, `crc-overlap`, `gpu-lean` (stream table, joint
-calibration, staged readiness, deferred CRC, host chunk default, host CRC overlap default, GPU queue lean). Unset
-or empty keeps the previous pairing. The selection travels in the CRC-covered pairing hello/plan version field, with
+calibration, staged readiness, deferred CRC, host chunk default, host CRC overlap default, GPU queue lean) and then
+selects exactly those names. `none`, an empty value or `STRIX_MM_BASELINE=1` keep the previous capability-free
+pairing. The bits organize the transport and change no arithmetic; pair timing of the full mask is pending. The selection travels in the CRC-covered pairing hello/plan version field, with
 no extra frame or byte; both ranks must set the same list or pairing is refused, unknown or empty names are
 refused, and the variable requires a USB4 transport. It applies to `strix-minimax-rank` and the serve path. With
 `STRIX_XPORT_TIMED_WAIT=1`, host waits print `xport host_wait owner=... wait=... class=... calls=... ns=...` on

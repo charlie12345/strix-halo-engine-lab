@@ -1356,17 +1356,20 @@ safetensors under `MODEL_DIR/dspark`; missing optional assets use plain. No asse
 Explicit invalid assets fail. Both arms of an in-process comparison must load the same drafter;
 report cold load time, rings, nested tap banks and peak memory separately from generation.
 
-The frozen default prior is **structural-v1**: eligible C1 prompts with JSON/code markers
+The frozen prior is **structural-v1**: eligible C1 prompts with JSON/code markers
 or at least 6551 tokens enter the legacy automatic controller. Ordinary prose of every
-language stays plain without neural probes. Select `STRIX_MM_DSPARK_PRIOR=unqualified-v1`
+language stays plain without neural probes. The server defaults to **probe-v1**, which adds
+prose on routes that gate drafts on observed acceptance and keeps contexts for prompts above
+one prefill chunk ([defaults and switches](dspark-auto-qualification.md)). Select `STRIX_MM_DSPARK_PRIOR=unqualified-v1`
 or `--dspark-prior unqualified-v1` for conservative plain admission; CLI overrides env.
 The [frozen feature definitions and thresholds](dspark-auto-qualification.md#frozen-structural-v1-features)
-are host-only and evaluated on rank 0. Grouped prompts remain
-`plain:grouped_taps_unqualified`. Auto excludes queued competitors, C2/C4 and competing
-prefills, including surviving requests after burst drain. Raising
-`STRIX_MM_SERVE_DSPARK_INFLIGHT` never enables automatic C2; zero disables admission.
-Structural-v1 node qualification: Serve, two Strix Halo nodes over 2x USB4 Gen3, PerfOpt kernel, one load with mode switched per request (off / auto / auto / off, twice per class), 256-token greedy C1 chat requests: generated token IDs (ids_fnv) and text identical in every visit of every class; wall time auto vs off: JSON -34.6 % (13.57 -> 8.87 s, 95 % interval -4.99..-4.40 s), code -17.5 % (-2.67..-1.90 s), Spanish prose plain (no drafts) +0.2 % (-0.08..+0.13 s), English story plain -0.1 % (-0.04..+0.03 s). Long prompts were not measured on serve (prompts above max_rows stay plain). English story remains plain unless structural/length
-features qualify; its historical marginal gain is not claimed as retained.
+are host-only and evaluated on rank 0. Context-bearing prompts use chunk-serial tap
+streaming; grouped no-tap prefill is not used for them. The default shared lane regime
+retains concurrent contexts up to the cap, while its live-width and price rules choose
+which rounds draft. The legacy cohort schedule keeps its one-context auto limit.
+`STRIX_MM_SERVE_DSPARK_INFLIGHT=0` disables context admission.
+Structural-v1 node qualification: Serve, two Strix Halo nodes over 2x USB4 Gen3, PerfOpt kernel, one load with mode switched per request (off / auto / auto / off, twice per class), 256-token greedy C1 chat requests: generated token IDs (ids_fnv) and text identical in every visit of every class; wall time auto vs off: JSON -34.6 % (13.57 -> 8.87 s, 95 % interval -4.99..-4.40 s), code -17.5 % (-2.67..-1.90 s), Spanish prose plain (no drafts) +0.2 % (-0.08..+0.13 s), English story plain -0.1 % (-0.04..+0.03 s). Long prompts were not measured in that run, whose one-chunk guard kept them plain.
+Those measurements do not qualify the new probe-v1 or concurrent defaults.
 
 `--dspark-mode on` or `/admin/sched` boolean `dspark:true` retains the legacy controller and its
 exploration behavior; it has no new per-class performance claim. Boolean false is immediate OFF;
@@ -1377,6 +1380,13 @@ boundary even in an open prefill; tap disable waits for both active and parked p
 Target calls, original row shapes and split policies stay fixed. Runtime mode, prior, asset availability,
 context count and concurrency eligibility are reported by `/admin/sched`; request timings report
 `dspark_mode`, `dspark_reason`, `dspark_context`. Status snapshots can lag one returned boundary.
+
+MiniMax HTTP loads and enables its prefill exchange module by default on USB4, matching
+the rank route. `STRIX_MM_SERVE_PFX=0` restores the communicator route; `STRIX_MM_PFX`
+retains its explicit on/load/off control. Baseline mode keeps the previous default.
+The cohort route orders tap appends on the target/drafter null stream;
+`STRIX_MM_SERVE_APPEND_SYNC=1` restores the extra device-wide append fence.
+Long-context and append-fence native qualification remains pending.
 
 Rank `--spec ...:auto` uses the same frozen structural admission and the ordinary session as its plain
 oracle. `auto:legacy` preserves the previous automatic controller; `fixed:K` and diagnostics remain

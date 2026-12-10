@@ -33,6 +33,9 @@ refuses with "no supported candidate". The providers keep a hook
 INT4 runtime and controls. `profile.allow_pending` does not enable a missing runtime.
 Qwen Flash accepts `pipeline` and `disaggregated` for the CLI pair handoff.
 Both modes use the native tiled prefill owner inventory at the requested context.
+HTTP serving refuses both staged modes. For the HTTP prefill handoff, use
+`--pair-mode=disaggregate` with a `replica` or `auto` manifest; see
+[prefill handoff](engine/serve/two-node.md#prefill-handoff).
 Existing launches without deployment retain their own defaults and admission contracts.
 
 ## Inspect before loading

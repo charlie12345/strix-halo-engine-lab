@@ -73,6 +73,18 @@ struct ModeDecision {
     std::array<bool, 2> replicas{};
 };
 
+inline constexpr std::string_view unbound_handoff_reason = "disaggregate executor unavailable";
+
+// A binding whose handoff executor exists but cannot serve this launch names why (pair/disaggregate_serve.hpp
+// executor_refusal), so inspection and both live ranks say what to change. Only an unbound disaggregate refusal is
+// extended; every other decision is returned unchanged.
+inline void name_unbound_handoff(ModeDecision& d, std::string_view refusal) {
+    if (refusal.empty() || d.effective || d.requested != StartupMode::disaggregate || d.reason != unbound_handoff_reason)
+        return;
+    d.reason += ": ";
+    d.reason += refusal;
+}
+
 // Transmit the actual owner census from its worker. On asymmetric nodes the
 // resolved tiling and workspace can differ even with the same model and switches.
 // The selector only needs totals for mandatory and elastic extra owners.
@@ -190,7 +202,7 @@ inline std::function<deploy::Footprint(unsigned)> exchange_mode_owners(unsigned 
         }
         break;
     case StartupMode::disaggregate:
-        if (!inventory.disaggregate_bound) d.reason = "disaggregate executor unavailable";
+        if (!inventory.disaggregate_bound) d.reason = std::string(unbound_handoff_reason);
         else if (replicas != 2) d.reason = "disaggregate requires the whole model to fit on both nodes";
         else {
             d.effective = StartupMode::disaggregate;
@@ -303,7 +315,8 @@ inline void require_plan_matches(const ModeDecision& decision, const deploy::Pla
         const char* role = "idle";
         if (d.effective == StartupMode::split) role = "split";
         if (d.effective == StartupMode::replica && d.replicas[rank]) role = "replica";
-        if (d.effective == StartupMode::disaggregate) role = "handoff";
+        // Rank 0 owns the listener, the local prompts and every decode; rank 1 prefills with it and hands its state over.
+        if (d.effective == StartupMode::disaggregate) role = rank == 0 ? "handoff-decode" : "handoff-prefill";
         node.set("role", Json(role));
         if (d.whole[rank]) node.set("whole", budget_json(*d.whole[rank]));
         if (d.split[rank]) node.set("split", budget_json(*d.split[rank]));

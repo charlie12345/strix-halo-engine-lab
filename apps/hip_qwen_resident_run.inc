@@ -1,10 +1,8 @@
         // Only the coordinator serves HTTP. The peer owns the tail of every
         // admitted epoch and never enters the legacy prefill-state handoff.
         namespace qr = strix::qwen_resident;
-        namespace pp = strix::qwen_pp;
         const auto rank = resident_pair.rank;
         const auto cut = resident_pair.route.cut;
-        const auto geometry = pp::PairGeometry::of(model.hidden_layers, model.hidden_size, model.hc_count);
         auto& wire = *resident_pair.link;
         if (!known_prefill_plan || !known_prefix_backend || !deferred_moe || moe_overlap || gdn_islands || graph)
             throw std::invalid_argument("layer-pair-serve needs the tiled prefill and direct eager D1 launchers");
@@ -51,87 +49,12 @@
                 logits.size() * sizeof(float), hipMemcpyDeviceToHost), "resident pair logits");
             return select(logits, session.next_position - 1U);
         };
-        // The cursor handles the existing tiled schedule. It stops at its first
-        // serial row, where the direct one-row stage takes over on both ranks.
-        struct TiledOnly final : strix::SerialGreedyStepBackend {
-            std::vector<float> execute(std::uint32_t, std::uint64_t) override {
-                throw std::logic_error("resident prefill crossed the tiled frontier");
-            }
-        } tiled_only;
+#include "hip_qwen_pair_tiled_prefill.inc"
         const auto prefill = [&](std::span<const std::uint32_t> prompt) -> std::optional<std::uint32_t> {
-            strix::hip_check(hipSetDevice(original_work_device->device_index()), "resident pair request device");
-            strix::initialize_hip_fresh_runtime_memory(memory.scratch(), memory.state());
-            session = initial_session;
-            known_prefix_memory->reset_cancelled_prefill();
-            for (auto& arena : known_tail_memories) arena->reset_cancelled_prefill();
-            strix::KnownPromptChunkRequest request;
-            request.prompt_tokens = prompt;
-            request.vocab_size = model.vocab_size;
-            request.context_capacity = options.context_tokens;
-            request.logical_rows = known_prefill_plan->logical_rows;
-            request.output_policy = options.known_prefix_output_policy;
-            request.tiled_prefill = request.schedule_extensions = true;
-            request.schedule_defer = false;
-            request.ladder_tail_rows = options.known_prefix_ladder_tail_rows;
-            request.prompt_packet = strix::prompt_packet_admitted(strix::decode_cli::numerical_profile_pair(options).fast_components);
-            strix::KnownPromptChunkCursor cursor(request, *known_prefix_backend, tiled_only);
-            for (auto& tail : known_tail_backends) cursor.set_tail_backend(*tail);
-            strix::pair::PrefillFramePlan frames;
-            for (const auto& unit : cursor.cold_plan()) {
-                if (unit.owner_rows == 1U) break;
-                frames.append(unit.begin, unit.end, unit.owner_rows, unit.merged);
-            }
-            if (options.qwen_pair_native_tail) {
-                const auto prefix = strix::pair::native_prefill_prefix(prompt.size(), request.logical_rows);
-                if (prefix != 0U) {
-                    if (frames.rows != prefix)
-                        throw std::invalid_argument("resident prefill: solo cursor has a tiled remainder");
-                    frames.check_fixed_tiles(prefix, request.logical_rows);
-                }
-            }
-            const strix::pair::StageCut stage_cut(cut);
-            // Both ranks take the agreed transfer mode and routed-piece CRC (never one rank's switches alone); this
-            // pipe keeps its seam CRC, so the agreed elision is not used here.
-            (void)wire.agree_link();
-            wire.agree_prefill(rank, geometry, stage_cut, frames, prompt, mapped.file_sha256(),
-                session.state_layout_identity, known_prefill_plan->prefill_execution_identity,
-                known_prefill_plan->prefill_kernel_plan_identity);
+            auto tiled = qwen_pair_tiled_prefill(prompt, rank, cut, &wire);
             std::optional<std::uint32_t> next;
-            if (frames.units) {
-                pp::Pipe pipe(rank, frames.units, [&](auto bytes) { wire.send(bytes); },
-                    [&](auto bytes) { wire.receive(bytes); }, [&] { wire.abort("resident prefill stopped"); }, stage_cut,
-                    [&] {
-                        auto staging = pp::make_hip_pipe_staging(static_cast<std::size_t>(request.logical_rows) * geometry.seam.row_bytes());
-                        staging->route_device([&](std::size_t bytes) { return wire.device_checked(bytes); });
-                        return staging;
-                    }, [](auto bytes) { return strix::dist::crc32c(bytes); },
-                    [&](bool sending, auto& staging, std::size_t offset, std::size_t bytes) {
-                        return wire.piece(sending, staging, offset, bytes);
-                    }, nullptr, geometry);
-                struct ClearPipe {
-                    ~ClearPipe() { pp::pipe_context = {}; pp::pipe_step = {}; }
-                } clear_pipe;
-                pp::pipe_context = {&pipe, rank, 0U, known_prefill_plan->prefill_execution_identity ^ frames.identity, cut};
-                pp::pipe_step = {true, rank, 2U, 0U, rank == 0 ? pp::LayerRange{0U, cut, true} :
-                                                                      pp::LayerRange{cut, geometry.layers, true}};
-                for (std::uint64_t i = 0; i < frames.units; ++i) {
-                    pp::pipe_step.chunk = i;
-                    if (!cursor.advance()) throw std::runtime_error("resident prefill ended before the planned frame");
-                    const auto& unit = cursor.last_unit();
-                    frames.check_frame(i, unit.end - unit.begin);
-                    if (rank == 1) pipe.release(i);
-                    ++pp::pipe_context.sequence;
-                }
-                pipe.finish(frames.units);
-                wire.finish();
-                if (rank == 1 && frames.rows == prompt.size()) {
-                    const auto frontier = cursor.frontier();
-                    if (!frontier.valid || frontier.logits.size() != model.vocab_size)
-                        throw std::runtime_error("resident prefill has no terminal logits");
-                    next = select(frontier.logits, session.next_position - 1U);
-                }
-            }
-            for (auto i = static_cast<std::size_t>(frames.rows); i < prompt.size(); ++i) next = serial_row(prompt[i]);
+            if (tiled.logits) next = select(*tiled.logits, session.next_position - 1U);
+            for (auto i = static_cast<std::size_t>(tiled.frames.rows); i < prompt.size(); ++i) next = serial_row(prompt[i]);
             if (session.next_position != prompt.size()) throw std::logic_error("resident prefill frontier differs from the prompt");
             return next;
         };

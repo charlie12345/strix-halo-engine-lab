@@ -1846,8 +1846,10 @@ static int run_decode_entry(
         // Retain scalar request provenance, never another full prompt owner.
         std::vector<std::uint32_t>{}.swap(yarn_mtp_request->options.tokens);
     }
+    // HTTP --pair-mode=disaggregate runs the same layer-split pair prefill as the CLI pair route: the same pair rules.
     auto effective = strix::decode_cli::resolve_effective_config(
-        {options, requested_environment, !target_input_export, strix::qwen_pp::pipe_enabled()}, model, info, manifest,
+        {options, requested_environment, !target_input_export,
+         strix::qwen_pp::pipe_enabled() || strix::decode_cli::disaggregate_http_requested(options)}, model, info, manifest,
         admitted_content, prompt_capabilities, prompt_memory);
     options = effective.options;
     if (pair_mtp_handoff && !strix::decode_cli::mtp_tiled_prompt(options))
@@ -1993,7 +1995,7 @@ static int run_decode_entry(
         // A refused plan: inspection reports the refused decision (status 2); a live rank tells its peer, then fails.
         const auto decision = QwenDeployment::resolve_pair_mode(effective, model, manifest, prompt_memory,
             deployment_owners, deployment.execution_identity, plan_geometry,
-            deployment.plan && deployment.plan->refused ? deployment.plan.get() : nullptr);
+            deployment.plan && deployment.plan->refused ? deployment.plan.get() : nullptr, &deployment.handoff_link);
         pair_decision = decision;
         if (options.print_effective_config) {
             auto config = strix::serve::parse_json(strix::decode_cli::effective_config_json(effective));
@@ -2017,6 +2019,14 @@ static int run_decode_entry(
         if (!resident_pair.route.admitted) throw std::invalid_argument(resident_pair.route.reason);
     }
     strix::qwen_resident::AbortOnUnwind resident_abort(resident_pair.link.get());
+    // --pair-mode=disaggregate: the agreed control link carries the handoff executor (hip_qwen_disaggregate_run.inc).
+    // From here until the executor's own framing takes over, a failure on this rank aborts it, so the peer stops.
+    std::unique_ptr<strix::qwen_pp::PairTransport> disaggregate_link;
+    if (pair_decision && pair_decision->effective == strix::pair::StartupMode::disaggregate) {
+        if (!deployment.handoff_link) throw std::logic_error("disaggregate pair decision without its agreed link");
+        disaggregate_link = std::make_unique<strix::qwen_pp::PairTransport>(std::move(deployment.handoff_link));
+    }
+    strix::pair::LinkAbortScope disaggregate_abort(disaggregate_link, "disaggregate pair setup failed on the peer rank");
     if (options.print_effective_config && options.deployment_spec) {
         deployment.resolve(effective, model, manifest, prompt_memory, deployment_owners);
         auto config = deployment.json();
@@ -2890,7 +2900,7 @@ static int run_decode_entry(
             state_request);
 
 
-    if (options.http_serve && !resident_requested && !deployment.plan) {
+    if (options.http_serve && !strix::decode_cli::serial_pair_http(options) && !deployment.plan) {
         if (const auto* kv = strix::find_session_state_allocation(state_layout, strix::SessionStateComponent::attention_kv))
             options.http_slot_kv_bytes = kv->bytes;
     }
@@ -6077,6 +6087,9 @@ static int run_decode_entry(
     setup_phase.reset();
     if (resident_pair.link) {
 #include "hip_qwen_resident_run.inc"
+    }
+    if (disaggregate_link) {
+#include "hip_qwen_disaggregate_run.inc"
     }
     if (options.generate_tokens != 0 || options.known_prefix_window) {
         if (options.prefix_cache_roundtrip) {

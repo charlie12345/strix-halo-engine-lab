@@ -1,5 +1,6 @@
 #include "strix/deploy/resident_pair.hpp"
 #include "strix/pair/mode.hpp"
+#include "strix/pair/disaggregate_serve.hpp"
 #include "strix/ctx_exact_memory.hpp"
 #include "strix/q4k_a8_runtime.hpp"
 #include "strix/deploy/binding.hpp"
@@ -1828,15 +1829,52 @@ inline std::string http_batch_incompatibility(const Options& o) {
     return o.pair_form == deploy::resident::Form::layer_pair_serve;
 }
 
+// --pair-mode=disaggregate on the HTTP server: rank 0 serves and decodes, both ranks prefill an admitted prompt and
+// rank 1 hands its state over (strix/pair/disaggregate_serve.hpp). It shares the resident layer pair's serving envelope.
+[[nodiscard]] inline bool disaggregate_http_requested(const Options& o) {
+    return o.http_serve && o.pair_mode == pair::StartupMode::disaggregate;
+}
+
+// The serial target-only pair HTTP executors: one fresh greedy request at a time, rank 0 owns the listener.
+[[nodiscard]] inline bool serial_pair_http(const Options& o) {
+    return resident_pair_requested(o) || disaggregate_http_requested(o);
+}
+
+// Why the HTTP disaggregate executor cannot serve this launch ("" when it can). The pair-mode decision carries it as
+// the refusal of an explicit --pair-mode=disaggregate, in inspection and on both live ranks.
+[[nodiscard]] inline std::string disaggregate_executor_refusal(const Options& o) {
+    using pair::disaggregate::Requirement;
+    const Requirement requirements[] = {
+        {o.http_serve, "the handoff executor serves HTTP (--http-serve); one CLI prompt uses the pair prefill launch "
+                       "(STRIX_QWEN_PF_PIPE=1 STRIX_QWEN_PF_PIPE_DECODE=1)"},
+        {!o.mtp.enabled && !o.mtp.supplied, "HTTP disaggregate decodes target-only; pass --no-mtp"},
+        {o.http_batch == 0U && o.http_batch_cap <= 1U && !o.http_build_slots_at_admission,
+         "HTTP disaggregate serves one request at a time; pass --http-batch 0"},
+        {o.known_prefix_prefill_rows != 0U && o.known_prefix_window && o.known_prefix_full_rows &&
+             o.known_prefix_output_policy != strix::KnownWindowOutputPolicy::state_only,
+         "HTTP disaggregate needs a tiled prefill plan with terminal logits "
+         "(--known-prefix-window --known-prefix-full-rows --known-prefix-prefill-rows T)"},
+        {o.execution.mode == strix::DecodeExecutionMode::eager && o.execution.integer_head == strix::DecodeIntegerHead::none,
+         "HTTP disaggregate runs the eager target route (no graph or integer head)"},
+        {o.rotary.mode() == strix::RotaryMode::native, "HTTP disaggregate runs native rotary (no YaRN)"},
+        {!o.session_options_requested && !o.rtx_state_import && !o.prompt_lookup && o.image_rows.empty(),
+         "HTTP disaggregate serves fresh text prompts (no sessions, state import, prompt lookup or vision)"},
+        {!o.supplied_options.contains("--prefix-cache-host-bytes") && !o.prefix_cache_roundtrip,
+         "HTTP disaggregate has no prefix-cache owner; clear --prefix-cache-host-bytes"},
+    };
+    return pair::disaggregate::executor_refusal(requirements);
+}
+
 inline void resolve_http_route(Options& o) {
     if (!o.http_serve) return;
-    if (resident_pair_requested(o)) {
+    if (serial_pair_http(o)) {
+        const std::string form = resident_pair_requested(o) ? "layer-pair-serve" : "--pair-mode=disaggregate";
         if (o.http_batch_cap > 1 || o.http_build_slots_at_admission)
-            throw std::invalid_argument("layer-pair-serve supports one HTTP slot");
+            throw std::invalid_argument(form + " supports one HTTP slot");
         if (o.http_sampling && *o.http_sampling != "greedy" && *o.http_sampling != "reject")
-            throw std::invalid_argument("layer-pair-serve serves greedy requests");
+            throw std::invalid_argument(form + " serves greedy requests");
         o.http_batch = 0;
-        o.http_slot_reason = "resident pair C1";
+        o.http_slot_reason = resident_pair_requested(o) ? "resident pair C1" : "disaggregate pair C1";
         o.http_sampling_policy = o.http_sampling == "greedy" ? "greedy" : "reject";
         o.http_constraints = o.http_thinking_budget = o.http_logprobs = o.http_logit_transforms = false;
         return;
@@ -1870,7 +1908,7 @@ inline void resolve_http_route(Options& o) {
 // spelling, state import without a slot cap) or admit_http_batch_slots returns 0 at every capacity (live session
 // control). This lets the synthesized bundle use the correct window policy before the fit.
 [[nodiscard]] inline bool http_route_known_single(const Options& o) noexcept {
-    return o.http_serve && (resident_pair_requested(o) || (o.http_batch_explicit && !o.http_batch_cap) ||
+    return o.http_serve && (serial_pair_http(o) || (o.http_batch_explicit && !o.http_batch_cap) ||
                             (o.rtx_state_import && !o.http_batch_explicit) || o.session_live_control);
 }
 
@@ -1979,7 +2017,7 @@ inline void validate_http_serve(const Options& o, bool defer_prefill = false) {
     if ((pair && std::string_view(pair) == "1") ||
         (o.deployment_spec && deploy::staged_topology(o.deployment_spec->topology)))
         throw std::invalid_argument("Qwen pipeline is a CLI prefill/handoff route; HTTP pipeline is unavailable");
-    if (!resident_pair_requested(o) && ((!defer_prefill && !mtp_tiled_prompt(o)) || !o.mtp.enabled || !o.mtp.golden_dump.empty() || o.mtp.metadata_only))
+    if (!serial_pair_http(o) && ((!defer_prefill && !mtp_tiled_prompt(o)) || !o.mtp.enabled || !o.mtp.golden_dump.empty() || o.mtp.metadata_only))
         throw std::invalid_argument("--http-serve requires the tiled MTP route (--mtp with a calibration golden, "
             "--known-prefix-window --known-prefix-full-rows --known-prefix-prefill-rows T)");
     if (o.http_port > 65535U || o.http_bind.empty() || o.http_model_id.empty() || !o.http_default_max_tokens ||
@@ -2177,7 +2215,8 @@ inline void validate_resolved_known_prefix_window(const Options& options) {
     if (options.known_prefix_expert_union && !exact_prefix_union && (!options.q4k_a8g32_gate_up ||
         !options.grouped_exact_q51_down || !options.q51_slot_parallel_down || !options.deferred_moe_status))
         throw std::invalid_argument("known-prefix expert union requires resolved A8/grouped Q5_1/slot-parallel/D1");
-    if ((!options.generate_tokens && !resident_layer_pair(options) && !(options.known_prefix_prefill_rows &&
+    if ((!options.generate_tokens && !resident_layer_pair(options) && !disaggregate_http_requested(options) &&
+         !(options.known_prefix_prefill_rows &&
           options.known_prefix_output_policy == strix::KnownWindowOutputPolicy::state_only)) ||
         options.execution.mode != strix::DecodeExecutionMode::eager ||
         options.execution.integer_head != strix::DecodeIntegerHead::none || options.gpu_greedy_token ||
@@ -3267,9 +3306,12 @@ inline Options parse_options(
         // Shared default resolution; this engine declares an exact, faster path that needs a drafter bundle.
         constexpr strix::session::SpeculationCapability capability{"qwen",true,true,true,true};
         strix::session::SpeculationRequest speculation;
-        const bool pair_owns_route = pair_form && deploy::resident::split_state(*pair_form);
+        // The serial pair HTTP executors (resident layer pair, HTTP --pair-mode=disaggregate) decode target-only.
+        const bool pair_owns_route = (pair_form && deploy::resident::split_state(*pair_form)) ||
+            (http_serve && pair_mode == pair::StartupMode::disaggregate);
         if (pair_owns_route && (explicit_mtp || !bundle.empty()))
-            throw std::invalid_argument("resident pair currently requires target-only generation");
+            throw std::invalid_argument(std::string(pair_form ? "resident pair" : "--pair-mode=disaggregate") +
+                                        " currently requires target-only generation");
         speculation.cli_opt_out=no_mtp || pair_owns_route;
         speculation.environment=std::getenv(strix::session::speculation_environment);
         speculation.baseline=baseline;
@@ -4896,7 +4938,7 @@ inline Options parse_options(
     // Baseline keeps the same semantic validators as historical argv resolution.
     validate_model_copy_cli(options);
     if (!options.print_model_graph && !options.print_plan && options.tokens.empty() && options.serving_prefix_files.empty() &&
-        !(options.http_serve && resident_pair_requested(options)) &&
+        !(options.http_serve && serial_pair_http(options)) &&
         options.reference_path.empty()) {
         throw std::invalid_argument(
             "at least one token id or --reference is required");

@@ -4525,6 +4525,104 @@ void pair_deploy_context_tests(const ModelContract& model, const gguf::FileInfo&
     }
 }
 
+// --pair-mode=disaggregate on the Qwen HTTP server: the parsed launch takes the serial pair HTTP envelope (one
+// greedy target-only slot), the deployment binding admits the handoff executor and the inspection receipt names both
+// roles; a launch outside the envelope is refused by name, and replica HTTP keeps its MTP requirement.
+void pair_mode_disaggregate_tests(const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest) {
+    auto memory = ample_memory();
+    const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto path = std::filesystem::temp_directory_path() / ("strix-qwen-disaggregate-" + suffix + ".toml");
+    struct Cleanup {
+        const std::filesystem::path& path;
+        ~Cleanup() { std::error_code error; std::filesystem::remove(path, error); }
+    } cleanup{path};
+    setenv("STRIX_DEPLOY_FAKE_MEM_GIB", "117.2", 1);
+    constexpr auto measured_bytes = 1172U * gib_bytes / 10U;
+    {
+        std::ofstream spec(path);
+        spec << "schema = \"strix-deploy-v1\"\ndevices = [";
+        for (const auto* rank : {"rank 0 fixture", "rank 1 fixture"})
+            spec << (rank[5] == '0' ? "" : ", ")
+                 << "{gfx_target = \"gfx1151\", cu_count = 40, unified = true, mem_total_bytes = " << measured_bytes
+                 << ", mem_free_bytes = " << measured_bytes << ", source = \"" << rank << "\"}";
+        spec << "]\n[hardware]\nnodes = 2\nlink = \"usb4auto\"\n[topology]\nmode = \"replica\"\n[memory]\nslots = 1\ncontext = 32768\n";
+        if (!spec) throw std::runtime_error("cannot write Qwen disaggregate test spec");
+    }
+    const auto argv_of = [&](std::vector<std::string> extra) {
+        // The tiled prefill is the resolver's (as for the pair deployment above): no explicit tile flags.
+        std::vector<std::string> args{"decoder", "MODEL", "--profile", "exact", "--context", "32768",
+            "--deploy", path.string(), "--print-effective-config"};
+        args.insert(args.end(), extra.begin(), extra.end());
+        return args;
+    };
+    const auto parse_launch = [&](std::vector<std::string> args) {
+        std::vector<char*> argv;
+        for (auto& arg : args) argv.push_back(arg.data());
+        return parse_options(static_cast<int>(argv.size()), argv.data(), true, {}, DecodeAssets::defer, "gfx1151");
+    };
+    const auto refused_with = [&](std::vector<std::string> extra, std::string_view needle) {
+        try { (void)parse_launch(argv_of(std::move(extra))); }
+        catch (const std::invalid_argument& e) {
+            if (std::string_view(e.what()).find(needle) != std::string_view::npos) return true;
+            std::cerr << "unexpected refusal: " << e.what() << '\n';
+        }
+        return false;
+    };
+    constexpr auto weight_bytes = 40U * gib_bytes;
+    const auto compiler = [&](const Options& candidate) {
+        auto req = memory.estimate(candidate);
+        SerialSessionStateLayoutRequest state;
+        state.context_tokens = candidate.context_tokens;
+        const auto layout = build_serial_session_state_layout(model, state);
+        req.owners = {{"model_backing", weight_bytes}, {"target_kv", layout.host_total_bytes + layout.device_total_bytes},
+                      {"prefill_workspace_and_status", req.workspace}};
+        req.organization = {{"serial_execution_identity", 1}, {"serial_kernel_plan_identity", 2},
+                            {"prefill_execution_identity", 3}, {"prefill_kernel_plan_identity", 4}};
+        return req;
+    };
+    const auto resolve = [&](const Options& options) {
+        return resolve_effective_config({options, {}, true, true}, model, info, manifest,
+            validated_model_content_identity, {true, true, true}, memory);
+    };
+    const auto decide = [&](const Options& options) {
+        auto config = resolve(options);
+        return QwenDeployment::resolve_pair_mode(config, model, manifest, memory, compiler, "fixture-execution");
+    };
+
+    const auto http = parse_launch(argv_of({"--http-serve", "--http-batch", "0", "--pair-mode=disaggregate"}));
+    expect(serial_pair_http(http) && http.http_batch == 0U && http.http_slot_reason == "disaggregate pair C1" &&
+           !http.mtp.enabled && http.http_sampling_policy != "sample", "HTTP disaggregate takes the serial greedy target slot");
+    const auto resolved = resolve(http);
+    expect(resolved.options.known_prefix_prefill_rows != 0U && disaggregate_executor_refusal(resolved.options).empty(),
+           ("HTTP disaggregate envelope admitted: " + disaggregate_executor_refusal(resolved.options) + " " + resolved.reason).c_str());
+    const auto decision = decide(http);
+    expect(decision.effective == strix::pair::StartupMode::disaggregate && strix::pair::inspection_status(decision) == 0,
+           ("disaggregate admitted on two whole-model nodes: " + decision.reason).c_str());
+    const auto receipt = strix::pair::mode_json(decision).dump();
+    expect(receipt.find(R"("role":"handoff-decode")") != std::string::npos &&
+           receipt.find(R"("role":"handoff-prefill")") != std::string::npos && decision.slots == 1U && decision.context == 32768U,
+           ("inspection receipt names the decode and prefill ranks: " + receipt).c_str());
+
+    // A CLI launch is refused by name: one CLI prompt uses the pair prefill launch.
+    const auto cli = parse_launch(argv_of({"--pair-mode=disaggregate", "--no-mtp", "--generate", "4", "1", "2", "3"}));
+    const auto cli_decision = decide(cli);
+    expect(!cli_decision.effective && cli_decision.reason.find("serves HTTP") != std::string::npos &&
+           cli_decision.reason.find("STRIX_QWEN_PF_PIPE_DECODE=1") != std::string::npos,
+           ("CLI disaggregate refused with the pair prefill launch named: " + cli_decision.reason).c_str());
+    // Outside the envelope: more than one slot, explicit MTP, an explicit prefix cache.
+    expect(refused_with({"--http-serve", "--http-batch", "2", "--pair-mode=disaggregate"}, "supports one HTTP slot"),
+           "HTTP disaggregate refuses batched slots");
+    expect(refused_with({"--http-serve", "--http-batch", "0", "--pair-mode=disaggregate", "--mtp"}, "target-only"),
+           "HTTP disaggregate refuses explicit MTP");
+    auto cached = resolved.options;
+    cached.supplied_options.insert("--prefix-cache-host-bytes");
+    expect(disaggregate_executor_refusal(cached).find("prefix-cache") != std::string::npos,
+           "an explicit prefix cache is refused by name");
+    // The other modes keep their HTTP route: replica HTTP still requires the tiled MTP route.
+    expect(refused_with({"--http-serve", "--http-batch", "0", "--pair-mode=replica", "--no-mtp", "1", "2", "3"}, "tiled MTP route"),
+           "replica HTTP keeps its MTP requirement");
+}
+
 int main(int argc, char** arguments) {
     {
         Options cli;
@@ -4664,6 +4762,11 @@ int main(int argc, char** arguments) {
     manifest.layout_identity = model_manifest_layout_identity(manifest);
     if (argc == 2 && std::string_view(arguments[1]) == "--pair-deploy-context") {
         pair_deploy_context_tests(model, info, manifest);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string_view(arguments[1]) == "--pair-mode-disaggregate") {
+        try { pair_mode_disaggregate_tests(model, info, manifest); }
+        catch (const std::exception& e) { std::cerr << "pair mode disaggregate: " << e.what() << '\n'; return 1; }
         return failures ? 1 : 0;
     }
     if (argc==2 && std::string_view(arguments[1])=="--serve-prefill-admission") {

@@ -6,6 +6,7 @@
 #include "qwen/vision/qwen_serve_vision.hpp"
 #endif
 #include "strix/qwen_resident_decode.hpp"
+#include "strix/pair/disaggregate_serve.hpp"
 #include "hip_decode_options.hpp"
 #include "strix/device/dispatch_keepalive_lifecycle.hpp"
 #include "http_session_completion.hpp"
@@ -448,31 +449,59 @@ inline void run_http_service(const Options& options, QwenHttpService& service,
     serve::serve_session(config, service, true);
 }
 
-inline MtpServeResult run_resident_http_request(qwen_resident::DecodePair& pair, const MtpServeRequest& request) {
+// The serving adapter of the serial greedy pair executors (resident layer pair, --pair-mode=disaggregate): one
+// request at a time, rank 0 emits every token. `submit(emit)` runs the executor and returns the final state position.
+template<class Submit>
+inline MtpServeResult run_serial_pair_http_request(const MtpServeRequest& request, bool accepted, std::uint64_t context,
+                                                   const char* refusal, Submit&& submit) {
     MtpServeResult result;
-    if (!request.max_tokens || !request.on_tokens || !pair.accepts_prompt(request.prompt) ||
-        request.prompt.size() == pair.context()) {
-        result.error = "resident request exceeds context or has no output budget";
+    if (!request.max_tokens || !request.on_tokens || !accepted || request.prompt.size() >= context) {
+        result.error = refusal;
         return result;
     }
     if (request.on_admitted) request.on_admitted();
     const auto start = std::chrono::steady_clock::now();
     auto decode_start = start;
-    pair.request(request.prompt, [&](std::uint32_t token) {
+    std::uint64_t position = request.prompt.size();
+    result.final_state_position = submit([&](std::uint32_t token) {
         if (result.generated_tokens == 0) {
             decode_start = std::chrono::steady_clock::now();
             result.prompt_ms = std::chrono::duration<double, std::milli>(decode_start - start).count();
         }
         ++result.generated_tokens;
+        const auto at = position++;  // the executor's position when it emits this token
         if (!request.on_tokens(std::span(&token, 1))) result.finish = "cancelled";
         else if (std::find(request.stop_tokens.begin(), request.stop_tokens.end(), token) != request.stop_tokens.end())
             result.finish = "stop";
-        else if (pair.position() == pair.context()) result.finish = "context";
+        else if (at == context) result.finish = "context";
         return result.finish == "length" && result.generated_tokens < request.max_tokens;
     });
     result.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decode_start).count();
-    result.final_state_position = pair.position();
     return result;
+}
+
+inline MtpServeResult run_resident_http_request(qwen_resident::DecodePair& pair, const MtpServeRequest& request) {
+    return run_serial_pair_http_request(request, pair.accepts_prompt(request.prompt), pair.context(),
+        "resident request exceeds context or has no output budget", [&](const auto& emit) {
+            pair.request(request.prompt, emit);
+            return pair.position();
+        });
+}
+
+// --pair-mode=disaggregate on rank 0: the coordinator routes the prompt (paired prefill and handoff, or local), then
+// decodes on this rank. `cached_rows` is the prefix-cache hit of the request (a hit is always local).
+inline MtpServeResult run_disaggregate_http_request(pair::disaggregate::Coordinator& coordinator, const MtpServeRequest& request,
+                                                    std::uint64_t cached_rows = 0) {
+    return run_serial_pair_http_request(request, coordinator.accepts(request.prompt), coordinator.limits().context,
+        "disaggregate request exceeds context or has no output budget", [&](const auto& emit) {
+            const auto outcome = coordinator.request(request.prompt, cached_rows, emit);
+            std::fprintf(stderr, "qwen-disaggregate request route=%s reason=%s rows=%llu paired-rows=%llu generated=%llu\n",
+                pair::disaggregate::route_name(outcome.route.route).data(), outcome.route.reason.c_str(),
+                static_cast<unsigned long long>(outcome.route.rows),
+                static_cast<unsigned long long>(outcome.route.paired_rows),
+                static_cast<unsigned long long>(outcome.generated));
+            return outcome.position;
+        });
 }
 
 // rtx_import (--rtx-state-import): the /admin/rtx-import/* routes over these imports; null: no route.

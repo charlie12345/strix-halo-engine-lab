@@ -36,7 +36,9 @@ enlaza su runtime INT4 y sus controles. `profile.allow_pending` no habilita un
 runtime ausente.
 Qwen Flash admite `pipeline` y `disaggregated` para el traspaso entre dos rangos
 en la CLI. Ambos modos usan el inventario nativo del prefill tiled con el contexto
-solicitado. Los comandos sin despliegue mantienen sus valores predeterminados y
+solicitado. El servicio HTTP rechaza ambos modos escalonados. Para el traspaso
+del prefill en HTTP, use `--pair-mode=disaggregate` con un manifiesto `replica` o
+`auto`; consulte [traspaso del prefill](engine/serve/two-node.md#prefill-handoff). Los comandos sin despliegue mantienen sus valores predeterminados y
 contratos de admisión propios.
 
 ## Inspección antes de cargar

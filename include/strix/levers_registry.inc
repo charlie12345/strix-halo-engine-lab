@@ -933,7 +933,7 @@
 {"STRIX_HY4_DFLY_SPARSE", "flag", "site", "unclassified", "models/hy4-flash.toml"},
 {"STRIX_HY4_MOE_ROUTE_BF16", "text", "site", "profile", "docs/optimizations.json"},
 {"STRIX_HY4_PF_A8_PRODUCER", "flag", "on", "profile", ""},
-{"STRIX_HY4_PF_MHA", "flag", "off", "profile", ""},
+{"STRIX_HY4_PF_MHA", "flag", "off", "profile", "docs/models/hy4-flash/README.md"},
 {"STRIX_HY4_PF_STORE_EPILOGUE", "flag", "on", "profile", "docs/optimizations.json"},
 {"STRIX_HY4_PF_TRACE", "flag", "off", "diagnostic", ""},
 {"STRIX_HY4_PROMPT_KV_WIDE", "flag", "on", "unclassified", ""},

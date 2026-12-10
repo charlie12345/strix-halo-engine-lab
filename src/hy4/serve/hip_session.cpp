@@ -462,7 +462,10 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     auto& transport = local->gather->transport();
     const dist::PairAbortOnUnwind abort(&transport, rank);
     local->forward.enable_tp(rank, {&local->gather->link(), &core::StagedTpGatherHip::Link::fn});
-    std::cout << "hy4 serve tp2 rank=" << rank << " route=staged slots=1 speculation=off\n";
+    std::cout << "hy4 serve tp2 rank=" << rank << " route=staged slots=1 speculation=off prompt="
+              << (local->options.prompt_rows != 0U ? "windows rows=" + std::to_string(local->options.prompt_rows)
+                                                   : std::string("verify-rows"))
+              << " head=" << (local->options.head_q8 ? "q8" : "exact") << '\n';
     SessionAssets assets;
     const sv::ReplicaOptions replica{};  // the TP head already gathers complete logits on both ranks
     if (rank == 1U) {
@@ -518,7 +521,11 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     const auto topology = options.pair_cut ? hp::Topology::pair : hp::Topology::one_node;
     hp::Regime regime{hp::device_of(prop.gcnArchName), topology, context - 1U};
     regime.tensor_split = options.tensor_pair;  // the same admission as the native rank's --tp-rank
+    regime.slots = options.slots;  // above one slot pf_mha is declined in the resolver (one sequence's halo rows)
     const auto resolved = hp::resolve(regime, options.profile);
+    if (!hp::pf_mha_slot_decline(*resolved).empty())
+        ::strix::profile::record_decline({"STRIX_HY4_PF_MHA", "1", "0", ::strix::profile::DeclineOrigin::backend,
+            ::strix::profile::decline_regime("prefill", context, options.slots), "hy4-slots-share-one-forward"}, std::cerr);
     hb::ForwardOptions native;
     native.context = static_cast<std::uint32_t>(context);
     native.verify_rows = rows::kMaxVerifyRows;

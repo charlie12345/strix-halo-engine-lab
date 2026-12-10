@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2051. Undocumented: 948. Unreferenced candidates: 201.
+Switches: 2051. Undocumented: 947. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1162,7 +1162,7 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_DFLY_SPARSE` | flag | site | unclassified | `models/hy4-flash.toml` |
 | `STRIX_HY4_MOE_ROUTE_BF16` | text | site | profile | `docs/optimizations.json` |
 | `STRIX_HY4_PF_A8_PRODUCER` | flag | on | profile | **UNDOCUMENTED** |
-| `STRIX_HY4_PF_MHA` | flag | off | profile | **UNDOCUMENTED** |
+| `STRIX_HY4_PF_MHA` | flag | off | profile | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_PF_STORE_EPILOGUE` | flag | on | profile | `docs/optimizations.json` |
 | `STRIX_HY4_PF_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_HY4_PROMPT_KV_WIDE` | flag | on | unclassified | **UNDOCUMENTED** |

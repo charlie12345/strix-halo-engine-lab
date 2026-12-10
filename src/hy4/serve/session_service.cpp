@@ -182,24 +182,41 @@ Options parse_options(std::span<const std::string> arguments) {
                         o.profile.profile.value_or(::strix::profile::Name::standard), kv_request);
     if (o.slots > 1U && !o.dfly.empty() && o.dfly != "off")
         throw std::invalid_argument("--dfly FILE or beside requires --slots 1");
+    const auto tier = o.profile.profile.value_or(::strix::profile::Name::standard);
+    const bool exact_tier = tier == ::strix::profile::Name::standard;
+    const bool lossy_tier = tier == ::strix::profile::Name::fast || tier == ::strix::profile::Name::turbo;
     if (o.tensor_pair) {
+        // One whole-model lane per rank: each rank runs the whole prompt (Forward::prefill is the one-node prefill on a
+        // TP rank), then every decode step is a TP step. The tier, the prompt window and the head copy are the one-node
+        // cells the native rank's --tp-rank reads; the lane has no replicated drafter, so decode stays plain.
         if (!o.pair_rank || o.pair_cut != 0U || o.slots != 1U || o.prefix_cache_mb != 0U || o.sessions)
             throw std::invalid_argument("--tp2 requires --rank 0|1 and one slot, without layer-cut or session retention");
-        if (o.profile.profile.value_or(::strix::profile::Name::standard) != ::strix::profile::Name::standard ||
-            o.prompt_rows.value_or(0U) != 0U || o.head_q8.value_or(false) || (!o.dfly.empty() && o.dfly != "off"))
-            throw std::invalid_argument("--tp2 requires the exact profile, verify-row prefill, the exact head and DFly2 off");
-        o.profile.profile = ::strix::profile::Name::standard;
+        if (!exact_tier && !lossy_tier)
+            throw std::invalid_argument("--tp2 requires --profile exact, fast or turbo");
+        if (!o.dfly.empty() && o.dfly != "off")
+            throw std::invalid_argument("--tp2 requires DFly2 off (the served tensor lane decodes plain)");
     }
     if (o.pair_cut != 0U) {
-        if (!o.pair_rank || o.slots < 2U || o.slots > hipbind::rows::kMaxVerifyRows || o.prompt_rows.value_or(0U) != 0U)
-            throw std::invalid_argument("Hy4 pair requires --rank 0|1, --slots 2..8 and verify-row prefill");
-        if (o.profile.profile.value_or(::strix::profile::Name::standard) != ::strix::profile::Name::standard ||
-            o.head_q8.value_or(false))
-            throw std::invalid_argument("Hy4 pair requires the exact profile and head");
+        if (!o.pair_rank || o.slots < 2U || o.slots > hipbind::rows::kMaxVerifyRows)
+            throw std::invalid_argument("Hy4 pair requires --rank 0|1 and --slots 2..8");
+        if (!exact_tier && !lossy_tier)
+            throw std::invalid_argument("Hy4 pair requires --profile exact, fast or turbo");
+        // EXACT keeps the verify rows; FAST / TURBO admit the prompt windows (profile pair_prompt_rows).
+        if (exact_tier && o.prompt_rows.value_or(0U) != 0U)
+            throw std::invalid_argument("Hy4 pair --prompt-rows requires --profile fast or turbo (EXACT keeps verify-row prefill)");
+        // The head stage of the served pair reads the exact head in every tier: record that in the resolution, so the
+        // effective configuration and the profile fingerprint of both ranks state what runs.
+        if (o.head_q8.value_or(false))
+            throw std::invalid_argument("Hy4 pair requires the exact head (--head-q8 0)");
+        if (lossy_tier && !o.head_q8) o.profile.cli.emplace_back("head_q8", "0");
         if (o.sessions && o.prefix_cache_mb == 0U)
             throw std::invalid_argument("--sessions requires --prefix-cache-mb");
-    } else if (!o.tensor_pair && (o.pair_rank || !o.peer.empty() || !o.transport.empty() || o.prefix_cache_mb != 0U || o.sessions)) {
-        throw std::invalid_argument("pair flags require --pair-cut or --tp2");
+    } else if (!o.tensor_pair) {
+        if (o.prefix_cache_mb != 0U || o.sessions)
+            throw std::invalid_argument("--prefix-cache-mb / --sessions need --pair-cut: lane retention is bound on the "
+                                        "layer pair only (the one-node server has no retention binding)");
+        if (o.pair_rank || !o.peer.empty() || !o.transport.empty())
+            throw std::invalid_argument("pair flags require --pair-cut or --tp2");
     }
     if (o.pair_rank == 1U && o.transport == "tcp" && o.peer.empty())
         throw std::invalid_argument("TCP rank 1 needs --peer HOST");
@@ -303,8 +320,18 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     const auto topology = options.pair_cut ? profile::Topology::pair : profile::Topology::one_node;
     profile::Regime regime{profile::Device::unknown, topology, ctx};
     regime.tensor_split = options.tensor_pair;
+    regime.slots = options.slots;
     const auto resolved = profile::resolve(regime, options.profile);
     out.set("profile", sv::parse_json(resolved->resolution.json()));
+    // Present only when a tier cell is declined by the serving shape (absent: the incumbent document, byte for byte).
+    if (const auto declined = profile::pf_mha_slot_decline(*resolved); !declined.empty()) {
+        auto decline = sv::Json::object();
+        decline.set("lever", sv::Json("pf_mha"));
+        decline.set("reason", sv::Json(declined));
+        auto declines = sv::Json::array();
+        declines.push(std::move(decline));
+        out.set("profile_declines", std::move(declines));
+    }
     out.set("kv", sv::parse_json(options.kv.json()));
     // The decode route the native rank resolves for a whole-model request (one node): the same shared decision.
     ::strix::hy4::SpeculationRun run;
@@ -382,10 +409,12 @@ const char* usage() {
            "  --slots N                 concurrent requests on one forward (default 1; N > 1: MTP chain per lane, no DFly2)\n"
            "  STRIX_HY4_LANE_SPEC=1     up to 32 slots with shared MTP and verify rows on one node\n"
            "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
-           "  --pair-cut L --rank 0|1   exact layer pair with 2..8 slots and verify-row prefill\n"
-           "  --tp2 --rank 0|1         exact tensor pair with one slot and plain decode\n"
+           "  --pair-cut L --rank 0|1   layer pair with 2..8 slots and the exact head: verify-row prefill, or prompt\n"
+           "                            windows under --profile fast|turbo with --prompt-rows N\n"
+           "  --tp2 --rank 0|1          tensor pair with one slot and plain decode (--profile, --prompt-rows and\n"
+           "                            --head-q8 as on one node)\n"
            "  --transport usb4auto|tcp --peer HOST --pair-port N\n"
-           "  --prefix-cache-mb N [--sessions]  pair lane retention budget\n"
+           "  --prefix-cache-mb N [--sessions]  lane retention budget (layer pair only)\n"
            "  --print-effective-config  print the effective values and the serve-only levers, then exit\n";
 }
 

@@ -2215,9 +2215,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     // Pair the two ranks' Channels before the transport changes hands (strix/deepseek41_prefill_lease.hpp): each offers
     // the generation it could reuse on this transport, stream and rank; both reuse it only if both offer the same one,
     // else both make the next generation (also the Channel's wire epoch). One control exchange per leased run.
-    const prefill_lease::Binding lease_binding{&m.options.communicator->transport(), st, me};
+    // A world-1 prefill has no communicator: the binding is read only for an effective lease, never before it.
     prefill_lease::Offer lease_peer;
     if (lease_decision.effective) {
+        if (m.options.communicator == nullptr)
+            throw std::logic_error("deepseek41 prefill lease: an effective lease needs a communicator");
+        const prefill_lease::Binding lease_binding{&m.options.communicator->transport(), st, me};
         const auto mine = m.lease.offer(lease_decision, lease_binding).wire();
         std::array<std::uint64_t, 3> other{};
         try {

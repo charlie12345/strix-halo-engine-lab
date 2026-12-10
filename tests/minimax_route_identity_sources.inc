@@ -445,7 +445,7 @@
 {"src/xport/kvshard_traits.hpp", 0x839a6f64dd19d5d0ULL},
 {"src/xport/pair_device_link.hpp", 0xd01889c00133a2ebULL},
 {"src/xport/pair_exchange_adapter.hpp", 0x5ec2585c7df7ccb9ULL},
-{"src/xport/pair_exchange_adapter_hip.hpp", 0xb4942b1ca7bf8e97ULL},
+{"src/xport/pair_exchange_adapter_hip.hpp", 0x533dd766f77ed14bULL},
 {"src/xport/row_fold.hpp", 0xd95d23f0a71d3d45ULL},
 {"src/xport/row_slabs.hpp", 0x08e45a62635209f3ULL},
 {"src/xport/run_ahead.cpp", 0x5b347f8347ee56e7ULL},

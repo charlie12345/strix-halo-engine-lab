@@ -904,7 +904,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_MTP_DIRECT_HANDOFF` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_MTP_PINNED_REPLY` | flag | off | operational | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_GLM_OOM_SCORE_ADJ` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_GLM_PAIR_RUN_AHEAD` | text | site | profile | `docs/optimizations.md` |
+| `STRIX_GLM_PAIR_RUN_AHEAD` | text | site | profile | `docs/models/glm-5.3/README.md` |
 | `STRIX_GLM_PF_ATTN_QWIN` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_GLM_PF_ATTN_WMMA` | text | site | unclassified | `docs/models/glm-5.3/README.es.md` |
 | `STRIX_GLM_PF_ATTN_WMMA_T` | text | site | unclassified | `docs/optimizations.md` |
@@ -1001,7 +1001,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_WD_SWAP_GIB` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_WS_GUARD` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_XB_PUBLISH` | text | site | unclassified | `docs/engine/optimization-table.md` |
-| `STRIX_GLM_XPORT_FMT` | text | site | profile | `docs/optimizations.md` |
+| `STRIX_GLM_XPORT_FMT` | text | site | profile | `docs/models/glm-5.3/README.md` |
 | `STRIX_GPU_PROBE` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_GPU_PROFILE_DIR` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GSQ_PREFILL_F16` | text | site | profile | `docs/gsq-speed-profile.md` |

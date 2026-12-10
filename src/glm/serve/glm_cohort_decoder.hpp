@@ -41,6 +41,7 @@
 #include "strix/serve/row_budget.hpp"
 
 #include "glm_serve_control.hpp"
+#include "glm/prefill/glm_pf_wmma.hpp"
 
 #include <algorithm>
 #include <array>
@@ -87,6 +88,7 @@ struct CohortDecoderConfig {
     ::strix::serve::DraftContextPolicy draft_context{};
     bool draft_lookahead = ::strix::serve::speculative_graph_lookahead_enabled();
     bool wide_scores = ::strix::serve::wide_cohort_rows_enabled();
+    bool media = false;  // image chunks use the pair embed-frame seam, one prompt at a time
 };
 
 // Draft depth for `live` lanes = the lane's fair share of the step's spare rows, ceil((kMaxRows - live) / live), 0 once
@@ -118,6 +120,7 @@ public:
         if (cfg_.kmax >= std::min(cfg_.step_rows, cfg_.mtp_rows)) throw std::invalid_argument("GLM cohort decoder: kmax + 1 exceeds the step rows");
         if (cfg_.kmax != 0U && !cfg_.mtp) throw std::invalid_argument("GLM cohort decoder: drafts need the MTP drafter");
         pos_.assign(cfg_.slots, 0U);
+        prefill_wmma_.assign(cfg_.slots, false);
         if (cfg_.sampled_windows && (!kOpsScores || !cfg_.mtp))
             throw std::invalid_argument("GLM cohort decoder: sampled windows need a scored MTP backend");
         if constexpr (kOpsDraftContext) {
@@ -134,6 +137,58 @@ public:
     // Total prompt rows of the next prefill call (FixedKvCohort's PrefillPolicy, from prefill_scoped); 0 = unknown,
     // the call is then the prompt's last piece.
     void set_prompt_rows(std::uint64_t rows) noexcept { prompt_rows_ = rows; }
+    void set_prompt_scope(const ::strix::serve::CohortPrefillScope& scope) noexcept {
+        prompt_rows_ = scope.prompt_rows;
+        prompt_positions_ = scope.positions;
+    }
+
+    void bind_slot(std::uint32_t slot, std::uint64_t request, std::span<const std::uint32_t> traits) {
+        check_slot(slot);
+        if constexpr (requires { ops_.bind_cohort_slot(slot, request, traits); })
+            ops_.bind_cohort_slot(slot, request, traits);
+    }
+
+    // The engine snapshot is the trunk at a prompt frontier. Draft chains are re-seeded by the suffix bootstrap;
+    // decoded rows are deliberately not reusable as prompt rows. The shared KV home owns storage and pair handles.
+    [[nodiscard]] bool slot_state_supported() const {
+        return requires(Ops& ops, const std::vector<std::uint8_t>& bytes) {
+            ops.state_bytes_upto(0U, std::uint64_t{});
+            ops.restore_state(0U, bytes, std::uint64_t{});
+            ops.prefix_store_allowed(std::uint64_t{});
+            ops.prefix_state_bound(std::uint64_t{});
+        };
+    }
+    [[nodiscard]] bool decode_rows_reusable() const { return false; }
+    [[nodiscard]] std::uint64_t restore_alignment() const { return std::max(1U, cfg_.prefill_chunk); }
+    [[nodiscard]] session::RankState capture_slot_state(std::uint32_t slot, std::uint64_t rows,
+        ::strix::serve::CohortBackend::LaneStatePurpose purpose) {
+        check_slot(slot);
+        if constexpr (requires { ops_.state_bytes_upto(slot, rows); ops_.prefix_store_allowed(rows); ops_.prefix_state_bound(rows); }) {
+            settle_keeps();
+            if (purpose != ::strix::serve::CohortBackend::LaneStatePurpose::prompt || rows != pos_[slot] ||
+                rows % restore_alignment() != 0U || !ops_.prefix_store_allowed(ops_.prefix_state_bound(rows)))
+                return {};
+            auto image = std::make_shared<const PromptState>(PromptState{rows, ops_.state_bytes_upto(slot, rows)});
+            return {image, image->bytes.size()};
+        }
+        return {};
+    }
+    bool restore_slot_state(std::uint32_t slot, const session::RankState& state, std::uint64_t rows) {
+        check_slot(slot);
+        if constexpr (requires(const std::vector<std::uint8_t>& bytes) { ops_.restore_state(slot, bytes, rows); }) {
+            if (!state.owner || rows == 0U || rows >= cfg_.capacity || rows % restore_alignment() != 0U) return false;
+            const auto image = std::static_pointer_cast<const PromptState>(state.owner);
+            if (image->rows != rows || image->bytes.size() != state.bytes) return false;
+            settle_keeps();
+            if (draft_context_) draft_context_->drop(slot);
+            ops_.reset(slot);
+            ops_.restore_state(slot, image->bytes, rows);
+            pos_[slot] = rows;
+            prefill_wmma_[slot] = false;  // restored prompt suffixes keep their incumbent arithmetic
+            return true;
+        }
+        return false;
+    }
 
     std::uint32_t prefill_slot_first(std::uint32_t slot, std::span<const std::uint32_t> tokens, bool first) {
         check_slot(slot);
@@ -148,6 +203,15 @@ public:
         if (end >= cfg_.capacity) throw std::invalid_argument("GLM cohort decoder: prompt exceeds the slot capacity");
         const std::uint64_t total = prompt_rows_ != 0U ? prompt_rows_ : end;
         if (end > total) throw std::logic_error("GLM cohort decoder: prompt piece past the prompt");
+        if (first) {
+            prefill_wmma_[slot] = false;
+            if constexpr (requires { ops_.select_turbo_prefill(total, 0U, true, cfg_.slots, cfg_.prefill_chunk); }) {
+                const auto generated = static_cast<unsigned>(std::min<std::uint64_t>(
+                    prompt_positions_ > total ? prompt_positions_ - total : 0U, UINT32_MAX));
+                prefill_wmma_[slot] = ops_.select_turbo_prefill(total, generated, true, cfg_.slots, cfg_.prefill_chunk);
+            }
+        }
+        const pf::wmma_x::ProfileScope arithmetic(prefill_wmma_[slot]);
         std::uint32_t next = 0;
         std::size_t at = 0;
         while (at < tokens.size()) {
@@ -158,7 +222,10 @@ public:
             }
             const auto chunk = tokens.subspan(at, n);
             const bool last = pos_[slot] + n == total;
-            next = cfg_.mtp ? ops_.prefill_mtp(slot, chunk, pos_[slot], last) : ops_.prefill(slot, chunk, pos_[slot]);
+            if constexpr (requires { ops_.cohort_prefill(slot, chunk, pos_[slot], last, cfg_.mtp); })
+                next = ops_.cohort_prefill(slot, chunk, pos_[slot], last, cfg_.mtp);
+            else
+                next = cfg_.mtp ? ops_.prefill_mtp(slot, chunk, pos_[slot], last) : ops_.prefill(slot, chunk, pos_[slot]);
             pos_[slot] += n;
             at += n;
         }
@@ -203,7 +270,7 @@ public:
     [[nodiscard]] ::strix::serve::PrefillGroupCapacity prefill_group_capacity() const {
         ::strix::serve::PrefillGroupCapacity c;
         if constexpr (kOpsGroups) {
-            if (group_ready()) {
+            if (group_ready() && !cfg_.media) {
                 c.members = cfg_.slots;
                 c.rows = ops_.prefill_group_rows();
                 c.member_rows = group_member_rows();
@@ -583,6 +650,10 @@ public:
     [[nodiscard]] std::uint64_t position(std::uint32_t slot) const { return pos_.at(slot); }
 
 private:
+    struct PromptState {
+        std::uint64_t rows;
+        std::vector<std::uint8_t> bytes;
+    };
     auto draft_context_replay() requires(kOpsDraftContext) {
         return [this](std::uint32_t slot, std::size_t source, std::uint64_t first,
                       std::span<const std::uint32_t> tokens) {
@@ -703,6 +774,8 @@ private:
         cfg_.batch_mtp && cfg_.draft_lookahead;
     std::vector<std::uint64_t> pos_;  // per slot: the next position (rows committed)
     std::uint64_t prompt_rows_ = 0;
+    std::uint64_t prompt_positions_ = 0;
+    std::vector<bool> prefill_wmma_;
     std::vector<std::size_t> order_, lane_order_;
     std::vector<WireRow> rows_;
     std::vector<std::uint32_t> lane_offset_, staged_row0_, catch_up_, eager_keep_, pass_slots_;
@@ -763,7 +836,7 @@ template <class Ops>
     const auto context = static_cast<std::uint32_t>(std::min<std::uint64_t>(config.capacity, ~std::uint32_t{0}));
     return std::make_unique<FixedKvCohort<Decoder>>(
         std::move(decoder), context, config.step_rows, lanes,
-        [](Decoder& d, const ::strix::serve::CohortPrefillScope& scope, bool) { d.set_prompt_rows(scope.prompt_rows); },
+        [](Decoder& d, const ::strix::serve::CohortPrefillScope& scope, bool) { d.set_prompt_scope(scope); },
         ::strix::serve::pair_round_rows(config.lane_spec, lanes, config.step_rows));
 }
 

@@ -7434,6 +7434,9 @@ HyperCohortStage hyper_cohort_stage(std::uint64_t width, std::uint64_t rank, std
 // The largest cohort round the workspace holds, and its staging bytes per row over every compiled WMMA geometry
 // and both output storages.
 constexpr std::uint32_t kHcCohortWmmaRows = kCohortOperatorMaxRows < kHcwLowRows ? kCohortOperatorMaxRows : kHcwLowRows;
+// A cohort round stays below the out16 up-weight copy's row floor, so an owner-scoped launch never writes that
+// process pool (the cohort also passes weight generation 0, which the prefill weight bank never matches).
+static_assert(kHcCohortWmmaRows < kQpf2kUpCopyMinRows);
 template <class... Gs>
 std::uint64_t hyper_cohort_stage_row_bytes(::strix::core::hc::GeometryList<Gs...>) {
     std::uint64_t m = 0;
@@ -7583,7 +7586,7 @@ bool hyper_mix_cohort_wmma_launch(const HyperCohortWmmaStep& step, const HipHype
         check_hip(hipGetLastError(), "HC cohort WMMA normalization launch");
         launch_wide_hyper_kernels(wide, reinterpret_cast<const void*>(step.down.address), inject,
             reinterpret_cast<const void*>(step.up.address), config, 2U, output, stream, UINT32_MAX, false, UINT32_MAX,
-            nullptr, {}, nullptr, nullptr, nullptr, &parts);
+            nullptr, {}, nullptr, nullptr, nullptr, 0U, 0U, &parts);
         each_tile([&](std::uint32_t first, std::uint32_t n) {
             HyperCohortScatter to{};
             for (std::uint32_t r = 0; r < n; ++r) { to.output[r] = step.outputs[first + r]; to.injection[r] = step.injections[first + r]; }

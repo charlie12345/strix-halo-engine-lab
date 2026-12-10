@@ -222,7 +222,13 @@ void test_family_maps() {
         "ERNIE naming map: one head, dense and routed matrices only, no scale plane");
     check(moe % (3U * ernie::kExpertCount) == 0U, "ERNIE: three projections per routed expert");
     check(!ernie::rot_lut_stage(schema, "no.such.tensor"), "ERNIE: an unknown name has no stage");
-    check(ernie::kRotLutStageForms == 0U, "ERNIE declares no rot-lut stage form yet");
+    static_assert(ernie::kRotLutStageForms == fam::stage_bit(fam::Stage::head));
+    const auto request = ernie::rot_lut_request(strix::profile::Name::turbo, "unused.pack");
+    check(request.family == "ernie" && request.stage_forms == fam::stage_bit(fam::Stage::head) &&
+              (request.stage_forms & (fam::stage_bit(fam::Stage::dense) | fam::stage_bit(fam::Stage::moe))) == 0U,
+        "ERNIE binds the head stage form; dense and routed matrices stay declined");
+    check(request.classify("lm_head.weight") == fam::Stage::head && !request.classify("no.such.tensor"),
+        "ERNIE: the request classifies the vocabulary matrix as the head");
 }
 
 // ---- the contract -------------------------------------------------------------------------------------------------------

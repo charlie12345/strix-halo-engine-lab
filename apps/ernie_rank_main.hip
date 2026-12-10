@@ -12,6 +12,7 @@
 // Prints per chat: prefill rows, TTFT, decode tok/s, ids and the count equal to EXPECT (host ids), and the seam
 // digest (sum / sum of squares of the FP32 seam rows of the first prompt window) on both ranks.
 #include "ernie/hip/rank_device.hpp"
+#include "ernie/hip/rot_lut_device.hpp"
 #include "strix/serve/sampling_cli.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "ernie/hip/dspark/ernie_dspark_binding.hpp"
@@ -709,9 +710,10 @@ int run(int argc, char** argv) {
         throw std::invalid_argument("usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--kv native|bf16] [--expert-pack FILE]"
                                     " [--tp|--layer-cut] [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
 
-    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against this rank's checkpoint and its
-    // stage classes are declined by name, since no stage of this forward binds a rot-lut form yet (strix/ernie/rot_lut.hpp).
-    static_cast<void>(strix::ernie::bind_rot_lut_pack(settings.model, settings.product.profile, std::cerr));
+    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against this rank's checkpoint. The head
+    // stage binds on the rank that owns the whole head (ernie/hip/rot_lut_device.hpp); the other stage classes, and
+    // every class on the tensor-parallel pair, are declined by name (strix/ernie/rot_lut.hpp).
+    const auto rot_lut = strix::ernie::bind_rot_lut_pack(settings.model, settings.product.profile, std::cerr);
     pr::resolve_settings(settings);
     for (const auto& c : chats)
         if (c.prompt.empty() || c.prompt.size() + generate > settings.context)
@@ -755,6 +757,7 @@ int run(int argc, char** argv) {
             std::printf("rank%u pair arithmetic=checkpoint-order%s%s\n", rank,
                         program_before && !settings.prompt_e4m3_f16 ? " provisional_prefill=incumbent" : "",
                         settings.prompt_e4m3_f16 ? " prompt=e4m3-prompt-f16-v1" : "");
+            dev::decline_rot_lut_route(rot_lut, "the tensor-parallel pair has no rot-lut stage form", std::cerr);
             return tp_run(settings, chats, generate, plan, std::move(opened), sampling_policy);
         }
         link = std::move(opened.host);
@@ -793,6 +796,7 @@ int run(int argc, char** argv) {
     std::fprintf(stderr, "ernie prefill_program=%llu\n", static_cast<unsigned long long>(pr::prompt_program(settings)));
     const auto t_load = clock_type::now();
     dev::HipRank device(settings, std::move(probe));
+    const dev::RankRotLut rot_lut_device(device, rot_lut, std::cerr);
     std::printf("ernie rank %u expert_storage %s\n", rank, settings.expert_pack.empty() ? "checkpoint" : "sp2");
     std::printf("ernie rank %u ready layers [%u, %u) device GiB=%.2f load s=%.1f epoch_ms=%lld\n", rank, device.first(), device.last(),
                 double(device.weights().device_bytes()) / 1073741824.0, ms_since(t_load) / 1000.0,

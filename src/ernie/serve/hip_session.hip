@@ -1,5 +1,6 @@
 // Bind resident ERNIE pair lanes to the shared HTTP cohort.
 #include "ernie/hip/dspark/ernie_dspark_binding.hpp"
+#include "ernie/hip/rot_lut_device.hpp"
 #include "ernie/hip/tp_pair_link.hpp"
 #include "ernie/serve/session_service.hpp"
 #include "strix/ernie/pair_speculation.hpp"
@@ -34,11 +35,12 @@ using Slot = pair::PairSlot<Rank, Link>;
 // shared cohort through pair::LocalSlots (grouped rounds, per-slot KV).
 struct LocalAssets {
     device::HipRank rank;
+    device::RankRotLut rot_lut;  // the head stage of a bound pack (STRIX_ROT_LUT_PACK); empty otherwise
     device::DsparkBinding draft;
     pair::Settings settings;
 
-    explicit LocalAssets(const Options& options)
-        : rank(options.pair, {}, options.slots, true),
+    LocalAssets(const Options& options, const rot_lut_family::Binding& pack)
+        : rank(options.pair, {}, options.slots, true), rot_lut(rank, pack, std::cerr),
           draft(rank, options.pair.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(options.pair)),
                 options.lane_speculation ? options.slots : 1U),
           settings(options.pair) {
@@ -49,8 +51,8 @@ struct LocalAssets {
 // LocalAssets is the first base: constructed before and destroyed after the adapter that references it.
 class LocalResident : private LocalAssets, public pair::LocalSlots<device::HipRank> {
 public:
-    LocalResident(const Options& options, bool opt_in_burst)
-        : LocalAssets(options),
+    LocalResident(const Options& options, const rot_lut_family::Binding& pack, bool opt_in_burst)
+        : LocalAssets(options, pack),
           pair::LocalSlots<device::HipRank>(rank, settings, options.slots, {},
                                             options.prefix_reuse && !options.session_cli, draft.slot_hooks(),
                                             opt_in_burst) {}
@@ -58,12 +60,12 @@ public:
     [[nodiscard]] double device_gib() { return double(rank.weights().device_bytes()) / 1073741824.0; }
 };
 
-SessionAssets load_local_service(const Options& options) {
+SessionAssets load_local_service(const Options& options, const rot_lut_family::Binding& pack) {
     SessionAssets assets;
     const auto context = std::min(options.pair.context, pair::kContextMax);
     const auto grouping = sv::PrefillGroupPolicy::from_process_env(sv::PrefillGroupPolicy::Mode::automatic,
         pair::kMaxRows + 1U);
-    auto slots = std::make_unique<LocalResident>(options, grouping.requested_grouping());
+    auto slots = std::make_unique<LocalResident>(options, pack, grouping.requested_grouping());
     auto* const resident = slots.get();
     using Backend = sv::FixedKvCohort<LocalResident>;
     const auto rows = pair::serve_verify_rows(options.slots);
@@ -394,15 +396,21 @@ SessionAssets load_tp_service(const Options& options) {
 }  // namespace
 
 SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions&) {
-    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against this rank's checkpoint and its
-    // stage classes are declined by name, since no stage of this forward binds a rot-lut form yet (strix/ernie/rot_lut.hpp).
-    static_cast<void>(bind_rot_lut_pack(options.pair.model, options.pair.product.profile, std::cerr));
-    if (options.world == 1U) return load_local_service(options);
-    if (options.tensor_pair) return load_tp_service(options);
+    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against this rank's checkpoint. The head
+    // stage binds on the rank that owns the whole head (one node, or rank 1 of the layer pair); the other stage classes,
+    // and every class on the tensor-parallel pair, are declined by name (strix/ernie/rot_lut.hpp).
+    const auto pack = std::make_shared<const rot_lut_family::Binding>(
+        bind_rot_lut_pack(options.pair.model, options.pair.product.profile, std::cerr));
+    if (options.world == 1U) return load_local_service(options, *pack);
+    if (options.tensor_pair) {
+        device::decline_rot_lut_route(*pack, "the tensor-parallel pair has no rot-lut stage form", std::cerr);
+        return load_tp_service(options);
+    }
     SessionAssets assets;
     if (options.pair.rank == 1U) {
-        assets.follow = [options] {
+        assets.follow = [options, pack] {
             device::HipRank rank(options.pair, {}, options.slots);
+            const device::RankRotLut rot_lut(rank, *pack, std::cerr);
             device::DsparkBinding draft(rank, options.pair.draft_depth == 0U ? std::string("off")
                                                                              : std::string(pair::draft_mode(options.pair)),
                                         options.lane_speculation ? options.slots : 1U);

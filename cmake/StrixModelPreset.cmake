@@ -1,6 +1,7 @@
 if(NOT TARGET strix_model_preset)
     add_library(strix_model_preset STATIC "${CMAKE_CURRENT_LIST_DIR}/../src/profile/model_preset.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/profile/multi_device.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/../src/profile/pair_mode.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/profile/all_on.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/profile/loop.cpp")
     # The --all-on lever data: docs/optimizations.json rows exported by tools/ci/export_all_on.py.

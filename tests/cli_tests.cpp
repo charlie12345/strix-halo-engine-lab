@@ -1,6 +1,7 @@
 #include "strix/cli/cli.hpp"
 #include "strix/cli/registry_root.hpp"
 #include "strix/pair/mode.hpp"
+#include "strix/profile/pair_mode.hpp"
 #include "strix/deploy/route.hpp"
 #include "strix/serve/json.hpp"
 #include "../src/cli/detail.hpp"
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -922,6 +924,143 @@ void hy4_launcher_resolves_documented_drafter(const fs::path& data) {
 
 // The serving registry root (strix-serve, the MiniMax legacy server): the preferred root when it holds the registry,
 // else the shipped data directory, else the preferred root.
+// --pair-mode in the strix launcher over every registered family: the launcher asks the resolver strix-serve uses
+// (strix/profile/pair_mode.hpp), so the outcome of a family is the resolver's outcome and no family list lives in
+// the launcher. The earlier launcher admitted Qwen and DeepSeek V4.1 only.
+void pair_mode_every_family(const fs::path& data) {
+    namespace md = strix::profile::multi_device;
+    namespace pair = strix::pair;
+    const auto entries = strix::model_registry::load((data / "models/registry.toml").string());
+    const auto matrix = support::load(data / "support/matrix.toml");
+    const Probes probes;
+    const ExecutableExists exists = [](const auto&) { return true; };
+    const fs::path bin = "test bin";
+    std::set<std::string> engine_forwarded, launcher_replica, shell_forwarded, refused, planned, launched;
+    for (const auto& entry : entries) {
+        const auto description = strix::model_description::load((data / entry.description).string());
+        // The family's launch without the option; inspection skips the operands a pair route needs.
+        std::string verb;
+        Command plain;
+        for (const char* candidate : {"serve", "run"}) {
+            try {
+                plain = resolve(parse({candidate, entry.name, "--backend", "hip", "--print-effective-config", "--", "asset.bin"}),
+                                entries, matrix, probes, bin, exists, &description);
+                verb = candidate;
+                break;
+            } catch (const std::invalid_argument&) {}
+        }
+        if (verb.empty()) continue;   // no HIP route in this launcher for the family on this host
+        launched.insert(entry.family);
+        const bool through_shell = plain.executable.stem() == "strix-serve";
+        for (const auto mode : {pair::StartupMode::automatic, pair::StartupMode::replica, pair::StartupMode::split,
+                                pair::StartupMode::disaggregate}) {
+            const std::string word(pair::mode_name(mode));
+            const std::string label = entry.name + " --pair-mode " + word;
+            const std::vector<std::string> args{verb, entry.name, "--backend", "hip", "--pair-mode", word,
+                                                "--print-effective-config", "--", "asset.bin"};
+            const auto launch_it = [&] { return resolve(parse(args), entries, matrix, probes, bin, exists, &description); };
+            const auto forwarded = [&](const Command& cmd) {
+                return std::count(cmd.args.begin(), cmd.args.end(), pair::mode_argument(mode));
+            };
+            if (strix::profile::engine_reads_pair_mode(entry.family)) {
+                const auto cmd = launch_it();
+                require(forwarded(cmd) == 1 && !cmd.pair_mode && cmd.args.size() == plain.args.size() + 1U,
+                        (label + ": forwarded to the engine, nothing else changes").c_str());
+                engine_forwarded.insert(entry.family);
+                continue;
+            }
+            // What the shared resolver answers for this request.
+            md::Query query;
+            query.asset = "asset.bin";
+            std::optional<strix::serve::Json> receipt;
+            std::string refusal;
+            try {
+                receipt = strix::profile::resolve_launcher_pair_mode(mode, {entry.family, entry.name}, description,
+                                                                     std::nullopt, query, "strix");
+            } catch (const std::invalid_argument& e) { refusal = e.what(); }
+            if (!refusal.empty()) {
+                require(refusal.find("family '" + entry.family + "'") != std::string::npos, (label + ": refusal names the family").c_str());
+                refuses([&] { (void)launch_it(); }, refusal);
+                refused.insert(entry.family);
+                continue;
+            }
+            const auto cmd = launch_it();
+            if (through_shell) {
+                // strix-serve is the worker binary: it receives the option in front of the family arguments and
+                // resolves it itself, with the same resolver.
+                const auto separator = std::find(cmd.args.begin(), cmd.args.end(), "--");
+                const auto option = std::find(cmd.args.begin(), cmd.args.end(), pair::mode_argument(mode));
+                require(forwarded(cmd) == 1 && option < separator && !cmd.pair_mode,
+                        (label + ": handed to strix-serve as a shell option").c_str());
+                shell_forwarded.insert(entry.family);
+                continue;
+            }
+            require(forwarded(cmd) == 0 && std::none_of(cmd.args.begin(), cmd.args.end(), [](const std::string& arg) {
+                        return pair::is_mode_option(arg); }),
+                    (label + ": an engine that does not read the option never receives it").c_str());
+            if (receipt) {
+                require(cmd.pair_mode && cmd.pair_mode->dump() == receipt->dump(), (label + ": the resolver's receipt").c_str());
+                require(cmd.pair_mode->find("effective")->as_string() == "replica" &&
+                        cmd.pair_mode->find("requested")->as_string() == word &&
+                        cmd.pair_mode->find("resolved_by")->as_string() == "strix" &&
+                        cmd.pair_mode->find("family")->as_string() == entry.family, (label + ": receipt fields").c_str());
+                require(cmd.args == plain.args, (label + ": the worker launch is the plain whole-model launch").c_str());
+                launcher_replica.insert(entry.family);
+            } else {
+                // split / disaggregate: the declared form reaches the planner through the placement query.
+                require(!cmd.pair_mode && query.placement && cmd.placement && cmd.placement->form == *query.placement,
+                        (label + ": the declared form is the launch's placement").c_str());
+                planned.insert(entry.family);
+            }
+        }
+        // The shared option rules, for every family.
+        refuses([&] { (void)resolve(parse({verb, entry.name, "--backend", "hip", "--pair-mode", "replica", "--placement", "single",
+                                           "--print-effective-config", "--", "asset.bin"}), entries, matrix, probes, bin, exists, &description); },
+                "--pair-mode selects placement");
+        refuses([&] { (void)parse({verb, entry.name, "--pair-mode", "replica", "--pair-mode", "auto"}); }, "duplicate --pair-mode");
+        if (!strix::profile::engine_reads_pair_mode(entry.family)) {
+            refuses([&] { (void)resolve(parse({verb, entry.name, "--backend", "hip", "--pair-mode", "replica", "--print-effective-config",
+                                               "--", "asset.bin", "--pair-mode=split"}), entries, matrix, probes, bin, exists, &description); },
+                    "duplicate --pair-mode");
+            refuses([&] { (void)resolve(parse({verb, entry.name, "--backend", "hip", "--pair-mode", "replica", "--print-effective-config",
+                                               "--", "asset.bin"}), entries, matrix, probes, bin, exists); },
+                    "is resolved from its model description");
+        }
+    }
+    require(engine_forwarded == std::set<std::string>{"deepseek41", "qwen"}, "the two families whose engine reads the option");
+    std::set<std::string> lifted = launcher_replica;
+    lifted.insert(shell_forwarded.begin(), shell_forwarded.end());
+    require(!launcher_replica.empty() && lifted.size() >= 2U,
+            "families outside the earlier Qwen / DeepSeek list start their replica worker through the launcher");
+    for (const auto& family : lifted)
+        require(family != "qwen" && family != "deepseek41", "launcher-resolved families are the other ones");
+    std::set<std::string> covered = engine_forwarded;
+    for (const auto* part : {&launcher_replica, &shell_forwarded, &refused, &planned}) covered.insert(part->begin(), part->end());
+    require(covered == launched, "every family this launcher starts has a defined --pair-mode outcome");
+
+    // The receipt is written wherever the launch goes on: a comment line of --dry-run, a member of the printed
+    // effective configuration, a `pair-mode {...}` line in front of an engine that prints its own.
+    const auto& family = *launcher_replica.begin();
+    const auto entry = std::find_if(entries.begin(), entries.end(), [&](const auto& e) { return e.family == family; });
+    std::string verb = "serve";
+    std::ostringstream out;
+    const auto run_cli = [&](std::vector<std::string> args) {
+        out.str("");
+        return dispatch(parse(args), bin, data, probes, exists, out);
+    };
+    try { (void)run_cli({verb, entry->name, "--backend", "hip", "--dry-run", "--", "asset.bin"}); }
+    catch (const std::invalid_argument&) { verb = "run"; }
+    require(run_cli({verb, entry->name, "--backend", "hip", "--pair-mode", "replica", "--dry-run", "--", "asset.bin"}) == 0 &&
+            out.str().find("# pair-mode {\"schema\":\"strix-pair-mode/v1\"") != std::string::npos &&
+            out.str().find("\"resolved_by\":\"strix\"") != std::string::npos, "dry run writes the receipt");
+    const auto with_mode = out.str();
+    require(run_cli({verb, entry->name, "--backend", "hip", "--dry-run", "--", "asset.bin"}) == 0 &&
+            out.str().find("pair-mode") == std::string::npos, "no receipt without the option");
+    require(with_mode.substr(with_mode.find('\n') + 1U) == out.str(), "nothing but the receipt distinguishes the launch");
+    refuses([&] { (void)run_cli({verb, entry->name, "--pair-mode", "replica", "--dry-run"}); }, "--pair-mode requires an engine asset");
+    refuses([&] { (void)run_cli({verb, entry->name, "--backend", "cuda", "--pair-mode", "replica", "--dry-run", "--", "asset.bin"}); }, "");
+}
+
 void registry_root_fallback() {
     const auto base = fs::temp_directory_path() / "strix-cli-registry-root";
     fs::remove_all(base);
@@ -948,6 +1087,7 @@ int main() {
         inkling_launcher_routes_native_cli(STRIX_CLI_BUILD_DATA);
         qwen4_cuda_route(STRIX_CLI_BUILD_DATA);
         qwen4_hip_route_parity(STRIX_CLI_BUILD_DATA);
+        pair_mode_every_family(STRIX_CLI_BUILD_DATA);
         registry_root_fallback();
         readme_commands_resolve(STRIX_CLI_README, STRIX_CLI_BUILD_DATA);
         return 0;

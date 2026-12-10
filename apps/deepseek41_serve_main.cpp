@@ -2537,11 +2537,15 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     }
     serve::GenerationQueue queue(a.max_queue);
     // The execution this worker serves (replica router admission, dispatch check): equal on equal launches.
-    bind_worker_status(config.deployment, a, execution_identity(a), [&] {
+    // With a KV pool the status also carries the pool's layout (its size and its bytes per pooled position), which a
+    // replica router started with --kv-bytes-per-token worker reserves against kv_bytes_free.
+    const std::uint64_t kv_pool_bytes = a.pool != 0U ? fwd.pool_bytes() : 0U;
+    bind_worker_status(config.deployment, a, execution_identity(a), [&, kv_pool_bytes] {
         const auto q = queue.snapshot();
         const std::lock_guard lock(state.mutex);
-        return serve::ServeCapacity{a.slots, state.busy,
-            a.pool ? std::optional<std::uint64_t>{state.kv_bytes_free} : std::nullopt, q.queued};
+        if (a.pool != 0U)
+            return serve::pooled_kv_capacity(a.slots, state.busy, q.queued, state.kv_bytes_free, kv_pool_bytes, a.pool);
+        return serve::ServeCapacity{a.slots, state.busy, std::nullopt, q.queued};
     });
     config.on_drain = [&] {
         state.draining.store(true);

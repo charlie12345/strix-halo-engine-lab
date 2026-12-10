@@ -52,9 +52,13 @@ KV capacity: generation requests reserve `estimated tokens x KV bytes per token`
 until they complete, against that worker's reported `kv_bytes_free`. Reservation is opt-in: by default
 (`--kv-bytes-per-token 0`) KV capacity is left out of placement. `--kv-bytes-per-token N` sets the bytes per token;
 `--kv-bytes-per-token worker` takes the value a worker publishes in its status capacity (`kv_bytes_per_token`, the
-largest among healthy replicas) and reserves nothing while none publishes one. The router reads that field; no
-worker publishes it yet. The estimate includes the request's `max_tokens`, so with reservation on, a request larger
-than every worker's free KV is answered 503. A named session receives a retryable 503 while its healthy holder
+largest among healthy replicas) and reserves nothing while none publishes one. A worker publishes
+`kv_bytes_per_token` and `kv_bytes_total` beside `kv_bytes_free` when it serves from a shared KV pool: the pool's
+size and its bytes per pooled position, rounded up (the DeepSeek V4.1 server started with `pool_positions`). A
+worker that reports no free KV publishes neither, and with reservation on a worker whose free KV is unknown is
+never chosen, so use `worker` only when every replica publishes the three fields (see `GET /api/status` on a
+worker). The estimate includes the request's `max_tokens`, so with reservation on, a request larger than every
+worker's free KV is answered 503. A named session receives a retryable 503 while its healthy holder
 lacks room.
 
 ## Opt-in policies

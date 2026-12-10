@@ -52,9 +52,13 @@ Capacidad de KV: las peticiones de generación reservan `tokens estimados x byte
 donde se colocan hasta que terminan, contra el `kv_bytes_free` que informa ese worker. La reserva es opcional: por
 defecto (`--kv-bytes-per-token 0`) la capacidad de KV no interviene en la colocación. `--kv-bytes-per-token N` fija
 los bytes por token; `--kv-bytes-per-token worker` toma el valor que un worker publica en la capacidad de su estado
-(`kv_bytes_per_token`, el mayor entre las réplicas sanas) y no reserva nada mientras ninguno lo publique. El router
-lee ese campo; ningún worker lo publica todavía. La estimación incluye el `max_tokens` de la petición, así que con
-la reserva activa una petición mayor que el KV libre de todos los workers recibe un 503. Una sesión con nombre
+(`kv_bytes_per_token`, el mayor entre las réplicas sanas) y no reserva nada mientras ninguno lo publique. Un worker
+publica `kv_bytes_per_token` y `kv_bytes_total` junto a `kv_bytes_free` cuando sirve desde un pool de KV
+compartido: el tamaño del pool y sus bytes por posición, redondeados hacia arriba (el servidor de DeepSeek V4.1
+arrancado con `pool_positions`). Un worker que no informa KV libre no publica ninguno de los dos, y con la reserva
+activa nunca se elige un worker cuyo KV libre se desconoce, así que usa `worker` solo cuando todas las réplicas
+publican los tres campos (consulta `GET /api/status` en un worker). La estimación incluye el `max_tokens` de la
+petición, así que con la reserva activa una petición mayor que el KV libre de todos los workers recibe un 503. Una sesión con nombre
 recibe un 503 reintentable mientras su réplica, sana, no tenga sitio.
 
 ## Políticas opcionales

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2012. Undocumented: 952. Unreferenced candidates: 202.
+Switches: 2014. Undocumented: 954. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -398,10 +398,12 @@ Removal candidates, not proven dead.
 | `STRIX_DIST_HOST_CHUNK_BYTES` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DIST_HOST_CRC_OVERLAP` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DIST_HOST_D2H_KERNEL_BYTES` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DIST_HOST_PIPELINED` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_LATENCY_TRACE` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DIST_PROGRESS_CPU` | text | site | unclassified | `docs/engine/transport/staged-readiness.md` |
 | `STRIX_DIST_PROGRESS_SPIN_US` | text | site | unclassified | `docs/engine/transport/staged-readiness.md` |
 | `STRIX_DIST_ROUTE` | text | site | unclassified | `docs/coord/transport-routing.md` |
+| `STRIX_DIST_SINGLE_CRC` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_SPIN_US` | number | site | unclassified | `docs/engine/transport/staged-readiness.md` |
 | `STRIX_DIST_STAGED_READY_BYTES` | text | site | unclassified | `docs/README.md` |
 | `STRIX_DIST_STAGING` | text | site | unclassified | `docs/decisions/decision-register.md` |
@@ -413,7 +415,7 @@ Removal candidates, not proven dead.
 | `STRIX_DIST_USB4_INTEGRITY` | flag | on | unclassified | `docs/coord/transport-routing.md` |
 | `STRIX_DIST_USB4_LAYOUT` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_USB4_MIN_PART` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_DIST_USB4_SMALL_RESEND` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_DIST_USB4_SMALL_RESEND` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_USB4_SPIN` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_DIST_USB4_STREAMS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_USB4_TIMEOUT_MS` | text | site | unclassified | `docs/decisions/decision-register.md` |

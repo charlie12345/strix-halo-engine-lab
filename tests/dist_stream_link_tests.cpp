@@ -597,7 +597,9 @@ void test_size_mismatch() {
 
 // Random faults (kinds, directions, streams, offsets) over two rounds of traffic on four streams: every run either
 // delivers every byte exactly or fails by name (here: always repaired, a handful of faults never exhausts the resends).
-void test_random(unsigned seed) {
+// repair = false is the default small-message contract (no copy, no resend): a fault that lands in a small unit may
+// stop the run, by name; it never delivers a wrong byte.
+void test_random(unsigned seed, bool repair = true) {
     std::uint32_t x = seed * 747796405U + 2891336453U;
     const auto next = [&] {
         x ^= x << 13U;
@@ -617,8 +619,255 @@ void test_random(unsigned seed) {
     std::array<bool, 2> bad{};
     std::string state;
     const auto errors = run_pair(4, faults, [&](dist::Transport& t, int r) { traffic(t, r, 2, &bad[static_cast<std::size_t>(r)]); }, &state);
-    require(errors[0].empty() && errors[1].empty(), "random seed " + std::to_string(seed) + ": " + errors[0] + " / " + errors[1]);
-    require(!bad[0] && !bad[1], "random seed " + std::to_string(seed) + ": bytes equal");
+    if (repair) require(errors[0].empty() && errors[1].empty(), "random seed " + std::to_string(seed) + ": " + errors[0] + " / " + errors[1]);
+    require(!bad[0] && !bad[1], "random seed " + std::to_string(seed) + (repair ? ": bytes equal" : " (small messages not resent): bytes equal"));
+}
+
+// ---- CRC-32C folding: the digest of a run from the digests of its parts ----
+void test_crc_fold() {
+    std::uint32_t x = 0x9e3779b9U;
+    const auto next = [&] {
+        x ^= x << 13U;
+        x ^= x >> 17U;
+        x ^= x << 5U;
+        return x;
+    };
+    bool multiply = true, shift = true;
+    for (int i = 0; i < 20000; ++i) {
+        const auto a = next(), b = next();
+        multiply = multiply && dist::link::gf_multiply(a, b) == strix::xport::crc32c_multiply(a, b);
+    }
+    for (const std::uint64_t n : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{63}, std::uint64_t{64}, std::uint64_t{4096}, std::uint64_t{262144},
+                                  std::uint64_t{4194304 + 128}, (std::uint64_t{1} << 40U) + 12345U})
+        shift = shift && dist::link::crc_shift(n) == strix::xport::crc32c_shift(n);
+    require(multiply, "crc fold: the carry-less multiply equals the reference bit loop");
+    require(shift, "crc fold: the shift factors equal the reference");
+    // Any cut of a buffer into parts (empty parts too): the fold equals one pass over the whole.
+    const auto data = pattern((3U << 20) + 777U, 99U);
+    bool concat = true;
+    for (int round = 0; round < 40; ++round) {
+        const std::size_t parts = 1U + next() % 8U;
+        std::vector<std::size_t> sizes(parts, 0U);
+        std::size_t left = round == 0 ? data.size() : 1U + next() % data.size();
+        const std::size_t total = left;
+        for (std::size_t k = 0; k + 1U < parts; ++k) {
+            sizes[k] = next() % 4U == 0U ? 0U : next() % (left + 1U);
+            left -= sizes[k];
+        }
+        sizes[parts - 1U] = left;
+        std::vector<std::uint32_t> crcs;
+        std::size_t at = 0;
+        for (const auto n : sizes) {
+            crcs.push_back(dist::crc32c(std::span<const std::byte>(data.data() + at, n)));
+            at += n;
+        }
+        concat = concat && dist::link::crc_concat(crcs, sizes) == dist::crc32c(std::span<const std::byte>(data.data(), total));
+    }
+    require(concat, "crc fold: the fold of the parts' CRCs equals the CRC of the whole");
+    // The cost of one striped message's digest: four parts folded (three shifts and multiplies), no payload read.
+    const std::array<std::uint32_t, 4> crcs{next(), next(), next(), next()};
+    const std::array<std::size_t, 4> sizes{1048576U + 32U, 1048576U + 32U, 1048576U + 32U, 1048576U + 32U};
+    std::uint32_t sink = 0;
+    const int rounds = 200000;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < rounds; ++i) sink ^= dist::link::crc_concat(crcs, sizes) + static_cast<std::uint32_t>(i);
+    const auto fold_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / rounds;
+    const auto s1 = dist::link::crc_shift(sizes[0]);
+    const auto t1 = std::chrono::steady_clock::now();
+    for (int i = 0; i < rounds; ++i) {
+        std::uint32_t crc = crcs[0] + static_cast<std::uint32_t>(i);
+        for (std::size_t k = 1; k < 4U; ++k) crc = dist::link::crc_append(crc, crcs[k], s1);
+        sink ^= crc;
+    }
+    const auto append_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t1).count() / rounds;
+    std::printf("  crc fold of 4 parts: %.1f ns with the shift factors computed, %.1f ns with them known (host CPU, sink %08x)\n", fold_ns,
+                append_ns, sink);
+}
+
+// exchange_verified(): the digests the links folded equal one CRC-32C pass over each buffer, on the eager path and on
+// the stream threads, clean and across a repaired fault.
+void test_verified_digests(const char* what, std::vector<Fault> faults) {
+    std::array<bool, 2> bad{};
+    std::array<int, 2> unverified{};
+    const auto errors = run_pair(2, std::move(faults), [&](dist::Transport& t, int r) {
+        auto* links = dynamic_cast<dist::link::VerifiedExchange*>(&t);
+        if (!links) throw std::runtime_error("the USB4 host transport exposes its links");
+        const auto rank = static_cast<std::size_t>(r);
+        unsigned seed = 300;
+        for (const std::size_t size : {std::size_t{1}, std::size_t{128}, std::size_t{4096}, std::size_t{65536}, std::size_t{65537},
+                                       std::size_t{300} * 1024U, std::size_t{1} << 20U, (std::size_t{5} << 20U) + 3U})
+            for (const std::size_t eager : {std::size_t{0}, std::size_t{65536}}) {
+                const auto a = pattern(size, seed), b = pattern(size, seed + 1000U);
+                ++seed;
+                const auto& out = r == 0 ? a : b;
+                std::vector<std::byte> in(size);
+                dist::link::ExchangeDigests d;
+                links->exchange_verified(out, in, eager, &d);
+                if (in != (r == 0 ? b : a)) bad[rank] = true;
+                if (!d.verified) ++unverified[rank];
+                else if (d.tx_crc32c != dist::crc32c(out) || d.rx_crc32c != dist::crc32c(in)) bad[rank] = true;
+            }
+    });
+    require(errors[0].empty() && errors[1].empty(), std::string(what) + ": " + errors[0] + " / " + errors[1]);
+    require(!bad[0] && !bad[1], std::string(what) + ": bytes equal and every reported digest is the CRC-32C of its buffer");
+    require(unverified[0] == 0 && unverified[1] == 0, std::string(what) + ": every exchange reports its digests (" +
+                                                          std::to_string(unverified[0]) + " / " + std::to_string(unverified[1]) + " without)");
+}
+
+// exchange_pipelined(): a run of chunks out of one slab, no acknowledgement wait between them, one settle at the end.
+void test_pipelined_transport(const char* what, std::vector<Fault> faults, bool expect_repair) {
+    const std::size_t chunk = (std::size_t{1} << 20U) + 128U, chunks = 5U;
+    std::array<bool, 2> bad{};
+    std::string state;
+    const auto errors = run_pair(2, std::move(faults), [&](dist::Transport& t, int r) {
+        auto* links = dynamic_cast<dist::link::VerifiedExchange*>(&t);
+        if (!links) throw std::runtime_error("the USB4 host transport exposes its links");
+        const auto rank = static_cast<std::size_t>(r);
+        for (unsigned round = 0; round < 2U; ++round) {
+            const auto mine = pattern(chunk * chunks - 4000U, 500U + round * 2U + static_cast<unsigned>(r));
+            const auto theirs = pattern(mine.size(), 500U + round * 2U + static_cast<unsigned>(1 - r));
+            std::vector<std::byte> in(mine.size());
+            std::uint32_t sent = 0, received = 0;
+            for (std::size_t at = 0, k = 0; at < mine.size(); at += chunk, ++k) {
+                const auto n = std::min(chunk, mine.size() - at);
+                dist::link::ExchangeDigests d;
+                links->exchange_pipelined({mine.data() + at, n}, {in.data() + at, n}, at + chunk >= mine.size(), &d);
+                if (!d.verified) d = {dist::crc32c({mine.data() + at, n}), dist::crc32c({in.data() + at, n}), true};
+                const auto shift = dist::link::crc_shift(n);
+                sent = k == 0U ? d.tx_crc32c : dist::link::crc_append(sent, d.tx_crc32c, shift);
+                received = k == 0U ? d.rx_crc32c : dist::link::crc_append(received, d.rx_crc32c, shift);
+            }
+            links->settle_pipelined();
+            if (in != theirs || sent != dist::crc32c(mine) || received != dist::crc32c(theirs)) bad[rank] = true;
+            // a small exchange between the runs (the collective's seal has this shape)
+            std::array<std::uint32_t, 2> seal{sent, received}, peer{};
+            links->exchange_verified(std::as_bytes(std::span(seal)), std::as_writable_bytes(std::span(peer)), 0, nullptr);
+            if (peer[0] != received || peer[1] != sent) bad[rank] = true;
+        }
+    }, &state);
+    require(errors[0].empty() && errors[1].empty(), std::string(what) + ": " + errors[0] + " / " + errors[1]);
+    require(!bad[0] && !bad[1], std::string(what) + ": bytes and collective digests equal");
+    require((state.find("REPAIRED") != std::string::npos) == expect_repair, std::string(what) + ": integrity line: " + state);
+}
+
+// Two links on one socket pair, each driven by its own thread (no transport, no relay): what the link itself keeps.
+struct LinkPair {
+    int sv[2] = {-1, -1};
+    LinkPair() {
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) throw std::runtime_error("socketpair");
+        for (const int fd : sv) {
+            const int flags = ::fcntl(fd, F_GETFL);
+            if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) throw std::runtime_error("non-blocking socketpair");
+        }
+    }
+    ~LinkPair() {
+        ::close(sv[0]);
+        ::close(sv[1]);
+    }
+};
+bool has(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
+
+// Pipelined chunks stay in the caller's slab (no copy) and are all acknowledged at the settle; small messages sent
+// while those chunks are still unacknowledged take no copy either (the queue being non-empty used to force one).
+void test_link_pipelined_no_copy() {
+    LinkPair pair;
+    dist::link::Options options;
+    options.timeout = std::chrono::milliseconds(4000);
+    options.piece = 65536;
+    dist::link::Link a(pair.sv[0], "a", options), b(pair.sv[1], "b", options);
+    const std::size_t chunk = 300000, chunks = 4;
+    const auto slab = pattern(chunk * chunks, 71U);
+    const auto small = pattern(900, 72U);
+    std::vector<std::byte> got(slab.size()), got_small(small.size() * chunks);
+    std::string peer_error;
+    std::thread peer([&] {
+        try {
+            for (std::size_t k = 0; k < chunks; ++k) {
+                b.receive({got.data() + k * chunk, chunk});
+                b.receive({got_small.data() + k * small.size(), small.size()});
+            }
+        } catch (const std::exception& e) { peer_error = e.what(); }
+    });
+    std::string error;
+    try {
+        for (std::size_t k = 0; k < chunks; ++k) {
+            a.send_pipelined({slab.data() + k * chunk, chunk}, k + 1U == chunks);
+            // a small message behind unacknowledged chunks, sent the way the eager loop does (not retained, no copy)
+            const auto use = a.hold();
+            a.begin_send(small, false);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            while (!a.send_written()) {
+                if (!a.progress(false)) std::this_thread::sleep_for(std::chrono::microseconds(50));
+                if (std::chrono::steady_clock::now() > deadline) throw std::runtime_error("small send stalled");
+            }
+        }
+        a.settle();
+    } catch (const std::exception& e) { error = e.what(); }
+    peer.join();
+    require(error.empty() && peer_error.empty(), "link pipelined: " + error + " / " + peer_error);
+    bool smalls = true;
+    for (std::size_t k = 0; k < chunks; ++k) smalls = smalls && std::equal(small.begin(), small.end(), got_small.begin() + static_cast<std::ptrdiff_t>(k * small.size()));
+    require(got == slab && smalls, "link pipelined: chunks and the small messages between them arrive intact");
+    require(has(a.summary(), "retained 0 B") && a.clean() && b.clean(), "link pipelined: no copy was kept, nothing was resent: " + a.summary());
+    require(!a.retaining(), "link pipelined: nothing refers to the slab after the settle");
+}
+
+// A pipelined chunk whose acknowledgement is lost (the relay drops the peer's first frame), followed by a small
+// message that was sent without a copy: the acknowledgement clock resends the chunk's pieces from the slab, passes
+// over the small message (already delivered, not resendable), and the settle completes with intact data.
+void test_link_resend_skips_unretained() {
+    Relay relay(1, {{Fault::drop, 0, 1, 0}}, false);
+    struct { int sv[2]; } pair{{relay.fds(0)[0], relay.fds(1)[0]}};
+    for (const int fd : pair.sv) {
+        const int flags = ::fcntl(fd, F_GETFL);
+        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) throw std::runtime_error("non-blocking relay end");
+    }
+    dist::link::Options options;
+    options.timeout = std::chrono::milliseconds(4000);
+    options.ack = std::chrono::milliseconds(50);
+    options.piece = 65536;
+    dist::link::Link a(pair.sv[0], "a", options), b(pair.sv[1], "b", options);
+    const auto chunk = pattern(200000, 81U), small = pattern(700, 82U);
+    std::vector<std::byte> got(chunk.size()), got_small(small.size());
+    std::atomic<bool> stop{false};
+    std::string peer_error;
+    std::thread peer([&] {
+        try {
+            // The dropped frame must be the only acknowledgement of the chunk. b sends its lazy ACK 1 ms after the
+            // first piece that asked for it: with the chunk trickling in through the relay on a busy host, a partial
+            // ACK and then a cumulative one would go out, and losing the first would need no resend. Starting once
+            // the whole chunk waits in the socket buffers (about 400 KB between the ranks), b takes it in one burst.
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            b.receive(got);
+            b.receive(got_small);
+            const auto use = b.hold();
+            while (!stop.load()) {  // the peer keeps reading (duplicates of what it already has) and answers them
+                if (!b.progress(true)) std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        } catch (const std::exception& e) { peer_error = e.what(); }
+    });
+    std::string error;
+    try {
+        a.send_pipelined(chunk, false);
+        {
+            const auto use = a.hold();
+            a.begin_send(small, false);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            while (!a.send_written()) {
+                if (!a.progress(false)) std::this_thread::sleep_for(std::chrono::microseconds(50));
+                if (std::chrono::steady_clock::now() > deadline) throw std::runtime_error("small send stalled");
+            }
+        }
+        a.settle();
+    } catch (const std::exception& e) { error = e.what(); }
+    stop = true;
+    peer.join();
+    require(error.empty() && peer_error.empty(), "resend past an unretained message: " + error + " / " + peer_error);
+    require(got == chunk && got_small == small, "resend past an unretained message: bytes equal");
+    require(!a.retaining() && has(a.summary(), "retained 0 B"), "resend past an unretained message: settled without a copy: " + a.summary());
+    require(relay.applied() > 0 && !has(a.summary(), "ack timeouts 0,") && !has(b.summary(), "duplicates 0,"),
+            "resend past an unretained message: the acknowledgement clock resent the chunk: " + a.summary() + " | " + b.summary());
+    std::printf("  resend past an unretained message: %s | %s\n", a.summary().c_str(), b.summary().c_str());
 }
 
 // Host cost of the integrity layer (no relay: socket pairs straight between the ranks, faster than a USB4 stream, so
@@ -674,8 +923,11 @@ int main() {
     std::printf("repairs:\n");
     test_repaired("drop mid message 0->1", {Fault::drop, 3u << 20, 0, 0});
     test_repaired("drop mid message 1->0 stream 1", {Fault::drop, 2u << 20, 1, 1});
+    // Small messages are sent without a copy by default (STRIX_DIST_USB4_SMALL_RESEND=0): repairing one needs the switch.
+    ::setenv("STRIX_DIST_USB4_SMALL_RESEND", "1", 1);
     test_repaired("drop first small unit", {Fault::drop, 10, 0, 0});
     test_repaired("damage small payload", {Fault::damage, 64 + 30, 1, 0});
+    ::unsetenv("STRIX_DIST_USB4_SMALL_RESEND");
     test_repaired("damage payload byte", {Fault::damage, (1u << 20) + 12345, 0, 0});
     test_repaired("damage header byte", {Fault::damage, (4u << 20) + 3, 1, 0});
     test_repaired("duplicate frame", {Fault::duplicate, (2u << 20) + 7, 0, 1});
@@ -688,7 +940,20 @@ int main() {
     test_dead_direction();
     test_small_damage();
     test_size_mismatch();
+    ::setenv("STRIX_DIST_USB4_SMALL_RESEND", "1", 1);
     for (unsigned seed = 1; seed <= 12; ++seed) test_random(seed);
+    ::unsetenv("STRIX_DIST_USB4_SMALL_RESEND");
+    for (unsigned seed = 1; seed <= 12; ++seed) test_random(seed, false);
+    std::printf("digests and pipelined chunks:\n");
+    test_crc_fold();
+    test_verified_digests("verified digests (clean)", {});
+    test_verified_digests("verified digests (drop mid message)", {{Fault::drop, 3u << 20, 0, 0}});
+    test_verified_digests("verified digests (damage payload)", {{Fault::damage, (2u << 20) + 4321, 1, 1}});
+    test_pipelined_transport("pipelined chunks (clean)", {}, false);
+    test_pipelined_transport("pipelined chunks (drop mid chunk)", {{Fault::drop, (1u << 20) + 5000, 0, 0}}, true);
+    test_pipelined_transport("pipelined chunks (damage, other direction)", {{Fault::damage, (2u << 20) + 99, 1, 1}}, true);
+    test_link_pipelined_no_copy();
+    test_link_resend_skips_unretained();
     if (::strix::levers::raw("STRIX_LINK_TEST_COST")) {
         ::setenv("STRIX_DIST_USB4_INTEGRITY", "0", 1);
         cost("integrity off");

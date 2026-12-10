@@ -11,7 +11,11 @@
 //  - transfer() is one way on every route of the default table (host <= 64 KiB, device <= 1 MiB, mixed above):
 //    the bytes arrive, nothing travels in the unused direction (host or device), no early receive is posted; a
 //    deferred CRC rides one-way messages per direction (a corrupted one fails at the receiving rank);
-//  - a device engine without a one-way form: transfer() refuses device and mixed routes on both ranks, keeps the host one.
+//  - a device engine without a one-way form: transfer() refuses device and mixed routes on both ranks, keeps the host one;
+//  - the chunked host pipeline over integrity links (socket pairs under the USB4 host transport): the single-CRC
+//    contract and the pipelined chunks deliver the same bytes as the two-pass contract (each switch alone and both),
+//    a collective digest that differs from the peer's seal fails the collective by name, and a transport that hides
+//    its links keeps the two-pass contract (damage above the links is still caught).
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/dist/host_copy.hpp"
@@ -19,6 +23,13 @@
 #include "strix/pair/gather_link.hpp"
 #include "strix/pair/segmented_merge.hpp"
 #include "strix/levers.hpp"
+
+#include "dist_stream_link.hpp"
+
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <csignal>
 
 #include <algorithm>
 #include <array>
@@ -610,6 +621,153 @@ void segmented_merge() {
         });
     expect(wide.back() == 9 && scalar_control == 38, "runtime segmented merge accepts frames above eight rows");
 }
+
+// A transport over integrity links that can misreport one collective digest (the links' fold disagreeing with the
+// bytes: what a stripe put in the wrong place would look like), or hide its links altogether.
+class LinkFault final : public Transport, public link::VerifiedExchange {
+    std::unique_ptr<Transport> inner_;
+    link::VerifiedExchange* links_;
+    long bend_at_;
+    long seen_ = 0;
+public:
+    std::atomic<unsigned> pipelined{0}, verified{0}, settles{0};
+    LinkFault(std::unique_ptr<Transport> inner, long bend_at)
+        : inner_(std::move(inner)), links_(dynamic_cast<link::VerifiedExchange*>(inner_.get())), bend_at_(bend_at) {
+        if (!links_) throw std::logic_error("LinkFault needs a transport with integrity links");
+    }
+    bool verifies_delivery() const noexcept override { return inner_->verifies_delivery(); }
+    void send(std::span<const std::byte> b) override { inner_->send(b); }
+    void receive(std::span<std::byte> b) override { inner_->receive(b); }
+    void exchange(std::span<const std::byte> out, std::span<std::byte> in) override { inner_->exchange(out, in); }
+    std::string name() const override { return inner_->name(); }
+    std::string state() const override { return inner_->state(); }
+    void abort(const std::string& reason) override { inner_->abort(reason); }
+    void exchange_verified(std::span<const std::byte> out, std::span<std::byte> in, std::size_t eager_bytes,
+                           link::ExchangeDigests* digests) override {
+        ++verified;
+        links_->exchange_verified(out, in, eager_bytes, digests);
+        bend(digests);
+    }
+    void exchange_pipelined(std::span<const std::byte> out, std::span<std::byte> in, bool last, link::ExchangeDigests* digests) override {
+        ++pipelined;
+        links_->exchange_pipelined(out, in, last, digests);
+        bend(digests);
+    }
+    void settle_pipelined() override {
+        ++settles;
+        links_->settle_pipelined();
+    }
+    void release_pipelined() noexcept override { links_->release_pipelined(); }
+private:
+    void bend(link::ExchangeDigests* digests) {
+        if (digests && seen_++ == bend_at_) digests->rx_crc32c ^= 0x00010000U;
+    }
+};
+
+struct LinkPairOptions {
+    long bend_rank1_at = -1;  // LinkFault on both ranks; rank 1 misreports this digest
+    long flip_rank1_at = -1;  // Counting on both ranks (the links are hidden); rank 1's received message `at` is damaged
+    std::chrono::milliseconds timeout{20000};  // per-stream no-progress limit
+};
+// Two communicators over two socket-pair streams each, under the USB4 host transport with its integrity links.
+std::array<std::unique_ptr<Communicator>, 2> link_pair(std::size_t max_bytes, const LinkPairOptions& o, std::array<LinkFault*, 2>* faults = nullptr) {
+    std::array<std::vector<int>, 2> fds;
+    for (int stream = 0; stream < 2; ++stream) {
+        int sv[2];
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) throw std::runtime_error("socketpair");
+        fds[0].push_back(sv[0]);
+        fds[1].push_back(sv[1]);
+    }
+    std::array<std::unique_ptr<Communicator>, 2> ranks;
+    for (unsigned r = 0; r < 2U; ++r) {
+        auto host = usb4_host_descriptors(fds[r], {"s0", "s1"}, {3U, 2U}, 4096, o.timeout);
+        const Group group{r, 2U, 1U, 0x7465737400000002ULL};
+        if (o.flip_rank1_at >= 0) {
+            ranks[r] = std::make_unique<Communicator>(group, std::make_unique<Counting>(std::move(host), r == 1U ? o.flip_rank1_at : -1L, true), max_bytes);
+        } else if (o.bend_rank1_at >= 0 || faults) {
+            auto fault = std::make_unique<LinkFault>(std::move(host), r == 1U ? o.bend_rank1_at : -1L);
+            if (faults) (*faults)[r] = fault.get();
+            ranks[r] = std::make_unique<Communicator>(group, std::move(fault), max_bytes);
+        } else {
+            ranks[r] = std::make_unique<Communicator>(group, std::move(host), max_bytes);
+        }
+    }
+    return ranks;
+}
+std::array<std::string, 2> run_links(std::array<std::unique_ptr<Communicator>, 2>& ranks, const std::function<void(unsigned, Communicator&)>& body) {
+    std::array<std::string, 2> errors;
+    auto one = [&](unsigned r) {
+        try { body(r, *ranks[r]); } catch (const std::exception& e) { errors[r] = e.what(); }
+    };
+    std::thread peer(one, 1U);
+    one(0U);
+    peer.join();
+    return errors;
+}
+// A chunked collective each way (three chunks, the last one short and odd), twice, then a small one.
+void bulk_round(unsigned rank, Communicator& c, std::size_t n) {
+    std::vector<std::byte> out(n), in(n);
+    for (unsigned salt = 1; salt <= 2U; ++salt) {
+        for (std::size_t i = 0; i < n; ++i) out[i] = pattern(rank, i, salt);
+        std::fill(in.begin(), in.end(), std::byte{0});
+        c.exchange(nullptr, out.data(), in.data(), n, Tag{static_cast<std::uint32_t>(TagKind::raw_slots), salt, 40U + salt});
+        for (std::size_t i = 0; i < n; ++i)
+            if (in[i] != pattern(1U - rank, i, salt)) throw std::runtime_error("pipeline payload differs at " + std::to_string(i));
+    }
+    device_control(c, rank, 77U);
+}
+void pipeline_over_links() {
+    // The socket pairs stand in for the USB4 device descriptors, whose writes never raise SIGPIPE: a rank that fails
+    // closes its streams while the peer may still be writing (the failure cases below), which must be an error, not a signal.
+    if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) expect(false, "ignore SIGPIPE");
+    const std::size_t chunk = std::size_t{1} << 20U, n = 2U * chunk + 12345U;
+    setenv("STRIX_DIST_HOST_CHUNK_BYTES", "1048576", 1);
+    const auto variant = [&](const char* label, const char* single, const char* pipelined) {
+        if (single) setenv("STRIX_DIST_SINGLE_CRC", single, 1);
+        if (pipelined) setenv("STRIX_DIST_HOST_PIPELINED", pipelined, 1);
+        std::array<LinkFault*, 2> faults{};
+        auto ranks = link_pair(n, {}, &faults);
+        const auto errors = run_links(ranks, [&](unsigned r, Communicator& c) { bulk_round(r, c, n); });
+        expect(errors[0].empty() && errors[1].empty(), std::string("pipeline over links (") + label + "): " + errors[0] + " / " + errors[1]);
+        const bool want_single = !single, want_pipelined = !pipelined;
+        // per rank: 2 collectives x 3 chunks; single CRC adds one seal per collective on the verified path
+        const unsigned chunks = faults[0]->pipelined.load(), verified = faults[0]->verified.load(), settles = faults[0]->settles.load();
+        expect(chunks == (want_pipelined ? 6U : 0U), std::string(label) + ": pipelined chunk exchanges " + std::to_string(chunks));
+        expect(settles == (want_pipelined ? 2U : 0U), std::string(label) + ": one settle per collective, " + std::to_string(settles));
+        expect(verified == (want_single ? (want_pipelined ? 2U : 8U) : 0U), std::string(label) + ": verified exchanges " + std::to_string(verified));
+        const auto state = ranks[0]->transport().state();
+        expect(state.find("usb4 integrity: clean") != std::string::npos, std::string(label) + ": links clean: " + state);
+        unsetenv("STRIX_DIST_SINGLE_CRC");
+        unsetenv("STRIX_DIST_HOST_PIPELINED");
+    };
+    variant("single CRC + pipelined (default)", nullptr, nullptr);
+    variant("two-pass + pipelined", "0", nullptr);
+    variant("single CRC, acknowledged chunks", nullptr, "0");
+    variant("two-pass, acknowledged chunks", "0", "0");
+    {  // plain transport object (no wrapper): the default path end to end
+        auto ranks = link_pair(n, {});
+        const auto errors = run_links(ranks, [&](unsigned r, Communicator& c) { bulk_round(r, c, n); });
+        expect(errors[0].empty() && errors[1].empty(), "pipeline over links (plain): " + errors[0] + " / " + errors[1]);
+    }
+    {  // rank 1's fold of the second chunk disagrees with what rank 0 sent: the seal fails the collective by name
+        LinkPairOptions o;
+        o.bend_rank1_at = 1;
+        auto ranks = link_pair(n, o);
+        const auto errors = run_links(ranks, [&](unsigned r, Communicator& c) { bulk_round(r, c, n); });
+        expect(errors[1].find("collective seal") != std::string::npos, "a collective digest that differs from the seal is named: " + errors[1]);
+        expect(!errors[0].empty(), "the peer of a failed seal stops too: " + errors[0]);
+    }
+    {  // links hidden behind a wrapper: the two-pass contract stays and catches damage above the links
+        LinkPairOptions o;
+        o.flip_rank1_at = 1;
+        o.timeout = std::chrono::milliseconds(2000);  // the wrapper does not pass the abort on: the peer waits this long
+        auto ranks = link_pair(n, o);
+        const auto errors = run_links(ranks, [&](unsigned r, Communicator& c) { bulk_round(r, c, n); });
+        expect(errors[1].find("payload CRC mismatch") != std::string::npos && errors[1].find("seal") == std::string::npos,
+               "a transport without visible links keeps the payload CRC: " + errors[1]);
+    }
+    unsetenv("STRIX_DIST_HOST_CHUNK_BYTES");
+}
 } // namespace
 
 int main() {
@@ -638,6 +796,8 @@ int main() {
     (void)gather_loopback(3U, false);
     (void)gather_loopback(4U, false);
     segmented_merge();
+    std::fputs("[dist-contract] starting pipeline_over_links\n", stderr);
+    pipeline_over_links();
     if (failures) {
         std::fprintf(stderr, "dist exchange contract: %d failure(s)\n", failures);
         return 1;

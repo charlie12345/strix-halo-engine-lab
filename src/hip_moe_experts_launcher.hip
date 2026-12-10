@@ -4905,21 +4905,32 @@ void a8_serial_rows_enqueue(std::span<const ExecutionDispatchContext> rows, cons
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
 }
 // A window or cohort step of a layer whose banks are a bound rot-lut pack (rot_lut_routed_banks), as the grouped
-// rot-lut trait of the exact union (moe_core/hip_moe_rot_lut_rows.inc): the union plan of the wave chain (same plan
-// words and status), one A8 stage of the step's rows, gate and up grouped by touched expert, the family's activation,
-// one A8 stage of the pairs' activation rows, the grouped down with each row's slot-ordered sum, and the commit. The
-// launch count does not depend on the row or expert count; every touched expert's rows are read once per matrix (no
-// launch per expert, no walk per pair). Each row's values are the bits of its plain step
-// (launch_rot_lut_routed_rows): the same stage, tile step and fold order, the same activation and accumulation chain.
+// rot-lut trait of the exact union (moe_core/hip_moe_rot_lut_rows.inc) on the union plan of the wave chain (same plan
+// words and status): one A8 stage of the step's rows; gate, up and the family's activation grouped by touched expert
+// in one launch; one A8 stage of the pairs' activation rows; the down of every pair, one block per (64 outputs,
+// touched expert), into the step's pair rows; each row's slot-ordered sum and its BF16 commit in one launch. The
+// launch count does not depend on the row or expert count, and every touched expert's rows are read once per matrix
+// and step (no launch per expert, no walk per pair, no second read for a wide step). Each row's values are the bits
+// of its plain step (launch_rot_lut_routed_rows): the same stage, tile step and fold order, the same activation and
+// accumulation statements. `count` rows are committed; the rows from `active` on are outside the union (zero).
+// fused = false is the schedule before it (STRIX_ROT_LUT_ROWS_FUSED=0, same bits): gate and up in two launches, the
+// family's activation kernel, the down that walks the touched experts in every block of a row band, the family's
+// commit kernel.
+bool rot_lut_rows_fused() {
+    static const bool fused = strix::envcfg::flag("STRIX_ROT_LUT_ROWS_FUSED", true);
+    return fused;
+}
 template <template <class> class Addr>
 void rot_lut_rows_enqueue(const RotLutRoutedBanks& banks, std::uint32_t H, std::uint32_t I, std::uint32_t E, std::uint32_t K,
-    std::uint32_t active, const Addr<const std::uint16_t>& hidden, const Addr<const float>& weights, const Addr<float>& slots,
-    const Addr<float>& accumulation, const std::uint32_t* touched_list, const q51_known_rows::Summary* summary,
-    const std::uint32_t* offsets, const std::uint32_t* pairs, const std::uint32_t* status, hipStream_t stream) {
+    std::uint32_t active, std::uint32_t count, const Addr<const std::uint16_t>& hidden, const Addr<const float>& weights,
+    const Addr<float>& slots, const Addr<float>& accumulation, const Addr<std::uint16_t>& output,
+    const std::uint32_t* touched_list, const q51_known_rows::Summary* summary, const std::uint32_t* offsets,
+    const std::uint32_t* pairs, const std::uint32_t* status, hipStream_t stream, bool fused) {
     const std::size_t pair_count = static_cast<std::size_t>(active) * K;
+    // The fused down keeps one FP32 row of H per pair (the plain step's down rows, for every row of the step).
     const auto ws = hip_rot_lut::workspace(stream,
         std::max(hip_rot_lut::a8_code_words(active, H), hip_rot_lut::a8_code_words(pair_count, I)),
-        std::max(hip_rot_lut::a8_scales(active, H), hip_rot_lut::a8_scales(pair_count, I)), 0U);
+        std::max(hip_rot_lut::a8_scales(active, H), hip_rot_lut::a8_scales(pair_count, I)), fused ? pair_count * H : 0U);
     auto* codes = reinterpret_cast<core::iu4r_a8::ActivationWords*>(ws.codes);
     const RotLutRowsInput staged{codes, ws.scales};
     const auto bank = [](const hip_rot_lut::BoundMatrix& m) { return RotLutRowsBank{m.view.tiles, m.view.row_scale, m.tables}; };
@@ -4927,23 +4938,53 @@ void rot_lut_rows_enqueue(const RotLutRoutedBanks& banks, std::uint32_t H, std::
         stream, hidden, H, codes, ws.scales);
     check_hip(hipGetLastError(), "rot-lut routed rows input stage");
     const dim3 project_grid((I + 7U) / 8U, std::min(E, active * K));
-    const auto project = [&](const hip_rot_lut::BoundMatrix& m, std::uint32_t role_offset) {
-        if (m.view.bits == 4U)
-            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(rot_lut_rows_project_kernel<4U, Addr>), project_grid, dim3(kThreads), 0,
-                stream, bank(m), staged, H, I, K, role_offset, touched_list, summary, offsets, pairs, slots, status);
-        else
-            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(rot_lut_rows_project_kernel<6U, Addr>), project_grid, dim3(kThreads), 0,
-                stream, bank(m), staged, H, I, K, role_offset, touched_list, summary, offsets, pairs, slots, status);
-    };
-    project(*banks.gate, 0U);
-    project(*banks.up, I);
-    check_hip(hipGetLastError(), "rot-lut routed rows gate/up");
-    STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_activation_kernel<Addr>, dim3((I + kThreads - 1U) / kThreads, active * K),
-        dim3(kThreads), 0, stream, slots, K, I, status);
-    check_hip(hipGetLastError(), "rot-lut routed rows activation");
+    if (fused) {
+#define STRIX_ROT_LUT_ROWS_GLU(gate_bits, up_bits) \
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(rot_lut_rows_glu_kernel<gate_bits, up_bits, Addr>), project_grid, \
+        dim3(kThreads), 0, stream, bank(*banks.gate), bank(*banks.up), staged, H, I, K, touched_list, summary, offsets, pairs, \
+        slots, status)
+        const bool gate4 = banks.gate->view.bits == 4U, up4 = banks.up->view.bits == 4U;
+        if (gate4 && up4) STRIX_ROT_LUT_ROWS_GLU(4U, 4U);
+        else if (gate4) STRIX_ROT_LUT_ROWS_GLU(4U, 6U);
+        else if (up4) STRIX_ROT_LUT_ROWS_GLU(6U, 4U);
+        else STRIX_ROT_LUT_ROWS_GLU(6U, 6U);
+#undef STRIX_ROT_LUT_ROWS_GLU
+        check_hip(hipGetLastError(), "rot-lut routed rows gate/up activation");
+    } else {
+        const auto project = [&](const hip_rot_lut::BoundMatrix& m, std::uint32_t role_offset) {
+            if (m.view.bits == 4U)
+                STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(rot_lut_rows_project_kernel<4U, Addr>), project_grid, dim3(kThreads),
+                    0, stream, bank(m), staged, H, I, K, role_offset, touched_list, summary, offsets, pairs, slots, status);
+            else
+                STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(rot_lut_rows_project_kernel<6U, Addr>), project_grid, dim3(kThreads),
+                    0, stream, bank(m), staged, H, I, K, role_offset, touched_list, summary, offsets, pairs, slots, status);
+        };
+        project(*banks.gate, 0U);
+        project(*banks.up, I);
+        check_hip(hipGetLastError(), "rot-lut routed rows gate/up");
+        STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_activation_kernel<Addr>, dim3((I + kThreads - 1U) / kThreads, active * K),
+            dim3(kThreads), 0, stream, slots, K, I, status);
+        check_hip(hipGetLastError(), "rot-lut routed rows activation");
+    }
     STRIX_HIP_LAUNCH_GGL(Wave32, rot_lut_rows_stage_slots_kernel<Addr>, dim3(I / weight::rot_lut::kTile, active * K), dim3(32U), 0,
         stream, exact_read_view(slots), K, I, codes, ws.scales, status);
     check_hip(hipGetLastError(), "rot-lut routed rows activation stage");
+    const dim3 commit_grid((H + kThreads - 1U) / kThreads, count);
+    if (fused) {
+        constexpr std::uint32_t block_outputs = 8U * kRotLutRowsDownOutputs;
+        const dim3 down_grid((H + block_outputs - 1U) / block_outputs, std::min(E, active * K));
+        if (banks.down->view.bits == 4U)
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(rot_lut_rows_down_by_expert_kernel<4U>), down_grid, dim3(kThreads), 0,
+                stream, bank(*banks.down), staged, I, H, touched_list, summary, offsets, pairs, ws.out, status);
+        else
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(rot_lut_rows_down_by_expert_kernel<6U>), down_grid, dim3(kThreads), 0,
+                stream, bank(*banks.down), staged, I, H, touched_list, summary, offsets, pairs, ws.out, status);
+        check_hip(hipGetLastError(), "rot-lut routed rows down");
+        STRIX_HIP_LAUNCH_GGL(Wave32, rot_lut_rows_accum_commit_kernel<Addr>, commit_grid, dim3(kThreads), 0, stream,
+            static_cast<const float*>(ws.out), weights, K, H, active, accumulation, output, status);
+        check_hip(hipGetLastError(), "rot-lut routed rows sum and commit");
+        return;
+    }
     const auto band = exact_down_band_rows(active, K);
     const dim3 down_grid((H + 7U) / 8U, (active + band - 1U) / band);
     const auto sum_bytes = 8U * band * K * static_cast<unsigned>(sizeof(float));
@@ -4956,6 +4997,9 @@ void rot_lut_rows_enqueue(const RotLutRoutedBanks& banks, std::uint32_t H, std::
             stream, bank(*banks.down), staged, weights, K, I, H, touched_list, summary, offsets, pairs, active, band,
             accumulation, status);
     check_hip(hipGetLastError(), "rot-lut routed rows down");
+    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_commit_kernel<Addr>, commit_grid, dim3(kThreads), 0, stream,
+        exact_read_view(accumulation), output, H, active, status);
+    check_hip(hipGetLastError(), "rot-lut routed rows commit");
 }
 template <template <class> class Addr>
 bool exact_rot_lut_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const ExactKnownRows<Addr>& x, std::uint32_t count,
@@ -4978,11 +5022,9 @@ bool exact_rot_lut_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const
     constexpr bool wide = std::is_same_v<Addr<float>, ExactCohortAddr<float>>;
     exact_rows_plan<wide>(active, x.routes, x.weights, K, E, count, active, x.arena, x.layout, stream,
         "known-window rot-lut routed rows clear", "known-window rot-lut routed rows summary");
-    rot_lut_rows_enqueue<Addr>(banks, H, I, E, K, active, x.hidden, x.weights, x.slots, x.accumulation, at(x.layout.counts),
-        reinterpret_cast<const q51_known_rows::Summary*>(x.arena), at(x.layout.offsets), at(x.layout.pairs), status, stream);
-    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_commit_kernel<Addr>, dim3((H + kThreads - 1U) / kThreads, count), dim3(kThreads), 0,
-        stream, exact_read_view(x.accumulation), x.output, H, active, status);
-    check_hip(hipGetLastError(), "known-window rot-lut routed rows commit");
+    rot_lut_rows_enqueue<Addr>(banks, H, I, E, K, active, count, x.hidden, x.weights, x.slots, x.accumulation, x.output,
+        at(x.layout.counts), reinterpret_cast<const q51_known_rows::Summary*>(x.arena), at(x.layout.offsets), at(x.layout.pairs),
+        status, stream, rot_lut_rows_fused());
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
     hip_rot_lut::routed_launches.fetch_add(1U, std::memory_order_relaxed);
     return true;
@@ -6081,7 +6123,8 @@ Result run(const Case& c, std::uint64_t seed) {
 
 // Grouped rot-lut rows probe (strix/hip_moe_experts_launcher.hpp): random banks, rows and routes on the current
 // device; the plain step of every row (launch_rot_lut_routed_rows) against one grouped step of all rows
-// (rot_lut_rows_enqueue on the union plan), byte for byte.
+// (rot_lut_rows_enqueue on the union plan), byte for byte, in both schedules of the grouped step (fused and separate
+// launches), and the fused commit against the family's commit kernel.
 namespace moe_rot_lut_rows_probe {
 namespace {
 struct Rng {
@@ -6121,7 +6164,8 @@ Result run(const Case& c, std::uint64_t seed) {
     namespace fmt = weight::rot_lut;
     const std::uint32_t H = c.hidden, I = c.intermediate, E = c.experts, K = c.top_k, R = c.rows;
     const auto bits_ok = [](std::uint32_t b) { return b == 4U || b == 6U; };
-    if (!bits_ok(c.gate_up_bits) || !bits_ok(c.down_bits) || !fmt::admits(H) || !fmt::admits(I) || E == 0U || K == 0U ||
+    const std::uint32_t up_bits = c.up_bits == 0U ? c.gate_up_bits : c.up_bits;
+    if (!bits_ok(c.gate_up_bits) || !bits_ok(up_bits) || !bits_ok(c.down_bits) || !fmt::admits(H) || !fmt::admits(I) || E == 0U || K == 0U ||
         K > E || K > hip_rot_lut::kMaxRoutedSlots || R == 0U || R > kCohortOperatorMaxRows)
         throw std::invalid_argument("rot-lut rows probe case outside the trait's contract");
     Rng rng{seed};
@@ -6150,7 +6194,7 @@ Result run(const Case& c, std::uint64_t seed) {
     };
     RotLutRoutedBanks banks;
     banks.gate = bank(c.gate_up_bits, I, H);
-    banks.up = bank(c.gate_up_bits, I, H);
+    banks.up = bank(up_bits, I, H);
     banks.down = bank(c.down_bits, H, I);
     std::vector<std::uint16_t> hidden(static_cast<std::size_t>(R) * H);
     for (auto& v : hidden) {
@@ -6178,6 +6222,12 @@ Result run(const Case& c, std::uint64_t seed) {
     auto* grouped_slots = static_cast<float*>(owned.bytes(slot_bytes, 0xFF));
     auto* ref_out = static_cast<float*>(owned.bytes(out_bytes, 0));  // the plain step adds to its cleared accumulation
     auto* grouped_out = static_cast<float*>(owned.bytes(out_bytes, 0xFF));
+    // The separate launches of the grouped step (the off arm of STRIX_ROT_LUT_ROWS_FUSED) and the BF16 commit of each arm.
+    const std::size_t commit_bytes = static_cast<std::size_t>(R) * H * sizeof(std::uint16_t);
+    auto* separate_slots = static_cast<float*>(owned.bytes(slot_bytes, 0x5F));
+    auto* separate_out = static_cast<float*>(owned.bytes(out_bytes, 0xFF));
+    auto* grouped_commit = static_cast<std::uint16_t*>(owned.bytes(commit_bytes, 0xFF));
+    auto* separate_commit = static_cast<std::uint16_t*>(owned.bytes(commit_bytes, 0x5F));
     auto* status = static_cast<std::uint32_t*>(owned.bytes(sizeof(std::uint32_t), 0));
     auto* counts = static_cast<std::uint32_t*>(owned.bytes((E + 1U) * sizeof(std::uint32_t), 0));
     auto* offsets = static_cast<std::uint32_t*>(owned.bytes((E + 1U) * sizeof(std::uint32_t), 0));
@@ -6197,37 +6247,49 @@ Result run(const Case& c, std::uint64_t seed) {
         launch_rot_lut_routed_rows<std::uint16_t>(config, banks, d_hidden + static_cast<std::size_t>(r) * H, d_routes + r * K,
             d_weights + r * K, unfused_slots + r * slot_floats, unfused_out + static_cast<std::size_t>(r) * H, status, false);
     }
+    // One plan, then the grouped step twice: arm 0 fused, arm 1 the separate launches, each on its own slots,
+    // accumulations and commits.
     const auto grouped = [&]<template <class> class Addr>(const Addr<const std::uint16_t>& hidden_at,
-        const Addr<const std::uint32_t>& route_at, const Addr<const float>& weight_at, const Addr<float>& slots_at,
-        const Addr<float>& out_at) {
+        const Addr<const std::uint32_t>& route_at, const Addr<const float>& weight_at, const Addr<float> (&slots_at)[2],
+        const Addr<float> (&out_at)[2], const Addr<std::uint16_t> (&commit_at)[2]) {
         exact_grouped_lists(R, K, E, route_at, weight_at, status, counts, counts, offsets, pairs, stream);
         STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel<true>, dim3(1), dim3(32), 0, stream, offsets, pairs, E, K, R, R,
             status, summary, counts);
         check_hip(hipGetLastError(), "rot-lut rows probe plan");
-        rot_lut_rows_enqueue<Addr>(banks, H, I, E, K, R, hidden_at, weight_at, slots_at, out_at, counts, summary, offsets, pairs,
-            status, stream);
+        for (unsigned arm = 0; arm < 2U; ++arm)
+            rot_lut_rows_enqueue<Addr>(banks, H, I, E, K, R, R, hidden_at, weight_at, slots_at[arm], out_at[arm], commit_at[arm],
+                counts, summary, offsets, pairs, status, stream, arm == 0U);
     };
+    float* const arm_slots[2] = {grouped_slots, separate_slots};
+    float* const arm_out[2] = {grouped_out, separate_out};
+    std::uint16_t* const arm_commit[2] = {grouped_commit, separate_commit};
     if (c.cohort) {
         // Independent row bases in reversed order: the row index of the plan is not the memory order.
         ExactCohortAddr<const std::uint16_t> hidden_at{};
         ExactCohortAddr<const std::uint32_t> route_at{};
         ExactCohortAddr<const float> weight_at{};
-        ExactCohortAddr<float> slots_at{}, out_at{};
+        ExactCohortAddr<float> slots_at[2]{}, out_at[2]{};
+        ExactCohortAddr<std::uint16_t> commit_at[2]{};
         route_at.slot = weight_at.slot = 1U;
-        slots_at.slot = 2ULL * I;
+        for (unsigned arm = 0; arm < 2U; ++arm) slots_at[arm].slot = 2ULL * I;
         for (std::uint32_t r = 0; r < R; ++r) {
             const std::size_t source = R - 1U - r;
             hidden_at.base[r] = d_hidden + source * H;
             route_at.base[r] = d_routes + source * K;
             weight_at.base[r] = d_weights + source * K;
-            slots_at.base[r] = grouped_slots + source * slot_floats;
-            out_at.base[r] = grouped_out + source * H;
+            for (unsigned arm = 0; arm < 2U; ++arm) {
+                slots_at[arm].base[r] = arm_slots[arm] + source * slot_floats;
+                out_at[arm].base[r] = arm_out[arm] + source * H;
+                commit_at[arm].base[r] = arm_commit[arm] + source * H;
+            }
         }
-        grouped(hidden_at, route_at, weight_at, slots_at, out_at);
+        grouped(hidden_at, route_at, weight_at, slots_at, out_at, commit_at);
     } else {
+        const ExactAddr<float> slots_at[2] = {{arm_slots[0], slot_floats, 2ULL * I}, {arm_slots[1], slot_floats, 2ULL * I}};
+        const ExactAddr<float> out_at[2] = {{arm_out[0], H, 0U}, {arm_out[1], H, 0U}};
+        const ExactAddr<std::uint16_t> commit_at[2] = {{arm_commit[0], H, 0U}, {arm_commit[1], H, 0U}};
         grouped(ExactAddr<const std::uint16_t>{d_hidden, H, 0U}, ExactAddr<const std::uint32_t>{d_routes, K, 1U},
-            ExactAddr<const float>{d_weights, K, 1U}, ExactAddr<float>{grouped_slots, slot_floats, 2ULL * I},
-            ExactAddr<float>{grouped_out, H, 0U});
+            ExactAddr<const float>{d_weights, K, 1U}, slots_at, out_at, commit_at);
     }
     check_hip(hipStreamSynchronize(stream), "rot-lut rows probe drain");
     Result result;
@@ -6244,6 +6306,10 @@ Result run(const Case& c, std::uint64_t seed) {
     result.output_differing_bytes = differing(ref_out, grouped_out, out_bytes);
     result.unfused_slot_differing_bytes = differing(ref_slots, unfused_slots, slot_bytes);
     result.unfused_output_differing_bytes = differing(ref_out, unfused_out, out_bytes);
+    result.separate_slot_differing_bytes = differing(ref_slots, separate_slots, slot_bytes);
+    result.separate_output_differing_bytes = differing(ref_out, separate_out, out_bytes);
+    result.commit_bytes = commit_bytes;
+    result.commit_differing_bytes = differing(separate_commit, grouped_commit, commit_bytes);
     return result;
 }
 }  // namespace moe_rot_lut_rows_probe

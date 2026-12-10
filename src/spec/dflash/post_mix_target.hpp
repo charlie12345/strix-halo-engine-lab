@@ -2,8 +2,11 @@
 // Resident target adapter for a model whose drafter taps are one H-wide row per tapped layer of a multi-stream
 // residual (spec::TargetTapPoint: stream 0 of the post-mix rows, their mean over the streams, or the collapsed input
 // row of the next layer's first block; PostMixFacts::point, stream 0 unless the binding declares another) and whose
-// embedding and head are GGML Q8_0 matrices already resident on the device. The adapter lends those bytes: no BF16 copy of either table is made (the embedding rows and the full
-// head read the Q8_0 blocks in place, row_ops::Q8EmbedBlock / Q8HeadRows).
+// embedding and head are checkpoint matrices already resident on the device (row_ops::TableRows: Q8_0, Q5_1, Q4_K,
+// Q6_K, BF16, FP16 or FP32 rows). The adapter lends those bytes: no BF16 copy of either table is made (the embedding
+// rows and the head read the blocks in place: row_ops::TableEmbedBlock, Q8HeadRows for a Q8_0 head, TableHeadRows for
+// the others). A head held in another resident image (spec::dflash::DraftHead, PostMixFacts::head) scores the
+// proposal rows instead of the stored head.
 //
 // The state object owns what the drafter reads and the target does not keep: the committed tap plane
 // (BF16 [position][taps * hidden], flat) and its failure word. A target writes it per computed row and commits it by
@@ -14,21 +17,31 @@
 //                                                            block) are stored and wait for their commit
 //   commit(position) / commit_through(end)                   the target committed the position / every position below
 //                                                            `end`; positions after `end` are dropped
-// A position that is committed without all of its taps or a value that does not store finite closes the plane until
-// the next sequence (closed() names the reason) and no draft is read from it: a draft is never produced from taps
-// that are not the committed ones.
+// The drafter reads the plane rows of its sliding context only (PostMixFacts::window rows before the anchor), so the
+// plane is windowed: a committed position without all of its taps does not close it, it raises the ledger's base, and
+// serves(anchor) holds again once the held rows cover the anchor's window (a tiled prompt block taps its last rows
+// only, prefill_tap_rows; a restored prefix taps none). A value that does not store finite closes the plane until the
+// next sequence (closed() names the reason). A draft is never produced from taps that are not the committed ones.
+//
+// Shortlist passes (STRIX_DFLASH_SHORTLIST_HEAD, strix/spec/dflash/shortlist_head.hpp) score the candidates into the
+// logit plane and mask every other id (score_shortlist): the static ids, the control ids and the hot-rare slots read
+// their head rows in place (or through the DraftHead's row window and packed tail), so no BF16 image of the head is
+// built and a candidate's logit is the full head's logit for that id.
 //
 // Model facts (hidden, streams, layer count, vocabulary, the two tables, the plane capacity, the shortlist policy)
 // come from the binding; nothing of one model is compiled in. HIP only.
 // Home: shared (src/spec/dflash).
 #include "spec/dflash/dflash_resident.hpp"
 #include "serve/resident_dense_rows.hpp"
+#include "strix/spec/dflash/draft_head.hpp"
 #include "strix/spec/dflash/packed_projector.hpp"
 #include "strix/spec/dflash/post_mix_ledger.hpp"
 #include "strix/spec/dflash/shortlist_head.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -42,12 +55,19 @@ struct PostMixFacts {
     // Which H-wide row of a tapped layer the plane stores (strix/spec/target_tap.hpp).
     TargetTapPoint point = TargetTapPoint::post_mix_stream0;
     std::uint32_t max_positions = 0U;          // capacity of the flat tap plane
+    // Plane rows before an anchor a draft reads (the drafter's sliding context; 0: every row, a strict plane).
+    std::uint32_t window = 0U;
     unsigned dense_rows = 16U;                 // rows of one dense launch (the tight-row height)
     // Shortlist head policy of the model (STRIX_DFLASH_SHORTLIST_HEAD). Unset: the lever is refused by name.
     shortlist::Geometry shortlist{};
     shortlist::PressureConfig pressure{};
     // Optional images of the drafter's projection matrices, owned by the binding (nullptr: the BF16 weights).
     PackedProjector* projector = nullptr;
+    // Optional head image the proposal rows are scored through, owned by the binding (nullptr: the stored head).
+    DraftHead* head = nullptr;
+    // Optional width planner policy of the model (strix/spec/dflash/width_planner.hpp); the block and the lane slots
+    // are the drafter's own. Unset: the drafter binds no planner.
+    std::optional<WidthPlannerConfig> width_planner;
 };
 
 class PostMixState {
@@ -73,7 +93,17 @@ public:
     [[nodiscard]] Stream stream() const noexcept { return stream_; }
     [[nodiscard]] bool taps(std::uint32_t layer) const noexcept { return contract_.tap_index(layer).has_value(); }
     [[nodiscard]] std::uint64_t committed() const noexcept { return ledger_.committed(); }
+    [[nodiscard]] std::uint64_t base() const noexcept { return ledger_.base(); }
+    [[nodiscard]] std::uint64_t generation() const noexcept { return ledger_.generation(); }
     [[nodiscard]] const std::string& closed() const noexcept { return ledger_.closed(); }
+    // The plane is committed exactly to `anchor` and holds the rows a draft anchored there reads.
+    [[nodiscard]] bool serves(std::uint64_t anchor) const noexcept { return ledger_.serves(anchor, facts_.window); }
+    // Why serves(anchor) is false (empty when it is true).
+    [[nodiscard]] std::string unserved(std::uint64_t anchor) const {
+        if (!ledger_.closed().empty()) return ledger_.closed();
+        if (ledger_.committed() != anchor) return "the committed taps do not reach the anchor";
+        return serves(anchor) ? std::string() : std::string("the committed taps do not cover the drafter's context");
+    }
 
     // The tap row of `layer` at `position` from one source row, enqueued on `producer` (the stream that wrote the
     // row). The source is the layer's post-mix row [streams][hidden] for the post-mix points and the next layer's
@@ -101,10 +131,10 @@ public:
         }
     }
 
-    // `position` is committed by the target: every tapped layer must have been captured for it.
-    void commit(std::uint64_t position) { (void)ledger_.commit(position); }
+    // `position` is committed by the target (the serial route's per-row commit).
+    void commit(std::uint64_t position) { (void)commit_through(position + 1U); }
     // Every position below `end` is committed; positions after it are dropped. False: the plane is closed.
-    bool commit_through(std::uint64_t end) { return ledger_.commit_through(end); }
+    bool commit_through(std::uint64_t end) { return ledger_.commit_through(end, facts_.window); }
 
     // Reads the failure word (a synchronizing read on the drafter's stream): a tap that did not store finite closes
     // the plane.
@@ -121,29 +151,121 @@ public:
         return {plane_.data(), static_cast<std::size_t>(ledger_.committed()) * contract_.tap_width()};
     }
 
-    // The target's own tables, lent in place.
-    void bind_tables(row_ops::Q8Rows embed, row_ops::Q8Rows head) {
-        if (!embed.valid() || !head.valid() || embed.width != facts_.hidden || head.width != facts_.hidden ||
-            embed.rows < facts_.vocab || head.rows != facts_.vocab)
-            throw std::invalid_argument("post-mix target: the Q8_0 embedding or head is not [vocab][hidden]");
+    // The target's own tables, lent in place. The stored head may be absent when the binding holds a head image
+    // (PostMixFacts::head), which must then have the target's shape.
+    void bind_tables(row_ops::TableRows embed, row_ops::TableRows head) {
+        if (!embed.valid() || embed.width != facts_.hidden || embed.rows < facts_.vocab)
+            throw std::invalid_argument("post-mix target: the embedding is not a [vocab][hidden] table");
+        if (facts_.head != nullptr) {
+            if (facts_.head->rows() != facts_.vocab || facts_.head->width() != facts_.hidden ||
+                facts_.head->max_rows() == 0U)
+                throw std::invalid_argument("post-mix target: the head image is not [vocab][hidden]");
+        } else if (!head.valid() || head.width != facts_.hidden || head.rows != facts_.vocab) {
+            throw std::invalid_argument("post-mix target: the head is not a [vocab][hidden] table");
+        }
         embed_ = embed;
         head_ = head;
+        bound_ = true;
     }
-    [[nodiscard]] bool tables_bound() const noexcept { return embed_.valid() && head_.valid(); }
-    [[nodiscard]] row_ops::Q8Rows embed() const noexcept { return embed_; }
-    [[nodiscard]] row_ops::Q8Rows head() const noexcept { return head_; }
+    [[nodiscard]] bool tables_bound() const noexcept { return bound_; }
+    [[nodiscard]] row_ops::TableRows embed() const noexcept { return embed_; }
+    [[nodiscard]] row_ops::TableRows head() const noexcept { return head_; }
 
-    // BF16 image of the head for the shortlist kernel, built on first use (the lever is off by default; this is the
-    // one BF16 table the binding ever holds, and only while the lever asks for it).
-    [[nodiscard]] const std::uint16_t* shortlist_head_table() {
-        if (!facts_.shortlist.valid() || !head_.valid()) return nullptr;
-        if (!head_bf16_) {
-            const auto elements = std::size_t{head_.rows} * head_.width;
-            head_bf16_ = std::make_unique<device_ops::gpu::Buffer<std::uint16_t>>(elements);
-            device_ops::transform(elements, row_ops::Q8RowsToBf16{head_, head_bf16_->data()}, stream_,
-                                  "post-mix target shortlist head image");
+    // Raw head logits [count][vocab] of `count` hidden rows.
+    void score(const float* rows, unsigned count, float* logits) {
+        if (auto* image = facts_.head) {
+            for (unsigned first = 0U; first < count;) {
+                const auto take = std::min(count - first, image->max_rows());
+                image->score(rows + std::size_t{first} * facts_.hidden, take, 0U, facts_.vocab,
+                             logits + std::size_t{first} * facts_.vocab, stream_);
+                first += take;
+            }
+            return;
         }
-        return head_bf16_->data();
+        // One pass over the table per launch of up to Q8HeadRows::kRows hidden rows (a block's proposals: one launch).
+        row_ops::q8_head_launches(count, [&](unsigned first, unsigned take) {
+            const float* hidden = rows + std::size_t{first} * head_.width;
+            float* out = logits + std::size_t{first} * head_.rows;
+            if (head_.format == row_ops::TableFormat::q8_0)
+                device_ops::transform(head_.rows, row_ops::Q8HeadRows{head_.q8(), hidden, out, take}, stream_,
+                                      "post-mix target Q8_0 head rows");
+            else
+                device_ops::transform(head_.rows, row_ops::TableHeadRows{head_, hidden, out, take}, stream_,
+                                      "post-mix target head rows");
+        });
+    }
+
+    // Shortlist plane (the drafter that binds the shortlist head calls these). bind: the slot -> id map of the tail
+    // candidates, every slot empty. False: the geometry is unset or the head image keeps no tail.
+    [[nodiscard]] bool shortlist_bind() {
+        auto geometry = facts_.shortlist;
+        geometry.vocab = facts_.vocab;
+        if (!geometry.valid()) return false;
+        if (tail_ids_) return true;
+        if (facts_.head != nullptr && !facts_.head->reserve_tail(geometry.tail_rows(), stream_)) return false;
+        const auto rows = std::size_t{geometry.tail_rows()};
+        tail_ids_ = std::make_unique<device_ops::gpu::Buffer<std::uint32_t>>(rows);
+        tail_updates_ = std::make_unique<device_ops::gpu::Buffer<shortlist::TailUpdate>>(rows);
+        const std::vector<std::uint32_t> empty(rows, shortlist::kNoToken);
+        device_ops::gpu::copy(tail_ids_->data(), empty.data(), empty.size() * sizeof(std::uint32_t),
+                              device_ops::gpu::host_to_device, stream_);
+        device_ops::gpu::synchronize(stream_);  // the list is pageable host memory
+        return true;
+    }
+    // Tail rows to rewrite (distinct rows): the candidate id of each, and its head row in the head image's tail.
+    void shortlist_update(std::span<const shortlist::TailUpdate> rows) {
+        if (!tail_ids_) throw std::logic_error("post-mix target: the shortlist plane is not bound");
+        if (rows.empty()) return;
+        device_ops::gpu::copy(tail_updates_->data(), rows.data(), rows.size_bytes(), device_ops::gpu::host_to_device,
+                              stream_);
+        device_ops::transform(rows.size(),
+            row_ops::StoreShortlistTailIds<shortlist::TailUpdate>{tail_updates_->data(), tail_ids_->data()}, stream_,
+            "post-mix target shortlist ids");
+        if (auto* image = facts_.head)
+            for (const auto& row : rows)
+                if (row.token != shortlist::kNoToken) image->set_tail_row(row.row, row.token, stream_);
+        // The update list is pageable host memory: drain before it is reused. New rare ids are infrequent.
+        device_ops::gpu::synchronize(stream_);
+    }
+    // Head logits of the shortlist candidates of `count` hidden rows into the plane [count][vocab]; every other id
+    // holds row_ops::shortlist_masked_logit().
+    void score_shortlist(const float* rows, unsigned count, float* logits) {
+        if (!tail_ids_) throw std::logic_error("post-mix target: the shortlist plane is not bound");
+        const auto& geometry = facts_.shortlist;
+        const row_ops::ShortlistIds ids{geometry.static_rows, geometry.tail_rows(), facts_.vocab, tail_ids_->data()};
+        device_ops::transform(std::size_t{count} * (ids.vocab - ids.static_rows),
+                              row_ops::MaskShortlistTail{logits, ids.static_rows, ids.vocab}, stream_,
+                              "post-mix target shortlist mask");
+        if (auto* image = facts_.head) {
+            reserve_shortlist_scores(std::min(count, image->max_rows()), ids);
+            for (unsigned first = 0U; first < count;) {
+                const auto take = std::min(count - first, image->max_rows());
+                const float* hidden = rows + std::size_t{first} * facts_.hidden;
+                float* out = logits + std::size_t{first} * ids.vocab;
+                image->score(hidden, take, 0U, ids.static_rows, static_scores_->data(), stream_);
+                image->score_tail(hidden, take, tail_scores_->data(), stream_);
+                device_ops::transform(std::size_t{take} * ids.static_rows,
+                    row_ops::ScatterShortlistStatic{static_scores_->data(), out, ids.static_rows, ids.vocab}, stream_,
+                    "post-mix target shortlist static scores");
+                device_ops::transform(std::size_t{take} * ids.tail_rows,
+                    row_ops::ScatterShortlistTail{tail_scores_->data(), out, ids}, stream_,
+                    "post-mix target shortlist tail scores");
+                first += take;
+            }
+            return;
+        }
+        row_ops::q8_head_launches(count, [&](unsigned first, unsigned take) {
+            const float* hidden = rows + std::size_t{first} * head_.width;
+            float* out = logits + std::size_t{first} * head_.rows;
+            if (head_.format == row_ops::TableFormat::q8_0)
+                device_ops::transform(ids.candidates(),
+                    row_ops::Q8ShortlistHeadRows{row_ops::Q8HeadRows{head_.q8(), hidden, out, take}, ids}, stream_,
+                    "post-mix target Q8_0 shortlist head rows");
+            else
+                device_ops::transform(ids.candidates(),
+                    row_ops::TableShortlistHeadRows{row_ops::TableHeadRows{head_, hidden, out, take}, ids}, stream_,
+                    "post-mix target shortlist head rows");
+        });
     }
 
     [[nodiscard]] serve::DeviceSideStream& side_stream() noexcept { return side_; }
@@ -171,13 +293,26 @@ private:
     void launch(const Launch& copy, Stream producer) {
         device_ops::transform(copy.elements, copy.copy, producer, "post-mix target tap");
     }
+    // Compact score buffers of a head image's shortlist pass. Growth waits for the stream: a queued launch may
+    // still read the old buffers.
+    void reserve_shortlist_scores(unsigned rows, const row_ops::ShortlistIds& ids) {
+        if (rows <= score_rows_) return;
+        device_ops::gpu::synchronize(stream_);
+        static_scores_ = std::make_unique<device_ops::gpu::Buffer<float>>(std::size_t{rows} * ids.static_rows);
+        tail_scores_ = std::make_unique<device_ops::gpu::Buffer<float>>(std::size_t{rows} * ids.tail_rows);
+        score_rows_ = rows;
+    }
     PostMixFacts facts_;
     TargetTapContract contract_;
     Stream stream_;
     device_ops::gpu::Buffer<std::uint16_t> plane_;
     device_ops::gpu::Buffer<unsigned> failure_;
-    std::unique_ptr<device_ops::gpu::Buffer<std::uint16_t>> head_bf16_;
-    row_ops::Q8Rows embed_{}, head_{};
+    std::unique_ptr<device_ops::gpu::Buffer<std::uint32_t>> tail_ids_;       // shortlist: tail slot -> id
+    std::unique_ptr<device_ops::gpu::Buffer<shortlist::TailUpdate>> tail_updates_;
+    std::unique_ptr<device_ops::gpu::Buffer<float>> static_scores_, tail_scores_;  // a head image's compact scores
+    unsigned score_rows_ = 0U;
+    row_ops::TableRows embed_{}, head_{};
+    bool bound_ = false;
     serve::DeviceSideStream side_;
     PostMixTapLedger ledger_;
 };
@@ -206,19 +341,11 @@ public:
         }
     }
     [[nodiscard]] serve::DeviceSideStream& side_stream() const noexcept { return state_->side_stream(); }
-    [[nodiscard]] row_ops::Q8Rows embed_q8() const { return state_->embed(); }
-    [[nodiscard]] const std::uint16_t* embed_table() const { return nullptr; }  // unused: embed_q8() is the table
+    [[nodiscard]] row_ops::TableRows embed_rows() const { return state_->embed(); }
+    [[nodiscard]] const std::uint16_t* embed_table() const { return nullptr; }  // unused: embed_rows() is the table
     [[nodiscard]] const std::uint16_t* embed_norm() const { return nullptr; }
     [[nodiscard]] static float embed_eps() { return 0.0F; }
-    void head(const float* rows, unsigned count, float* logits) {
-        const auto head = state_->head();
-        // One pass over the table per launch of up to Q8HeadRows::kRows hidden rows (a block's proposals: one launch).
-        row_ops::q8_head_launches(count, [&](unsigned first, unsigned take) {
-            device_ops::transform(head.rows, row_ops::Q8HeadRows{head, rows + std::size_t{first} * head.width,
-                                                                 logits + std::size_t{first} * head.rows, take},
-                                  stream(), "post-mix target Q8_0 head rows");
-        });
-    }
+    void head(const float* rows, unsigned count, float* logits) { state_->score(rows, count, logits); }
     [[nodiscard]] unsigned vocab_out() const { return state_->facts().vocab; }
     [[nodiscard]] std::span<const std::uint16_t> committed_taps() const { return state_->committed_taps(); }
     [[nodiscard]] TargetTapContract tap_contract() const { return state_->contract(); }
@@ -229,7 +356,16 @@ public:
         return geometry;
     }
     [[nodiscard]] shortlist::PressureConfig shortlist_pressure() const { return state_->facts().pressure; }
-    [[nodiscard]] const std::uint16_t* shortlist_head_table() const { return state_->shortlist_head_table(); }
+    // The shortlist plane of the resident drafter (dflash_resident.hpp, bind_shortlist_head).
+    [[nodiscard]] bool shortlist_plane_bind() const { return state_->shortlist_bind(); }
+    void shortlist_plane_update(std::span<const shortlist::TailUpdate> rows) const { state_->shortlist_update(rows); }
+    void head_shortlist(const float* rows, unsigned count, float* logits) const {
+        state_->score_shortlist(rows, count, logits);
+    }
+    // The model's width planner policy (nullopt: the drafter binds no planner).
+    [[nodiscard]] std::optional<WidthPlannerConfig> width_planner_policy() const {
+        return state_->facts().width_planner;
+    }
     [[nodiscard]] PackedProjector* draft_projector() const noexcept { return state_->facts().projector; }
 
 private:

@@ -13,6 +13,15 @@
 //   void accept(std::span<const std::uint32_t> emitted)          the ids the target published after the anchor; the
 //                                              last one is the next anchor (ChainDrafter::accept)
 //   std::uint32_t max_depth()                  ids one draft can hold (block - 1)
+// Optional operations (bound when the type has them):
+//   void committed_ids(std::uint64_t position, std::span<const std::uint32_t> ids)
+//                                              the ids every committed cycle published from `position` on, this
+//                                              source's cycles and the others, in stream order and before accept()
+//                                              (a head that follows the token stream, e.g. the shortlist head)
+//   void round(const spec::BlockCycle& cycle, double cycle_ms)
+//                                              a cycle this source drafted: the host wall from the end of its
+//                                              proposal to the commit (the verify window and its bookkeeping), for a
+//                                              width planner's cost model
 //
 // Synchronisation. The drafter follows the target only through cycles it drafted: a cycle it drafted and that
 // committed from its anchor advances it by accept(); any other cycle (the owner's own drafts, a refused or failed
@@ -24,6 +33,7 @@
 #include "strix/spec/verify/block_proposer.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -123,11 +133,14 @@ public:
         for (std::uint32_t j = 0U; j < out.tokens.size(); ++j) out.acceptance[j] = rows_.at(j);
         drafted_ = true;
         drafted_rows_ = static_cast<std::uint32_t>(out.tokens.size());
+        proposed_at_ = std::chrono::steady_clock::now();
     }
 
     void committed(const spec::BlockCycle& cycle) override {
         const bool ours = drafted_ && cycle.proposed;
         drafted_ = false;
+        report_ids(cycle);
+        if (ours) report_round(cycle);
         if (!ours) {
             ++stats_.foreign;
             synced_ = false;
@@ -173,6 +186,32 @@ public:
     [[nodiscard]] Ops& ops() noexcept { return ops_; }
 
 private:
+    // The optional operations. A failure of one never reaches the target's cycle: it stops this source.
+    void report_ids(const spec::BlockCycle& cycle) noexcept {
+        if constexpr (requires(Ops& ops) { ops.committed_ids(cycle.position, cycle.emitted); }) {
+            if (stats_.failed || cycle.emitted.empty()) return;
+            try {
+                ops_.committed_ids(cycle.position, cycle.emitted);
+            } catch (...) {
+                stats_.failed = true;
+                stats_.closed = "the drafter failed";
+                synced_ = false;
+            }
+        }
+    }
+    void report_round(const spec::BlockCycle& cycle) noexcept {
+        if constexpr (requires(Ops& ops) { ops.round(cycle, 0.0); }) {
+            if (stats_.failed) return;
+            try {
+                ops_.round(cycle, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                                           proposed_at_).count());
+            } catch (...) {
+                stats_.failed = true;
+                stats_.closed = "the drafter failed";
+                synced_ = false;
+            }
+        }
+    }
     void decline(const std::string& reason) {
         ++stats_.declined;
         if (!reason.empty()) stats_.closed = reason;
@@ -192,6 +231,7 @@ private:
     bool synced_ = false, drafted_ = false;
     std::uint64_t anchor_ = 0U;
     std::uint32_t drafted_rows_ = 0U;
+    std::chrono::steady_clock::time_point proposed_at_{};
 };
 
 }  // namespace strix::spec::dflash

@@ -113,11 +113,36 @@ void prompt_rows_and_restart() {
     check(script.accepted.size() == 2U && shadow.stats().rounds == 2U, "only complete rounds reach accept()");
 }
 
+// A plane that does not serve an anchor yet (its held rows do not cover the drafter's context: a prompt computed
+// without taps) drops the open round without a record; the rounds resume at the first anchor it serves.
+void waiting_plane() {
+    Script script;
+    for (std::uint32_t i = 0U; i < 40U; ++i) script.stream.push_back(7U + i);
+    script.correct_at.assign(script.stream.size(), 1U);
+    PostMixShadow shadow(3U);
+    run(shadow, script, 6U, 7U, 6U);  // anchor 6 opens a round
+    check(shadow.open() && script.anchors == std::vector<std::uint64_t>({6U}), "a round is open");
+    shadow.drop();
+    ++shadow.stats().waited;
+    shadow.stats().waiting = "the committed taps do not cover the drafter's context";
+    check(!shadow.open() && shadow.restarted() && shadow.stats().rounds == 0U && script.accepted.empty(),
+          "a dropped round is not recorded and reaches no accept()");
+    check(shadow.stats().closed.empty(), "waiting is not a closed plane");
+    run(shadow, script, 7U, 10U, 6U);  // the next position the plane serves is an anchor again
+    check(!shadow.restarted() && script.anchors == std::vector<std::uint64_t>({6U, 7U, 9U}) && shadow.stats().rounds == 1U,
+          "rounds resume at the first served anchor");
+    const auto json = shadow.stats().json();
+    check(json.find("\"waited\":1") != std::string::npos &&
+          json.find("\"waiting\":\"the committed taps do not cover the drafter's context\"") != std::string::npos &&
+          json.find("\"closed\":\"\"") != std::string::npos, "the record states the wait and no closure");
+}
+
 }  // namespace
 
 int main() {
     fixed_depth_loop();
     prompt_rows_and_restart();
+    waiting_plane();
     if (failures != 0) {
         std::fprintf(stderr, "%d failures\n", failures);
         return 1;

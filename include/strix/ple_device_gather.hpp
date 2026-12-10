@@ -138,6 +138,10 @@ enum class GraphMode : std::uint32_t {
     omitted,       // the owner carries no host lookup: the incumbent resident-graph admission
     device,        // the host lookup stays as the eager fallback; the captured step runs on the device
     refused,
+    // The PLE step and every step ahead of it run eagerly with the host lookup at each token; the capture
+    // holds the steps after it (strix/serial_graph_split.hpp). Only where the owner allowed it and the
+    // device mode has no gather for this table.
+    host_prefix,
 };
 
 struct GraphModeInput {
@@ -151,6 +155,7 @@ struct GraphModeInput {
     std::uint64_t head_dim = 0;
     std::uint64_t host_contract_identity = 0;   // ple_history_hash_contract_identity of the owner's contract
     std::uint64_t model_contract_identity = 0;  // the same for the contract the launcher derives from the model
+    bool host_prefix_allowed = false;  // the owner admits the eager host prefix where the device gather is absent
 };
 
 struct GraphModeDecision {
@@ -164,10 +169,19 @@ struct GraphModeDecision {
 [[nodiscard]] constexpr GraphModeDecision graph_mode(const GraphModeInput& in) noexcept {
     if (!in.host_lookup && !in.host_contract && !in.host_prefetch) return {GraphMode::omitted, "no host lookup"};
     if (!in.host_lookup) return {GraphMode::refused, "host PLE contract or prefetch without its lookup backend"};
-    if (!in.launcher_device_path) return {GraphMode::refused, "PLE launcher has no device gather path"};
-    if (!in.table_resident) return {GraphMode::refused, "PLE table is not resident"};
+    // No device gather for this owner: refused, or the eager host prefix when the owner allowed it and its
+    // hash contract (when it carries one) is the model's. The prefix runs the incumbent eager PLE step, which
+    // consumes a lookup in flight itself, so the prefetch state does not decide this mode.
+    const bool contract_matches = !in.host_contract ||
+        (in.host_contract_identity != 0U && in.host_contract_identity == in.model_contract_identity);
+    const auto without_gather = [&](const char* reason) noexcept -> GraphModeDecision {
+        if (in.host_prefix_allowed && contract_matches) return {GraphMode::host_prefix, "host PLE prefix"};
+        return {GraphMode::refused, reason};
+    };
+    if (!in.launcher_device_path) return without_gather("PLE launcher has no device gather path");
+    if (!in.table_resident) return without_gather("PLE table is not resident");
     if (ple_resident_row_bytes(in.table_type, in.head_dim) == 0U)
-        return {GraphMode::refused, "PLE table format has no device gather"};
+        return without_gather("PLE table format has no device gather");
     if (in.host_contract && (in.host_contract_identity == 0U || in.host_contract_identity != in.model_contract_identity))
         return {GraphMode::refused, "host PLE hash contract differs from the model's"};
     if (in.prefetch_active) return {GraphMode::refused, "a host PLE lookup is in flight"};

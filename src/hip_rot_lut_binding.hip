@@ -245,12 +245,23 @@ hipError_t routed_down(const BoundMatrix& down, const float* slot_base, std::siz
 }
 
 std::shared_ptr<const Residency> Residency::load(std::span<const BindTarget> targets, std::string tag) {
-    auto owner = std::make_shared<Residency>();
-    owner->tag_ = std::move(tag);
-    auto& r = registry();
+    std::vector<const void*> originals;
+    originals.reserve(targets.size());
     for (const auto& target : targets) {
         if (!target.original || target.experts.empty())
             throw std::invalid_argument("rot-lut binding: a target needs its tensor address and its pack matrices");
+        originals.push_back(target.original);
+    }
+    auto owner = upload(targets, std::move(tag));
+    owner->bind(originals);
+    return owner;
+}
+
+std::shared_ptr<Residency> Residency::upload(std::span<const BindTarget> targets, std::string tag) {
+    auto owner = std::make_shared<Residency>();
+    owner->tag_ = std::move(tag);
+    for (const auto& target : targets) {
+        if (target.experts.empty()) throw std::invalid_argument("rot-lut binding: a target needs its pack matrices");
         const auto& first = target.experts.front();
         const auto experts = static_cast<std::uint32_t>(target.experts.size());
         if ((first.bits != 4U && first.bits != 6U) || first.rows == 0U || !fmt::admits(first.columns) ||
@@ -268,7 +279,7 @@ std::shared_ptr<const Residency> Residency::load(std::span<const BindTarget> tar
         std::vector<std::uint32_t> tables(std::size_t{experts} * kTableWords);
         void* device = nullptr;
         hip_check(hipMalloc(&device, bytes), "rot-lut binding matrix allocation");
-        owner->copies_.push_back({nullptr, device, bytes});  // owned from here on; registered below
+        owner->copies_.push_back({nullptr, device, bytes});  // owned from here on; registered by bind
         owner->bytes_ += bytes;
         auto* base = static_cast<std::uint8_t*>(device);
         for (std::uint32_t e = 0; e < experts; ++e) {
@@ -293,15 +304,29 @@ std::shared_ptr<const Residency> Residency::load(std::span<const BindTarget> tar
         bound->expert_rows = first.rows;
         bound->tables = reinterpret_cast<const std::uint32_t*>(base + tables_at);
         bound->site = target.site;
-        {
-            const std::lock_guard lock(r.mutex);
-            if (!r.matrices.emplace(target.original, std::move(bound)).second)
-                throw std::invalid_argument("rot-lut binding: " + first.tensor + " replaces a tensor that is already bound");
-        }
-        owner->copies_.back().original = target.original;
-        if (detail::bound_matrices.fetch_add(1U, std::memory_order_relaxed) == 0U) q6p::set_single_row_binding(&single_row_bound);
+        owner->uploaded_.push_back(std::move(bound));
     }
     return owner;
+}
+
+void Residency::bind(std::span<const void* const> originals) {
+    if (originals.size() != copies_.size() || uploaded_.size() != copies_.size())
+        throw std::invalid_argument("rot-lut binding: one tensor address per uploaded matrix");
+    for (std::size_t i = 0; i < copies_.size(); ++i)
+        if (!originals[i] || copies_[i].original || !uploaded_[i])
+            throw std::invalid_argument("rot-lut binding: a matrix needs its tensor address and is bound once");
+    auto& r = registry();
+    for (std::size_t i = 0; i < copies_.size(); ++i) {
+        {
+            const std::lock_guard lock(r.mutex);
+            if (!r.matrices.emplace(originals[i], uploaded_[i]).second)
+                throw std::invalid_argument("rot-lut binding: matrix " + std::to_string(i) +
+                                            " replaces a tensor that is already bound");
+        }
+        uploaded_[i].reset();
+        copies_[i].original = originals[i];
+        if (detail::bound_matrices.fetch_add(1U, std::memory_order_relaxed) == 0U) q6p::set_single_row_binding(&single_row_bound);
+    }
 }
 
 std::string Residency::launch_counts_json() {

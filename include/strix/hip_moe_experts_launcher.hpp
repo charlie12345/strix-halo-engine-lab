@@ -272,7 +272,8 @@ struct Result {
 // (src/moe_core/hip_moe_rot_lut_rows.inc) against the plain step of every row (the per-token rot-lut chain of the
 // routed experts), on random banks, rows and routes on the current device. Every [gate | up] slot after the
 // activation and every FP32 accumulation must agree byte for byte: one identity for a token, a window and a cohort,
-// and for the plain step's fused and separate gate / up / activation launches.
+// for the grouped step's fused and separate launches, and for the plain step's fused and separate gate / up /
+// activation launches.
 namespace moe_rot_lut_rows_probe {
 struct Case {
     std::uint32_t gate_up_bits = 4;  // 4 or 6 (rot-lut4-g32-v1 / rot-lut6-g32-v1)
@@ -283,6 +284,7 @@ struct Case {
     std::uint32_t top_k = 0;         // distinct experts per row
     std::uint32_t rows = 0;          // rows of the step (1 .. the cohort operator's row limit)
     bool cohort = false;             // independent row bases (the cohort address form) instead of strided rows
+    std::uint32_t up_bits = 0;       // width of the up bank when it differs from the gate bank (0: gate_up_bits)
 };
 struct Result {
     std::uint32_t status = 0;         // the plan's status word (0 = valid routes)
@@ -296,6 +298,14 @@ struct Result {
     // separate launches (routed_gate_up, the family's activation kernel), same slots and accumulations.
     std::uint64_t unfused_slot_differing_bytes = 0;
     std::uint64_t unfused_output_differing_bytes = 0;
+    // The separate launches of the grouped step (the off arm of STRIX_ROT_LUT_ROWS_FUSED: gate, up, the family's
+    // activation, the row-band down) against the plain step; slot_differing_bytes / output_differing_bytes above are
+    // the fused launches (gate / up / activation in one, down by touched expert, sum and commit in one).
+    std::uint64_t separate_slot_differing_bytes = 0;
+    std::uint64_t separate_output_differing_bytes = 0;
+    // The BF16 rows of the fused sum-and-commit launch against the family's commit kernel on the separate arm.
+    std::uint64_t commit_bytes = 0;
+    std::uint64_t commit_differing_bytes = 0;
 };
 [[nodiscard]] Result run(const Case& c, std::uint64_t seed);
 }  // namespace moe_rot_lut_rows_probe

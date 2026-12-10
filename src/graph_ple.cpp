@@ -65,8 +65,9 @@ void validate_graph_ple_bindings(const PleHistoryHashContract& h, std::uint32_t 
 }
 
 ple_device::GraphModeDecision assess_graph_ple_mode(const ExecutionRuntimeResources& resources,
-    const PleHistoryHashContract& model_contract, bool launcher_device_path) {
+    const PleHistoryHashContract& model_contract, bool launcher_device_path, bool host_prefix_allowed) {
     ple_device::GraphModeInput in;
+    in.host_prefix_allowed = host_prefix_allowed;
     in.host_lookup = resources.ple_embedding_lookup != nullptr;
     in.host_contract = resources.ple_history_hash_contract != nullptr;
     in.host_prefetch = resources.ple_prefetch != nullptr;

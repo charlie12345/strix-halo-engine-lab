@@ -385,6 +385,9 @@ imagen y `session_id`. Los demás modelos aún no admiten imágenes. Detalles: [
 - Cada valor por defecto tiene una ganancia medida y un interruptor de apagado ([optimizaciones](docs/optimizations.md)).
 - Añadir un modelo: [docs/engine/adding-a-model.es.md](docs/engine/adding-a-model.es.md).
 - Mapa de los núcleos compartidos y qué modelo usa cada uno: [docs/engine/shared-cores.es.md](docs/engine/shared-cores.es.md).
+- Formato de pesos de pocos bits propio para Strix Halo: [rot-lut4 / rot-lut6](docs/formats/rot-lut.es.md) (filas rotadas,
+  tabla de niveles por matriz, tiers de cuarto de octava, packs ligados al checkpoint). Las herramientas de packs y los
+  kernels ya están; faltan el enlace con los motores y la compuerta de calidad.
 
 La especulación verificada incluye un selector de drafter por régimen en las rutas
 compatibles. Consulta el [selector](docs/architecture/09-speculative-decoding.md#per-regime-drafter-selector)
@@ -397,6 +400,7 @@ y los [perfiles por modelo](docs/toggles.md#profiles-and-automatic-admission).
 | Inicio | [primeros pasos](docs/getting-started/README.es.md) · [referencia del motor](docs/getting-started/engine-reference.md) · [reproducir](docs/reproduce.md) |
 | Modelos | [Qwen Flash-Next](docs/models/qwen3.8/README.es.md) · [Qwen 27B](docs/models/qwen3.8-27b/README.md) · [Hy4-flash](docs/models/hy4-flash/README.es.md) · [DeepSeek](docs/models/deepseek-v4.1/README.es.md) · [MiniMax](docs/models/minimax-m3.1/README.es.md) · [GLM](docs/models/glm-5.3/README.es.md) · [Nemotron](docs/models/nemotron-3.5-bolt-e4b/README.es.md) · [MiniMax H3](docs/models/minimax-h3/README.es.md) · [familias](docs/models/model-families.md) |
 | Par y servicio | [par](docs/pair.es.md) · [configuración del par](docs/pair-setup.es.md) · [servicio](docs/serving.es.md) · [GPU discreta](docs/discrete-gpu.es.md) |
+| Formatos de pesos | [rot-lut4 / rot-lut6](docs/formats/rot-lut.es.md) · [formatos de pesos](docs/engine/weight-formats.md) · [códec trellis (EXL3)](docs/engine/kernels/trellis-codec.md) · [packs calibrados de pocos bits](docs/engine/lowbit-calibration.md) |
 | Interruptores | [toggles](docs/toggles.es.md) · [optimizaciones](docs/optimizations.md) ([JSON](docs/optimizations.json)) |
 | Números | [rendimiento](docs/performance.md) · [ganancias medidas](docs/measured-gains.es.md) · [metodología](docs/methodology.es.md) |
 | Internos | [arquitectura](docs/architecture/README.md) · [núcleos compartidos](docs/engine/shared-cores.es.md) · [registro de decisiones](docs/decisions/decision-register.md) · [estado de implementación](docs/reference/implementation-status.md) · [fuentes](docs/reference/sources-ledger.md) |

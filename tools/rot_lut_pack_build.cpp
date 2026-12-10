@@ -27,6 +27,7 @@
 #include "strix/weight/rot_lut_pack_build.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -121,7 +122,12 @@ std::vector<PlanLine> read_plan(const std::string& path) {
     std::set<std::string> names;
     std::string text;
     for (std::size_t number_of_line = 1; std::getline(in, text); ++number_of_line) {
-        if (const auto hash = text.find('#'); hash != std::string::npos) text.resize(hash);
+        for (std::size_t pos = 0; (pos = text.find('#', pos)) != std::string::npos; ++pos) {
+            if (pos == 0 || std::isspace(static_cast<unsigned char>(text[pos - 1]))) {
+                text.resize(pos);
+                break;
+            }
+        }
         std::istringstream fields(text);
         std::vector<std::string> f;
         for (std::string field; fields >> field;) f.push_back(field);

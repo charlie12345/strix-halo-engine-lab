@@ -226,10 +226,18 @@ Status PackMatrixSource::bind(const PackCheckpoint& checkpoint, const RawTensor&
     PackMatrixSource result{Encoding::bf16, static_cast<std::size_t>(logical_rows), static_cast<std::size_t>(logical_columns),
                             tensor.payload, {}};
     constexpr std::uint32_t kGgmlQ8_0 = 8U;
+    constexpr std::uint32_t kGgmlBf16 = 30U;
     if (tensor.wire_dtype.empty() && tensor.wire_type == kGgmlQ8_0) {  // GGUF Q8_0 (index_gguf leaves wire_dtype empty)
         if (result.columns % 32U != 0U || tensor.payload.range.bytes != result.rows * (result.columns / 32U) * 34U)
             return {Error::malformed, tensor.name + ": Q8_0 payload disagrees with its shape"};
         result.encoding = Encoding::q8_0;
+        out = std::move(result);
+        return ok;
+    }
+    if (tensor.wire_dtype.empty() && tensor.wire_type == kGgmlBf16) {  // GGUF BF16 (GGML_TYPE_BF16 = 30)
+        if (tensor.payload.range.bytes != result.rows * result.columns * sizeof(std::uint16_t))
+            return {Error::malformed, tensor.name + ": BF16 payload disagrees with its shape"};
+        result.encoding = Encoding::bf16;
         out = std::move(result);
         return ok;
     }

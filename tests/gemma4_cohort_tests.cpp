@@ -16,6 +16,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -335,14 +336,18 @@ std::vector<std::uint32_t> solo(FakeBackend& backend, const engine::DraftFactory
 struct CohortRun {
     std::vector<std::vector<std::uint32_t>> ids;
     std::uint64_t drafted = 0, accepted = 0, grouped = 0;
+    std::uint64_t split_passes = 0;     // decoder passes issued as more than one native frame
+    std::uint32_t max_frame_rows = 0;
     std::vector<std::string> errors;
 };
 CohortRun cohort(FakeBackend& backend, const engine::DraftFactory& drafts, const std::vector<Case>& requests,
                  const std::vector<std::uint32_t>& stops, std::uint32_t decoding_rows = 64U) {
     auto decoder = std::make_unique<engine::Gemma4CohortDecoder>(backend, drafts);
+    const auto* adapter = decoder.get();
     auto config = engine::cohort_config(backend, *decoder, decoding_rows);
-    engine::Gemma4Cohort lanes(std::move(decoder), kContext, engine::Gemma4CohortDecoder::kPassRows,
-                               static_cast<std::uint32_t>(std::max<std::size_t>(requests.size(), 1U)));
+    engine::Gemma4Cohort lanes(std::move(decoder), kContext, engine::Gemma4CohortDecoder::kFrameRows,
+                               static_cast<std::uint32_t>(std::max<std::size_t>(requests.size(), 1U)), {},
+                               engine::Gemma4CohortDecoder::kPassRows);
     strix::serve::CohortDecoder shared(lanes, config);
     shared.set_fake_clock(1.0);
     for (std::size_t i = 0; i < requests.size(); ++i) {
@@ -369,6 +374,8 @@ CohortRun cohort(FakeBackend& backend, const engine::DraftFactory& drafts, const
         out.accepted += r.accepted;
     }
     out.grouped = shared.grouped_prompts();
+    out.split_passes = adapter->calls().split_passes;
+    out.max_frame_rows = adapter->calls().max_frame_rows;
     return out;
 }
 
@@ -560,6 +567,100 @@ void test_round_proposals() {
         compare("queued-draft identity N=" + std::to_string(live), backend, drafts, cases(live, false), {5U, 9U});
 }
 
+// The pass ceiling: a pass holds 32 rows as consecutive native frames of at most 8 (the fake backend refuses a wider
+// frame, as the device does), so 9..32 lanes decode together and every lane's ids == its solo Coordinator run.
+void test_wide_pass() {
+    using engine::Gemma4CohortDecoder;
+    check(Gemma4CohortDecoder::kFrameRows == 8U && Gemma4CohortDecoder::kPassRows == 32U,
+          "a pass of 32 rows over native frames of 8");
+    for (const bool matches : {false, true}) {
+        FakeBackend backend(16U, matches, false);
+        for (const std::uint32_t n : {9U, 12U, 16U, 32U}) {
+            const auto label = std::string("wide pass") + (matches ? " matches" : " differs") + " N=" + std::to_string(n);
+            compare(label + " greedy", backend, {}, cases(n, false), {});
+            compare(label + " greedy+sampled", backend, {}, cases(n, true), {});
+            compare(label + " stop", backend, {}, cases(n, false), {5U, 9U});
+        }
+    }
+    FakeBackend backend(16U, false, false);
+    Gemma4CohortDecoder decoder(backend);
+    bool refused = false;
+    try {
+        decoder.allocate_slots(Gemma4CohortDecoder::kPassRows + 1U);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    check(refused, "a 33rd slot is refused");
+    constexpr std::uint32_t lanes = 20U;
+    decoder.allocate_slots(lanes);
+    const std::array prompt{3U, 4U, 5U};
+    std::vector<std::uint32_t> slots, tokens(lanes, prompt.back()), top(lanes), alone(lanes);
+    for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+        decoder.bind_slot(lane, lane + 1U, engine::cohort_traits(prompt, 8U, true, engine::DraftMode::off));
+        decoder.prefill_slot(lane, std::span(prompt).first(2), true);
+        slots.push_back(lane);
+    }
+    const auto before = decoder.calls();
+    decoder.decode_slots(slots, tokens, top, true);
+    const auto& after = decoder.calls();
+    check(after.forward - before.forward == 3U && after.forward_rows - before.forward_rows == lanes &&
+              after.split_passes - before.split_passes == 1U && after.max_frame_rows == Gemma4CohortDecoder::kFrameRows,
+          "20 decode rows are three native frames of at most 8 rows");
+    std::vector<float> wide(kVocab), lone(kVocab);
+    // Every lane holds the same rows: each frame row equals the row of a lane decoded alone.
+    Gemma4CohortDecoder single(backend);
+    single.allocate_slots(1U);
+    single.bind_slot(0U, 1U, engine::cohort_traits(prompt, 8U, true, engine::DraftMode::off));
+    single.prefill_slot(0U, std::span(prompt).first(2), true);
+    single.decode_slots(std::span(slots).first(1), std::span(tokens).first(1), std::span(alone).first(1), true);
+    single.read_slot_logits(0U, lone);
+    bool same = true;
+    for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+        decoder.read_slot_logits(lane, wide);
+        same = same && top[lane] == alone[0] && wide == lone;
+    }
+    check(same, "the score row and pick of every frame row equal the lone row");
+}
+
+// Split verify (default, STRIX_SERVE_MIXED_SINGLE_PASS=0): eight decoding lanes keep draft rows.
+// The explicit single-frame switch restores the old bound. Ids never depend on it.
+void test_split_verify() {
+    constexpr auto setting = "STRIX_SERVE_MIXED_SINGLE_PASS";
+    std::string saved;
+    if (const auto* current = std::getenv(setting)) saved = current;
+    const auto set = [](const char* value) {
+#ifdef _WIN32
+        return _putenv_s(setting, value ? value : "");
+#else
+        return value ? setenv(setting, value, 1) : unsetenv(setting);
+#endif
+    };
+    FakeBackend backend(16U, false, false);
+    DraftLog log;
+    const engine::DraftFactory drafts = [&] { return std::make_unique<FakeDraft>(log, HiddenDemand::none, true); };
+    check(set(nullptr) == 0 && engine::cohort_verify_pass() == strix::serve::MixedVerifyPass::split,
+          "unset: a drafted round may span native frames");
+    check(set("1") == 0, "select the single-frame control");
+    CohortRun one_frame;
+    compare("one-frame round N=8", backend, drafts, cases(8U, false), {}, &one_frame);
+    check(one_frame.split_passes == 0U && one_frame.max_frame_rows <= 8U, "one frame: a drafted round never splits");
+    check(set("1") == 0 && engine::cohort_verify_pass() == strix::serve::MixedVerifyPass::single, "1 names the one-frame round");
+    check(set("0") == 0 && engine::cohort_verify_pass() == strix::serve::MixedVerifyPass::split, "0 admits the split round");
+    for (const std::uint32_t n : {4U, 8U, 12U, 16U}) {
+        CohortRun split;
+        compare("split round N=" + std::to_string(n), backend, drafts, cases(n, false), {5U, 9U}, &split);
+        if (n == 8U) {
+            compare("split round N=8 no stop", backend, drafts, cases(n, false), {}, &split);
+            check(split.split_passes > 0U && split.max_frame_rows <= 8U && split.drafted > one_frame.drafted &&
+                      split.accepted > 0U,
+                  "split round: eight lanes keep draft rows over several native frames");
+        }
+        compare("split round sampled mix N=" + std::to_string(n), backend, drafts, cases(n, true), {});
+    }
+    check(log.errors == 0U, "split round: every committed row staged once, in order");
+    check(set(saved.empty() ? nullptr : saved.c_str()) == 0, "restore the verify placement");
+}
+
 void test_traits() {
     const std::array scores{-0.0F, 0.0F, -1.0F};
     check(strix::serve::select_greedy_row(3U, scores) == 0U &&
@@ -588,6 +689,8 @@ int main() {
     test_pieces();
     test_drafted();
     test_round_proposals();
+    test_wide_pass();
+    test_split_verify();
     test_solo_regime();
     test_work();
     test_opt_in_prefill();

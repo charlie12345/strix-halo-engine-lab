@@ -55,6 +55,8 @@ strix::profile::PromotionScope run_promotion_scope(const Options& o, std::string
 // Server: the per-request decode attention resolver (empty unless TURBO on the device backend with the lever not set
 // explicitly). `regime_of` is the device regime; host tests inject their own.
 DecodeAttentionBands server_decode_bands(const Options& o, DecodeRegimeProvider regime_of = {});
+// The MTP assistant's matrices: Q8_0 unless STRIX_G4_MTP_Q8 is 0 or off (the checkpoint's BF16 matrices).
+[[nodiscard]] bool mtp_q8_from_environment();
 std::string read_text(const std::filesystem::path& path);
 class Runtime {
 public:

@@ -296,6 +296,31 @@ void kernel_tests(MirrorFormat format, double tolerance) {
     const auto mixed = f.fast(2, bucket(3001));
     CHECK(same_bytes(per_row[0].data(), mixed.data(), per_row[0].size()));
     CHECK(same_bytes(short_alone.data(), mixed.data() + std::size_t(hcount) * dim, short_alone.size()));
+    // C2/C4/C8 with different per-lane positions and query rows: every lane equals its own solo launch.
+    for (const unsigned lanes : {2U, 4U, 8U}) {
+        std::vector<std::uint64_t> lane_positions;
+        std::vector<KvRead> lane_reads;
+        std::vector<Fp16MirrorRead> lane_mirrors;
+        std::vector<unsigned> query_rows;
+        std::vector<std::vector<float>> expected;
+        for (unsigned lane = 0; lane < lanes; ++lane) {
+            const bool long_lane = lane % 2U == 0U;
+            const auto position = long_lane ? 3001U : 70U;
+            const auto read = long_lane ? s.read(position, 4U) : t.read(position, 1U);
+            const auto mirror = long_lane ? synced : tm;
+            f.stage({position}, {read}, {mirror}, {lane});
+            expected.push_back(f.fast(1U, bucket(position)));
+            lane_positions.push_back(position);
+            lane_reads.push_back(read);
+            lane_mirrors.push_back(mirror);
+            query_rows.push_back(lane);
+        }
+        f.stage(lane_positions, lane_reads, lane_mirrors, query_rows);
+        const auto together = f.fast(lanes, bucket(3001U));
+        for (unsigned lane = 0; lane < lanes; ++lane)
+            CHECK(same_bytes(expected[lane].data(), together.data() + std::size_t(lane) * hcount * dim,
+                             expected[lane].size()));
+    }
     // Position 0 (one key) and a tile edge.
     for (const unsigned p : {0U, 127U, 128U, 255U}) {
         Stream e(1024, p, p + 1, 41 + p);

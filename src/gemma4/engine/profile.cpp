@@ -104,10 +104,10 @@ constexpr Lever table[] = {
     {.name = "draft", .env = "STRIX_G4_DRAFT", .option = "--draft-mtp", .value = {"mtp-auto", "mtp-auto", "mtp-auto"},
      .builtin = "off", .required = {false, false, false}, .ready = {true, true, true}, .runnable = {true, true, true},
      .kind = Kind::exact, .apps = engine, .asset = true, .off = "0",
-     .source = "MTP assistant drafter: ids == OFF on g4-v1, g4-a8-v1 and g4-exl3-v3; C2..C8 auto k<=1 (STRIX_G4_DRAFT_MULTI=0 off)", .identity = {{{"off", "v1"}, {"mtp-auto", "v1"}, {"0", "v1"}}}},
+     .source = "MTP assistant drafter: target-verified windows, bounded native frames (STRIX_G4_DRAFT_MULTI=0 off)", .identity = {{{"off", "v1"}, {"mtp-auto", "v1"}, {"0", "v1"}}}},
     {.name = "draft_mode", .env = "STRIX_G4_DFLASH", .option = "--dflash", .value = {"auto", "auto", "auto"},
      .builtin = "auto", .required = {false, false, false}, .ready = {true, true, true}, .runnable = {true, true, true},
-     .kind = Kind::exact, .apps = engine, .off = "0", .source = "draft admission auto: C1 drafts, C2..C8 plain", .identity = {{{"auto", "v1"}, {"0", "v1"}}}},
+     .kind = Kind::exact, .apps = engine, .off = "0", .source = "draft admission auto with per-stream and batch policy", .identity = {{{"auto", "v1"}, {"0", "v1"}}}},
     // C1 MTP drafter-confidence window: the window only selects how many drafted tokens are verified (ids == OFF).
     // Unset = per drafter (drafter-mtp/config.json confidence_tau, else the builtin tau for known weights, else 0.6);
     // a number forces tau; STRIX_G4_MTP_CONF=0 switches it off (AutoPolicy windows as before).
@@ -189,9 +189,14 @@ constexpr Lever table[] = {
      .builtin = "1", .required = {false, false, false}, .ready = {true, true, true}, .runnable = {true, true, true},
      .kind = Kind::exact, .apps = prefill_bench,
      .source = "whole-chunk canonical attention, byte-equal to the 8-row loop", .identity = {{{"1", "v1"}}}},
-    {.name = "mtp_q8", .env = "STRIX_G4_MTP_Q8", .value = {"0", "0", "0"}, .builtin = "0",
+    // MTP assistant matrices repacked to Q8_0 at load, in every profile: the assistant only proposes, greedy target
+    // verification decides every emitted token, so ids equal the BF16 assistant's and drafting off. The drafter
+    // identity in the receipt states the matrices. STRIX_G4_MTP_Q8=0 keeps the checkpoint's BF16 matrices.
+    {.name = "mtp_q8", .env = "STRIX_G4_MTP_Q8", .value = {"1", "1", "1"}, .builtin = "1",
+     .required = {false, false, false}, .ready = {true, true, true}, .runnable = {true, true, true},
      .kind = Kind::exact, .apps = engine, .off = "0",
-     .source = "explicit-only Q8_0 assistant weights at load; target verification owns the emitted tokens", .identity = {{{"0", "v1"}, {"1", "g4-mtp-q8_0-v1"}}}},
+     .source = "Q8_0 assistant matrices at load (0 = the checkpoint's BF16 matrices); target verification owns the "
+               "emitted tokens: ids == OFF", .identity = {{{"1", "g4-mtp-q8_0-v1"}, {"0", "v1"}}}},
     {.name = "prefill_linear_policy", .env = "STRIX_G4_PREFILL_LINEAR_POLICY", .kind = Kind::bit_changing,
      .apps = prefill_bench, .source = "explicit-only per-site WMMA operand policy; app-level v1/v2 identities own the runtime policy", .identity = {{{"", "g4-wmma-pf-v1"}}}},
 };

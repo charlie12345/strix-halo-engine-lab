@@ -128,8 +128,16 @@ BatchRun run_batch(e::MultiStreamPolicy& multi, const BatchModel& m, unsigned st
 void multi_stream() {
     set_env("STRIX_G4_DRAFT_MULTI",nullptr); set_env("STRIX_G4_DRAFT_MULTI_K",nullptr);
     set_env("STRIX_G4_DRAFT_MULTI_COST",nullptr); set_env("STRIX_G4_DRAFT_MULTI_GAIN",nullptr);
-    const auto defaults = e::MultiStreamConfig::from_environment();
-    CHECK(defaults.enabled && defaults.max_k == 1 && defaults.max_draft_share == 0.25 && defaults.min_gain == 1.05);
+    auto defaults = e::MultiStreamConfig::from_environment();
+    CHECK(defaults.enabled && defaults.max_k == 7 && defaults.max_draft_share == 0.25 && defaults.min_gain == 1.05);
+    {   // The default explores deeper windows, within the native Coordinator's eight-row budget.
+        e::MultiStreamPolicy deeper(defaults);
+        BatchModel cheap; cheap.streams = 2; cheap.per_row = 0.5; cheap.per_depth = 0.05; cheap.q = 0.99;
+        const auto result = run_batch(deeper,cheap,400);
+        CHECK(result.max_k > 1 && result.max_k <= 7);
+    }
+    // Keep the historical measured k=1 control below; the cap is still available explicitly.
+    defaults.max_k = 1;
     {   // Measured C4 point: admitted, and the cap holds (never k>1 while >1 stream) although limit is 7.
         e::MultiStreamPolicy multi(defaults);
         const auto r = run_batch(multi,{},600);

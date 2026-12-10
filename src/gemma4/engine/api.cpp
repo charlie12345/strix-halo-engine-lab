@@ -43,6 +43,14 @@ std::size_t serve_slots(std::size_t requested, bool single_pass) {
     return std::clamp<std::size_t>(
         requested != 0 ? requested : env_count("STRIX_G4_SERVE_SLOTS", kDecodePassRows, maximum), 1U, maximum);
 }
+std::size_t cohort_serve_slots(std::size_t requested) {
+    if (!serve_batched()) return 1;
+    // The default width stays one native frame (memory: one KV stream per slot); a deployment or STRIX_G4_SERVE_SLOTS
+    // may ask for every lane of the cohort decoder's pass.
+    const std::size_t maximum = Gemma4CohortDecoder::kPassRows;
+    return std::clamp<std::size_t>(
+        requested != 0 ? requested : env_count("STRIX_G4_SERVE_SLOTS", kDecodePassRows, maximum), 1U, maximum);
+}
 std::size_t serve_slots(std::size_t requested, const Backend& backend, bool has_drafts) {
     // Packed serving and input continuation are limited to one physical pass.
     const bool single_pass = backend.uses_packed_serve() || (!has_drafts && backend.input_continuation_supported());
@@ -194,7 +202,7 @@ struct Api::Impl {
             auto decoder = std::make_unique<Gemma4CohortDecoder>(backend, drafts, defaults.draft_k);
             config = cohort_config(backend, *decoder);
             packed_backend = std::make_unique<Gemma4Cohort>(std::move(decoder), backend.config().max_positions,
-                Gemma4CohortDecoder::kPassRows, static_cast<std::uint32_t>(slots));
+                Gemma4CohortDecoder::kFrameRows, static_cast<std::uint32_t>(slots));
         } else {
             packed_slots = std::make_unique<CohortSlots>(backend, &backend_mutex);
             auto plain = std::make_unique<PackedSlotCohort<CohortSlots>>(*packed_slots,

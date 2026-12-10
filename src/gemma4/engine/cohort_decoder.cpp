@@ -88,7 +88,7 @@ struct Gemma4CohortDecoder::Slot {
 };
 
 Gemma4CohortDecoder::Gemma4CohortDecoder(Backend& backend, DraftFactory drafts, std::uint32_t draft_k)
-    : backend_(backend), drafts_(std::move(drafts)), draft_k_(std::min(draft_k, kPassRows - 1U)),
+    : backend_(backend), drafts_(std::move(drafts)), draft_k_(std::min(draft_k, kFrameRows - 1U)),
       chunk_(backend.prefill_chunk_rows()) {
     if (device_drafts()) {
         // The factory's sessions are of one kind: one probe answers for all of them.
@@ -100,7 +100,7 @@ Gemma4CohortDecoder::Gemma4CohortDecoder(Backend& backend, DraftFactory drafts, 
 Gemma4CohortDecoder::~Gemma4CohortDecoder() = default;
 
 void Gemma4CohortDecoder::allocate_slots(std::uint32_t lanes) {
-    require(lanes > 0U && lanes <= kPassRows, "Gemma4 cohort: 1..8 slots (one forward_rows pass)");
+    require(lanes > 0U && lanes <= kPassRows, "Gemma4 cohort: 1..32 slots, native frames of at most eight rows");
     slots_.clear();
     for (std::uint32_t i = 0; i < lanes; ++i) {
         slots_.push_back(std::make_unique<Slot>());
@@ -167,7 +167,7 @@ void Gemma4CohortDecoder::prompt_rows(Slot& s, std::size_t count) {
         const std::size_t left = end - s.processed;
         auto n = prompt_chunk_rows(s.prompt.size(), s.processed, s.state->frontier(), chunk_);
         if (n == 0U) {
-            prompt_pass(s, std::min<std::size_t>(left, kPassRows));
+            prompt_pass(s, std::min<std::size_t>(left, kFrameRows));
             continue;
         }
         // A slice that ends inside a chunk changes where prefill_rows ends; bit-safe only when prefill rows equal
@@ -258,9 +258,61 @@ void Gemma4CohortDecoder::prompt_pass(Slot& s, std::size_t n) {
     s.processed += n;
 }
 
+// One pass: a single native frame while the rows fit it (the incumbent call, plan for plan), else consecutive frames
+// of whole lanes. The frames' results are concatenated in row order, so the callers read a pass as one result.
 ForwardResult Gemma4CohortDecoder::forward(std::span<const RowPlan> plans) {
-    contract(!plans.empty() && plans.size() <= kPassRows, "Gemma4 cohort: a forward of 1..8 rows");
+    contract(!plans.empty() && plans.size() <= kPassRows, "Gemma4 cohort: a pass of 1..32 rows");
+    if (plans.size() <= kFrameRows) return forward_frame(plans);
+    ++calls_.split_passes;
+    // One export layout for every frame of the pass (arithmetic and state never depend on the export flags).
+    const bool logits = std::any_of(plans.begin(), plans.end(), [](const RowPlan& p) { return p.export_logits; });
+    const bool taps = std::any_of(plans.begin(), plans.end(), [](const RowPlan& p) { return p.export_taps; });
+    const bool hidden = std::any_of(plans.begin(), plans.end(), [](const RowPlan& p) { return p.export_hidden; });
+    ForwardResult pass;
+    std::array<RowPlan, kFrameRows> frame{};
+    for (std::size_t first = 0; first < plans.size();) {
+        std::size_t count = 0;
+        while (first + count < plans.size()) {
+            const auto* tx = plans[first + count].transaction;
+            std::size_t lane = 1U;
+            while (first + count + lane < plans.size() && plans[first + count + lane].transaction == tx) ++lane;
+            contract(lane <= kFrameRows, "Gemma4 cohort: a lane's rows exceed one native frame");
+            if (count + lane > kFrameRows) break;
+            count += lane;
+        }
+        for (std::size_t r = 0; r < count; ++r) {
+            contract(plans[first + r].output_row == first + r, "Gemma4 cohort: pass rows are not in output order");
+            frame[r] = plans[first + r];
+            frame[r].output_row = r;
+            frame[r].export_logits = logits;
+            frame[r].export_taps = taps;
+            frame[r].export_hidden = hidden;
+        }
+        auto out = forward_frame(std::span<const RowPlan>(frame).first(count));
+        if (first == 0U) {
+            pass.vocab = out.vocab;
+            pass.tap_width = out.tap_width;
+            pass.device_checked = out.device_checked;
+        } else {
+            require(out.device_checked == pass.device_checked && out.selected.empty() == pass.selected.empty() &&
+                        out.logits.empty() == pass.logits.empty() && out.taps.empty() == pass.taps.empty() &&
+                        out.hidden.empty() == pass.hidden.empty(),
+                    "Gemma4 cohort: the frames of one pass returned different layouts");
+        }
+        pass.logits.insert(pass.logits.end(), out.logits.begin(), out.logits.end());
+        pass.taps.insert(pass.taps.end(), out.taps.begin(), out.taps.end());
+        pass.hidden.insert(pass.hidden.end(), out.hidden.begin(), out.hidden.end());
+        pass.selected.insert(pass.selected.end(), out.selected.begin(), out.selected.end());
+        first += count;
+    }
+    pass.rows = plans.size();
+    return pass;
+}
+
+ForwardResult Gemma4CohortDecoder::forward_frame(std::span<const RowPlan> plans) {
+    contract(!plans.empty() && plans.size() <= kFrameRows, "Gemma4 cohort: a native frame of 1..8 rows");
     ++calls_.forward;
+    calls_.max_frame_rows = std::max(calls_.max_frame_rows, static_cast<std::uint32_t>(plans.size()));
     calls_.forward_rows += plans.size();
     auto out = backend_.forward_rows(plans);
     const auto& c = backend_.config();
@@ -459,7 +511,8 @@ strix::serve::PrefillGroupCapacity Gemma4CohortDecoder::prefill_group_capacity()
     strix::serve::PrefillGroupCapacity capacity;
     const bool batching = chunk_ != 0U && backend_.prefill_batch_supported() &&
                           strix::env_flag_default_on("STRIX_G4_PREFILL_BATCH");
-    capacity.members = batching ? slots_.size() : 1U;
+    // A grouped prompt pass keeps the incumbent bound (one native frame of members) at every lane count.
+    capacity.members = batching ? std::min<std::size_t>(slots_.size(), kFrameRows) : 1U;
     capacity.rows = capacity.member_rows = chunk_;
     capacity.rejected_class_mask = 1U;  // class 1: a prompt not read by ONE prefill_rows chunk
     capacity.reason = batching ? "gemma4-prefill-batch" : "gemma4-prefill-batch-off";
@@ -546,6 +599,12 @@ strix::serve::PromptPieceRule Gemma4CohortDecoder::prefill_piece_rule() const {
     return {};
 }
 
+strix::serve::MixedVerifyPass cohort_verify_pass() {
+    const auto* value = strix::envcfg::text("STRIX_SERVE_MIXED_SINGLE_PASS");
+    if (value == nullptr || *value == 0) return strix::serve::MixedVerifyPass::split;
+    return strix::serve::mixed_verify_pass(true, true);
+}
+
 strix::serve::CohortConfig cohort_config(const Backend& backend, const Gemma4CohortDecoder& decoder, std::uint32_t decoding_rows) {
     strix::serve::CohortConfig config;
     config.context_draft = false;  // the Coordinator drafts from the engine drafter only
@@ -559,8 +618,8 @@ strix::serve::CohortConfig cohort_config(const Backend& backend, const Gemma4Coh
         // The attached draft session owns model offers at every width, including C1.
         config.exact_schedule = true;
         lanes.max_live = Gemma4CohortDecoder::kPassRows;
-        lanes.max_rows = config.max_draft + 1U;
-        lanes.verify_pass = strix::serve::MixedVerifyPass::single;
+        lanes.max_rows = std::min(config.max_draft, MultiStreamConfig::from_environment().max_k) + 1U;
+        lanes.verify_pass = cohort_verify_pass();
     } else if (config.max_draft) {
         config.max_draft_by_live = {config.max_draft, 0U};
     }

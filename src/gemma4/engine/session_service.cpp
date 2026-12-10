@@ -61,8 +61,9 @@ CohortParts cohort_parts(Backend& backend,DraftFactory drafts,std::size_t slots,
     auto decoder=std::make_unique<Gemma4CohortDecoder>(backend,std::move(drafts),draft_k);
     auto config=cohort_config(backend,*decoder);
     const auto lanes=std::uint32_t(slots);
+    // One native frame per forward; a round of up to kPassRows rows (lanes and their draft rows) spans several frames.
     return {std::make_unique<Gemma4Cohort>(std::move(decoder),backend.config().max_positions,
-        Gemma4CohortDecoder::kPassRows,lanes),std::move(config)};
+        Gemma4CohortDecoder::kFrameRows,lanes,Gemma4Cohort::PrefillPolicy{},Gemma4CohortDecoder::kPassRows),std::move(config)};
 }
 class CohortService final : public strix::serve::SessionService {
     using Json = strix::serve::Json;
@@ -156,7 +157,7 @@ class CohortService final : public strix::serve::SessionService {
 public:
     CohortService(const ServePreparation& p,SessionAssets assets)
         :assets_(std::move(assets)),settings_(p),adapter_(assets_.tokenizer),
-         parts_(cohort_parts(*assets_.backend,assets_.drafts,serve_slots(p.deployment_slots, true),p.options.request.draft_k)),
+         parts_(cohort_parts(*assets_.backend,assets_.drafts,cohort_serve_slots(p.deployment_slots),p.options.request.draft_k)),
          cohort_(queue_,*parts_.backend,parts_.config,hooks()),
          api_(api_config(),strix::serve::ApiTokenizerBinding(gemma4::serve::api_tokenizer(assets_.tokenizer)),queue_,
               parts_.backend->max_positions(),parts_.backend->supports_final_logits()) {

@@ -4,6 +4,8 @@
 #include "strix/serve/json.hpp"
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <span>
 
 namespace strix::gemma4::engine {
@@ -67,8 +69,8 @@ private:
 };
 
 // multi-stream drafting. All tuning knobs live here; env overrides are read once per
-// Coordinator. Default cap k=1: one-node C4 EN forced-k aggregate OFF 131.0 / k1 144.0 / k2 127.4 / k3 113.3 tok/s.
-// Logical serving width is independent of the decode forward's physical width.
+// Coordinator. A cap admits candidate windows; the measured batch-rate and draft-cost gates still choose the window.
+// Logical cohort pass capacity (32) is independent of this native decode forward's physical width (8).
 inline constexpr std::size_t kDecodePassRows = 8U;
 [[nodiscard]] bool wide_lane_speculation();
 [[nodiscard]] std::size_t coordinator_slots();
@@ -76,7 +78,7 @@ inline constexpr std::size_t kDecodePassRows = 8U;
 struct MultiStreamConfig {
     bool shared_rows = false;
     bool enabled = true;           // STRIX_G4_DRAFT_MULTI=0 -> the previous behaviour: auto stays k=0 whenever >1 stream is live
-    std::uint32_t max_k = 1;       // STRIX_G4_DRAFT_MULTI_K (integer 1..7): window cap while >1 stream is live
+    std::uint32_t max_k = 7;       // STRIX_G4_DRAFT_MULTI_K (integer 1..7): window cap while >1 stream is live
     double max_draft_share = 0.25; // STRIX_G4_DRAFT_MULTI_COST (0..1): a stream may draft only if its fitted k-window
                                    // draft cost <= share x (plain batch step / live streams): cheap per depth (MTP)
     double min_gain = 1.05;        // STRIX_G4_DRAFT_MULTI_GAIN (1..4): measured batch rate must beat plain by this

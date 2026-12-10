@@ -9,6 +9,9 @@ partial RoPE), per-layer embeddings (PLE), shared KV in the last 18 layers, logi
 This page keeps the profiles, assets, launch commands, every published measurement with its conditions, and the off
 switches. How the tables are read and what "exact" covers: [methodology](../../methodology.md).
 
+Current [cohort and projection binding contracts](../../engine/gemma4-parity-bindings.md)
+describe bounded 32-row passes, draft controls and explicit qualification candidates.
+
 <a id="profiles"></a>
 
 ## Profiles

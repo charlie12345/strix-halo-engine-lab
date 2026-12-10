@@ -18,6 +18,7 @@
 #include "strix/serve/fixed_kv_cohort.hpp"
 
 #include <cstdint>
+#include <cstddef>
 #include <memory>
 #include <span>
 #include <vector>
@@ -38,8 +39,14 @@ public:
     Gemma4CohortDecoder(const Gemma4CohortDecoder&) = delete;
     Gemma4CohortDecoder& operator=(const Gemma4CohortDecoder&) = delete;
 
-    // Rows of one forward_rows pass (the backend contract: at most 8 rows, any lanes).
-    static constexpr std::uint32_t kPassRows = 8;
+    // Rows of one native forward_rows frame (the backend contract: at most 8 rows, any lanes). Every device launch of
+    // this adapter has this width or less.
+    static constexpr std::uint32_t kFrameRows = 8;
+    // Rows of one decode / verify pass of this adapter: bounded native frames, issued one after
+    // the other (ragged lanes may leave spare rows in a frame). A lane's rows never split across frames
+    // (one transaction, one frame), and a frame's rows are computed
+    // independently of the rows beside them, so every row is the row of its lane's lone frame.
+    static constexpr std::uint32_t kPassRows = 32;
 
     void allocate_slots(std::uint32_t lanes);
     void bind_slot(std::uint32_t slot, std::uint64_t request_id, std::span<const std::uint32_t> traits);
@@ -69,7 +76,10 @@ public:
                          std::span<std::uint32_t> top);
     void commit_slot_rows(std::span<const strix::serve::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                           std::span<const std::uint32_t> keep);
-    [[nodiscard]] std::uint32_t max_mixed_rows() const { return kPassRows; }
+    // One physical verify frame, and the logical round the shared scheduler may split over several of them
+    // (CohortBackend::max_round_verify_rows; the scheduler counts the frames of a split round).
+    [[nodiscard]] std::uint32_t max_mixed_rows() const { return kFrameRows; }
+    [[nodiscard]] std::uint32_t max_mixed_round_rows() const { return kPassRows; }
     [[nodiscard]] std::uint32_t max_slot_window() const { return draft_limit() + 1U; }
 
     // The engine drafter (DraftFactory: DFlash, EAGLE, MTP, prompt lookup) of a greedy slot.
@@ -85,6 +95,8 @@ public:
     // Diagnostics (host tests): backend calls this adapter issued.
     struct Calls {
         std::uint64_t forward = 0, forward_rows = 0, prefill = 0, prefill_rows = 0, prefill_batch = 0;
+        std::uint64_t split_passes = 0;    // passes issued as more than one native frame
+        std::uint32_t max_frame_rows = 0;  // the widest native frame issued (never above kFrameRows)
     };
     [[nodiscard]] const Calls& calls() const noexcept { return calls_; }
 
@@ -97,6 +109,7 @@ private:
     void finish_chunk(Slot& s, KvTxn& tx, const PrefillRows& rows, std::uint64_t position, std::size_t n);
     void prompt_pass(Slot& s, std::size_t n);
     ForwardResult forward(std::span<const RowPlan> plans);
+    ForwardResult forward_frame(std::span<const RowPlan> plans);
     std::uint32_t pick(const ForwardResult& out, std::size_t row) const;
     void stage_context(Slot& s, const ForwardResult& out, std::size_t first_row, std::size_t rows,
                        std::span<const std::uint32_t> next, std::span<const std::uint64_t> positions);
@@ -125,5 +138,11 @@ using Gemma4Cohort = strix::serve::FixedKvCohort<Gemma4CohortDecoder>;
 // at most one chunk.
 [[nodiscard]] strix::serve::CohortConfig cohort_config(const Backend& backend, const Gemma4CohortDecoder& decoder,
                                                 std::uint32_t decoding_rows = 64);
+
+// Verify placement of a drafted round (STRIX_SERVE_MIXED_SINGLE_PASS, the shared switch). 1: one native
+// frame: lanes draft only while the frame has room beside their anchors. Unset or 0: the round may use every
+// frame of the pass (kPassRows rows), so eight or more decoding lanes keep draft rows. Scheduling only: every emitted
+// id is the target's greedy pick. Native frames remain bounded to eight rows.
+[[nodiscard]] strix::serve::MixedVerifyPass cohort_verify_pass();
 
 }  // namespace strix::gemma4::engine

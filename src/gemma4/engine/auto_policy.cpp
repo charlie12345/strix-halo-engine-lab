@@ -230,7 +230,7 @@ BatchPlan MultiStreamPolicy::plan(std::span<const StreamCandidate> streams, doub
     // Mirrors Coordinator::step's row allocation: slot order, every later stream keeps at least one row.
     BatchPlan p;
     const double share_ms = config_.max_draft_share*plain_ms/double(streams.size());
-    std::size_t remaining = 8, pending = streams.size();
+    std::size_t remaining = kDecodePassRows, pending = streams.size();
     for (std::size_t i = 0; i < streams.size(); ++i) {
         const auto& s = streams[i];
         const auto capacity = remaining-(--pending);

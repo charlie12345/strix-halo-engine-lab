@@ -160,6 +160,10 @@ std::optional<DecodeRegime> decode_regime(const Options& o) {
 #endif
 }
 }  // namespace
+bool mtp_q8_from_environment() {
+    const auto* value = strix::envcfg::lookup_unrecorded("STRIX_G4_MTP_Q8");
+    return !value || (std::string_view(value) != "0" && std::string_view(value) != "off");
+}
 // Server: the lever resolved once per request admission (Coordinator -> StreamState::bind_request) with the regime
 // of that request, by the same profile::resolve call and the same regime the one-prompt CLI uses. Empty unless the
 // startup resolution would have selected the bands: TURBO on the device backend with decode_attention neither set
@@ -442,10 +446,10 @@ Runtime::Runtime(const Options& o) {
     std::filesystem::path mtp_file;
     if (mtp_kind) {
         // MTP assistant: target sliding/global RoPE tables, committed layer 22/23 KV (A6), final hidden row (A1),
-        // target token_embd. STRIX_G4_MTP_Q8=1 repacks the assistant matrices to Q8_0 (default: checkpoint BF16).
+        // target token_embd. The assistant matrices are repacked to Q8_0 (profile lever mtp_q8: drafts only, the target
+        // verifies every emitted token); STRIX_G4_MTP_Q8=0 (or off) keeps the checkpoint's BF16 matrices.
         const auto path = o.draft_mtp.empty() ? o.draft : o.draft_mtp;
-        const auto* q8 = strix::envcfg::lookup_unrecorded("STRIX_G4_MTP_Q8");
-        const bool q8_on = q8 && std::string(q8) == "1";
+        const bool q8_on = mtp_q8_from_environment();
         mtp_draft = std::make_unique<eagle::mtp::Weights>(eagle::mtp::Weights::load(path, q8_on ? WeightFormat::q8_0 : WeightFormat::bf16));
         const auto weights = bind_host_weights(manifest);
         const eagle::mtp::Tables tables{rope.view.sliding, rope.view.global, rope.view.positions};
@@ -609,7 +613,7 @@ ServePreparation prepare_serve(int argc,char** argv) {
                 "  --draft DRAFT.gguf --draft-rope TABLE.g4dr (DFlash), --draft-eagle EAGLE.gguf (e4b-eagle fallback)\n"
                 "  CUDA EXACT: --draft-mtp DIR enables the host MTP assistant with CUDA target projection\n"
                 "env: STRIX_G4_DRAFT_KIND=dflash|mtp|eagle (how --draft is read), STRIX_G4_MTP_TOPK=1..64 (clusters, default 64),\n"
-                "  STRIX_G4_MTP_Q8=1 (Q8_0 assistant matrices), STRIX_G4_MTP_GRAPHS=0 (no HIP graph replay), STRIX_G4_DFLASH=0 (no drafting)\n"
+                "  STRIX_G4_MTP_Q8=0 (BF16 assistant matrices; default Q8_0), STRIX_G4_MTP_GRAPHS=0 (no HIP graph replay), STRIX_G4_DFLASH=0 (no drafting)\n"
                 "  STRIX_G4_PREFILL_PACKED_PLE=1 (FAST/TURBO, device backend: packed Q4_K/Q6_K PLE in v1 WMMA prefill, as the CLI)\n"
                 "profiles: --profile exact|fast|turbo|quality (default: exact; explicit options and env win); the MTP drafter is found at\n"
                 "  <model dir>/drafter-mtp unless --draft-mtp DIR is given; --draft off or STRIX_G4_DRAFT=0 disables it\n"

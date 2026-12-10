@@ -305,19 +305,19 @@ int default_variant(WeightFormat format, unsigned outputs, unsigned rows) {
         return 3;
     return format == WeightFormat::q4_k && m24 ? 12 : 4;
 }
-// STRIX_G4_ROWS_VOPD (read per call; unset/1 = on, 0 = off): the 16-row x 4-output tiles (see launch) and the
-// 16-output x 4-row shared decoded-weight tile (variant 17, see launch_shared) run their multiply-add step as the
-// shared hand-paired VOPD block; issue schedule only. Same bytes on the 16-row tiles (rows-linear device gate,
-// 22,247 cases, and the full-model exact-ab); the shared tile has the host proof (tests/exact_rows_vopd_test.py)
-// and takes the same device gate. STRIX_G4_ROWS_VOPD=rows keeps the 16-row tiles' step and restores the compiler
-// schedule of the shared tile (its individual off switch).
+// STRIX_G4_ROWS_VOPD (read per call; unset/1/rows = the 16-row tiles, all = also the shared tile, 0 = off): the
+// 16-row x 4-output tiles (see launch) run their multiply-add step as the shared hand-paired VOPD block; with =all
+// the 16-output x 4-row shared decoded-weight tile (variant 17, see launch_shared) does as well. Issue schedule only:
+// same bytes (rows-linear device gate, 22,247 cases, the full-model exact-ab, and Nemotron 8K committed digest and
+// last logits with the shared tile on). The shared tile's step stays opt-in: on one binary it measured slower
+// (Nemotron EXACT 8K prefill 571 / 564 tok/s with it vs 611 / 608 without, gfx1151).
 bool rows_vopd() {
     const auto* p = ::strix::levers::raw("STRIX_G4_ROWS_VOPD");
     return !p || std::string_view(p) != "0";
 }
 bool rows_vopd_shared() {
     const auto* p = ::strix::levers::raw("STRIX_G4_ROWS_VOPD");
-    return !p || (std::string_view(p) != "0" && std::string_view(p) != "rows");
+    return p && std::string_view(p) == "all";
 }
 template <WeightFormat Format, bool Gate, unsigned T, unsigned R, unsigned G, unsigned S = 1, bool M24 = false,
           bool Vopd = false>

@@ -84,6 +84,10 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
             no_mtp = true;
             continue;
         }
+        if (name == "--no-vision") {
+            out.vision = false;
+            continue;
+        }
         if (name == "--decode-by-slots") {
             decode_by_slots = true;
             continue;
@@ -573,7 +577,10 @@ private:
         config.stop_tokens = {kMiniEosToken};
         config.responses = false;
         config.ollama_api = false;
-        config.prepare_chat = [tokenizer = tokenizer_, render = std::move(chat)](const serve::Json& body) {
+        const std::string image_refusal = !opt.vision ? "Inkling image input is disabled (--no-vision)"
+            : !device_.backend->supports_embed_rows() ? "Inkling backend does not support image embedding rows"
+            : !device_.media ? "Inkling image input requires loaded vision weights and projector" : "";
+        config.prepare_chat = [tokenizer = tokenizer_, render = std::move(chat), image_refusal](const serve::Json& body) {
             for (const char* field : {"dspark", "speculation"}) {
                 if (const auto* value = body.find(field); value && !value->is_null())
                     throw serve::ChatTemplateError(std::string("Inkling serving does not support ") + field);
@@ -584,6 +591,17 @@ private:
             if (!messages || !messages->is_array() || messages->as_array().empty())
                 throw serve::ChatTemplateError("messages must be a nonempty array");
             for (const auto& message : messages->as_array()) {
+                if (!image_refusal.empty()) {
+                    const auto* content = message.find("content");
+                    if (content && content->is_array()) {
+                        for (const auto& part : content->as_array()) {
+                            const auto* type = part.find("type");
+                            if (type && type->is_string() && (type->as_string() == "image" ||
+                                type->as_string() == "input_image" || type->as_string() == "image_url"))
+                                throw serve::ChatTemplateError(image_refusal);
+                        }
+                    }
+                }
                 const auto* role = message.find("role");
                 const auto* calls = message.find("tool_calls");
                 if ((role && role->is_string() && role->as_string() == "tool") || (calls && calls->size()))
@@ -667,6 +685,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
                 << " chunk_slot_floor " << mini_serve_geometry(opt).chunk_slot_floor
                 << " queue_depth " << opt.queue_depth << " kv_budget_bytes " << opt.kv_bytes
                 << " profile " << mini_profile_name(opt.tier) << " speculation " << mini_served_speculation_name(opt)
+                << " vision " << (opt.vision ? "auto" : "off")
                 << " checkpoint " << opt.checkpoint;
             if (opt.conversation_cache_bytes != 0U)
                 out << " conversation_cache_bytes " << opt.conversation_cache_bytes;
@@ -724,6 +743,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             auto [tokens, device] = serve::load_startup_assets(
                 [&] { return serve::measure_startup("tokenizer", [&] { return tokenizer(resolved.options.tokenizer); }); },
                 [&] { return serve::measure_startup("backend", [&] { return backend(resolved.options); }); });
+            if (!resolved.options.vision) device.media.reset();
             if (resolved.options.kv_capacity)
                 session::kv_precision::emit_receipt(device.kv.value_or(resolved.options.kv));
             return serve::measure_startup("session_setup", [&] {

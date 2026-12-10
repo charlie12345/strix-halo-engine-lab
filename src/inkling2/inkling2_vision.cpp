@@ -292,6 +292,14 @@ unsigned VisionAdapter::tokens(int width, int height) const {
     return static_cast<unsigned>(c.width / cell) * static_cast<unsigned>(c.height / cell);
 }
 
+std::uint64_t VisionAdapter::rows_for_size(int width, int height) const {
+    if (identity_ == VisionIdentity::legacy) return tokens(width, height);
+    if (width <= 0 || height <= 0) bad("empty image");
+    const unsigned cell = spec_.patch * spec_.merge;
+    const auto fit = vision_fit(static_cast<unsigned>(width), static_cast<unsigned>(height), max_tokens_, cell);
+    return std::uint64_t{cells(fit.width, cell)} * cells(fit.height, cell);
+}
+
 vision::PatchGrid VisionAdapter::legacy_patches(const vision::Image& image) const {
     if (image.width <= 0 || image.height <= 0 || image.rgb.size() != image.pixels() * 3U) bad("empty image");
     const vision::Size s = scaled(image.width, image.height);

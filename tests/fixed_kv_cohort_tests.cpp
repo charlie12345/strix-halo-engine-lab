@@ -70,8 +70,10 @@ struct SpliceDecoder : GreedyDecoder {
     static constexpr unsigned embed_width() { return 3U; }
     struct Piece { unsigned lane; bool first, final; std::vector<std::uint32_t> ids; std::vector<std::uint16_t> rows; };
     std::vector<Piece> pieces;
+    bool fail_splice = false;
     unsigned prefill_slot_spliced(unsigned lane, std::span<const unsigned> ids, bool first, bool final,
                                   const strix::session::EmbedSplice& splice) {
+        if (fail_splice) throw std::runtime_error("injected splice failure");
         Piece piece{lane, first, final, {ids.begin(), ids.end()}, {}};
         for (const auto& segment : splice.segments)
             piece.rows.insert(piece.rows.end(), segment.data, segment.data + segment.rows * splice.width);
@@ -100,6 +102,12 @@ void test_embedding_rows() {
     const std::array first{5U, ids[0]};
     const std::array second{ids[1], 6U};
     backend.prefill_request(1U, first, true, {4U, 8U, false});
+    check(backend.max_window(1U) == 1U && !backend.lane_speculation_ready(1U),
+          "partial image prefill keeps its supplied-row guard");
+    observed->fail_splice = true;
+    check(throws([&] { backend.prefill_request(1U, second, false, {4U, 8U, true}); }) &&
+              backend.max_window(1U) == 1U, "failed final image prefill retains the table");
+    observed->fail_splice = false;
     backend.prefill_request(1U, second, false, {4U, 8U, true});
     check(observed->pieces.size() == 2U && observed->pieces[0].lane == 1U && observed->pieces[0].first &&
               !observed->pieces[0].final && !observed->pieces[1].first && observed->pieces[1].final,
@@ -109,9 +117,10 @@ void test_embedding_rows() {
               observed->pieces[0].rows == std::vector<std::uint16_t>({1U, 2U, 3U}) &&
               observed->pieces[1].rows == std::vector<std::uint16_t>({4U, 5U, 6U}),
           "virtual rows resolve to the right payload across chunk boundaries");
-    check(backend.max_window(1U) == 1U && !backend.lane_speculation_ready(1U) &&
-              !backend.co_forward_prompt_eligible({}) && !backend.supports_prompt_windows(),
-          "supplied rows keep ordinary prompt arithmetic and target-only decode");
+    backend.prefill(1U, std::array{1U, 2U}, false);
+    check(observed->pieces.size() == 2U && observed->prefilled == std::vector<unsigned>({2U}),
+          "completed image prefill drops its table before the request is released");
+    observed->prefilled.clear();
     backend.prefill(0U, std::array{1U, 2U}, true);
     check(observed->prefilled == std::vector<unsigned>({1U}), "text lane retains its existing call");
     auto wrong = std::make_shared<const session::EmbedTable>();
@@ -2158,10 +2167,10 @@ void test_prompt_window_beside_embedding_lane() {
     FixedKvCohort<PromptRoleSpliceDecoder> cohort(std::move(decoder), 64U, 12U, 4U);
     check(cohort.supports_embed_rows() && cohort.supports_prompt_windows(),
           "embedding lane: the decoder serves supplied rows and prompt windows");
-    cohort.bind_lane_embeds(1U, table);  // lane 1 is the image request, live for the rest of the test
+    cohort.bind_lane_embeds(1U, table);
     for (std::uint32_t lane = 0; lane < 3U; ++lane) {
         const std::uint32_t prompt[] = {31U + lane, 32U, 33U};
-        cohort.prefill(lane, prompt, true);
+        cohort.prefill_request(lane, prompt, true, {6U, 8U, lane != 1U});
     }
     check(cohort.supports_prompt_windows(), "embedding lane: the backend keeps its prompt-window capability");
     check(cohort.max_window(1U) == 1U && !cohort.begin_prompt_window(1U),
@@ -2179,8 +2188,10 @@ void test_prompt_window_beside_embedding_lane() {
           "embedding lane: the text lane's prompt window is staged beside the image lane");
     const std::uint32_t keep[] = {1U, 1U, 1U, 4U};
     cohort.commit(keep);
-    cohort.release(1U);
-    check(cohort.begin_prompt_window(1U), "embedding lane: the released lane serves prompt windows again");
+    const auto image_ids = lease.ids();
+    cohort.prefill_request(1U, image_ids, false, {6U, 8U, true});
+    check(cohort.max_window(1U) == 4U && cohort.begin_prompt_window(1U),
+          "embedding lane: completed image prefill restores prompt windows before release");
 }
 
 void test_round_slot_hooks() {

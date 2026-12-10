@@ -67,6 +67,10 @@ official `tokenizer.json` defaults to the checkpoint directory. Supply
 `--tokenize FILE` to print raw-text token IDs without loading model weights.
 Chat files may carry images as base64 `image_url` parts; see
 [Inkling 2 Mini image input](../../engine/vision-adapters.md#inkling-2-mini).
+HTTP serving accepts `--no-vision` to skip loading the image tower before slot sizing.
+Its image embedding cache defaults to 256 MiB and keys rows by checkpoint content,
+recipe and encoder arithmetic. Completed image prefill releases the cohort's supplied-row
+guard; subsequent text decode can use the normal speculative and grouped scheduling routes.
 
 Generation defaults to greedy selection and can emit one FP32 prompt logits row
 with `--logits FILE`. The file appears only when the run succeeds (a failed run leaves none) and an existing file

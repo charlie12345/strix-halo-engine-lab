@@ -86,6 +86,7 @@ public:
     vision::EncoderConfig config() const override;
     std::string identity() const override;
     vision::ResizeRule resize() const override;
+    std::uint64_t rows_for_size(int width, int height) const override;
     vision::PatchGrid patches(const vision::Image&) const override;
     void bind(vision::WeightSource&, vision::EncoderWeights&) override;
     vision::PositionInputs positions(const vision::EncoderConfig&, const vision::EncoderWeights&,

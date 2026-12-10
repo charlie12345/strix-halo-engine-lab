@@ -41,7 +41,7 @@ MiniServeCohort make_mini_hip_cohort(const MiniServeOptions& requested) {
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed HIP decode");
     std::shared_ptr<serve::SerialMediaInput> media;
 #if defined(STRIX_INKLING2_MEDIA)
-    media = open_mini_http_media(opt.checkpoint, tier, std::cerr);
+    if (opt.vision) media = open_mini_http_media(opt.checkpoint, tier, std::cerr);
 #endif
     MiniServeCohort cohort;
     const auto load = [&] {

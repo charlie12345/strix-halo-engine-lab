@@ -679,6 +679,9 @@ public:
                 const auto run = session::resolve_embed_run(tokens, lane_embeds_[lane], {Decoder::embed_width()});
                 prefill_top_ = decoder_->prefill_slot_spliced(lane, run.tokens, first, scope.final, run.splice);
                 if (lease) lease->complete();
+                // Supplied rows now live in KV. Keep the table through every prompt piece, but do not
+                // let a completed image prefix disable text decode or other lanes' prompt routes.
+                if (scope.final) lane_embeds_[lane].reset();
                 if (emits_first_ && scope.final) prefill_lane_ = lane;
                 return;
             }

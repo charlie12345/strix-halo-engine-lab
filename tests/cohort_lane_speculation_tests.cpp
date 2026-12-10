@@ -607,6 +607,44 @@ void test_one_lane(bool chain_on, bool hybrid, std::uint32_t max_tokens, std::ui
     check(be.released[0] == 1, name + ": lane released once");
 }
 
+void test_image_prefix_speculates() {
+    struct ImageBackend final : SpecBackend {
+        using SpecBackend::SpecBackend;
+        std::shared_ptr<const strix::session::EmbedTable> table;
+        bool supports_embed_rows() const override { return true; }
+        void bind_lane_embeds(std::uint32_t, std::shared_ptr<const strix::session::EmbedTable> value) override {
+            table = std::move(value);
+        }
+        void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+            const auto run = strix::session::resolve_embed_run(tokens, table, {1U});
+            SpecBackend::prefill(lane, run.tokens, first);
+        }
+    };
+    strix::session::EmbedInterner interner;
+    strix::session::EmbedRows rows;
+    rows.digest[0] = 23U;
+    rows.rows = rows.width = 1U;
+    rows.real_token_id = kPromptA[1];
+    rows.data = {17U};
+    const auto lease = interner.intern(std::move(rows));
+    for (const bool chain_on : {false, true}) {
+        ImageBackend backend(1U, chain_on, false);
+        CohortDecoder decoder(backend, spec_config());
+        auto image = request(1U, kPromptA, 90U);
+        const auto expected = solo(image);
+        image.prompt[1] = lease.ids().front();
+        image.embeds = std::make_shared<const strix::session::EmbedTable>(std::vector{lease});
+        decoder.submit(std::move(image));
+        decoder.run();
+        const auto results = collect(decoder);
+        const auto& result = results.at(1U);
+        check(result.error.empty() && result.ids == expected, "image prefix: speculative output equals target-only");
+        check(decoder.lane_speculation_steps() > 0U && result.accepted > 0U,
+              "image prefix: a retained request table no longer disables decode speculation");
+        check(!strix::session::has_embed_ids(result.ids), "image prefix: lookup drafts never emit virtual handles");
+    }
+}
+
 // 1b. Two drafters (CohortBackend::lane_chain_arms) == the command line's continuation under the shared selector: ids,
 // every draft / verify / commit in order, the same arm passes; the receipt names the arms.
 void test_one_lane_arms(std::uint32_t max_tokens, std::uint32_t eos, bool probes_deep) {
@@ -3827,6 +3865,7 @@ int main(int argc, char** argv) {
     test_cancel(false);
     test_cancel(true);
     test_default_off();
+    test_image_prefix_speculates();
     test_grouped_linear_arms();
     test_joint_round(4U);
     test_joint_round(5U);

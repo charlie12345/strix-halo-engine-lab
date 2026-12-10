@@ -1445,6 +1445,14 @@ void test_all_on_records() {
 // switchable by STRIX_INK_VERIFY_ROWS, refused on a malformed value, and reaching the decoder through the one helper.
 // The block-candidate row follows the image recipe.
 void test_verify_rows() {
+    for (const auto* original : {&mini::kMiniProfile, &mini::kMiniProfileWithoutSerialGate}) {
+        const auto copy = *original;
+        const auto& hip = mini::mini_backend_profile(copy, "hip");
+        require(hip.table.data() == mini::kMiniHipLevers.data() && hip.ladder.data() == original->ladder.data(),
+                "copied model profiles keep HIP defaults and their serial-gate scope");
+        require(&mini::mini_backend_profile(copy, "cuda") == &copy,
+                "CUDA keeps the caller's profile");
+    }
     const auto& row = *std::find_if(mini::kMiniLevers.begin(), mini::kMiniLevers.end(),
                                     [](const auto& lever) { return lever.name == mini::kMiniVerifyRows; });
     require(row.name == mini::kMiniVerifyRows && row.name == "inkling2-mini-verify-rows@1", "verify rows row identity");

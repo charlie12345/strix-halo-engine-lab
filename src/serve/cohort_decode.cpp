@@ -501,9 +501,24 @@ struct CohortDecoder::Lane {
     std::unique_ptr<MtpContextDraft> drafter;
     bool draft_prompt_indexed = false;
     bool round_draft_bound = false;
+    [[nodiscard]] std::vector<std::uint32_t> draft_prompt() const {
+        auto tokens = request.prompt;
+        if (request.embeds) {
+            // Draft histories contain vocabulary IDs, never process-local image handles. The target's
+            // prompt and leases stay intact for replay; its image prefix is already represented by KV.
+            for (auto& token : tokens) {
+                if (!session::is_embed_id(token)) continue;
+                const auto* rows = request.embeds->find(session::embed_handle(token));
+                if (!rows) throw std::logic_error("cohort decoder: unbound image row in draft history");
+                token = rows->real_token_id;
+            }
+        }
+        return tokens;
+    }
     void index_draft_prompt() {
         // begin_cycle appends the pending row, which the split route holds back from prefill.
-        const std::span<const std::uint32_t> prompt(request.prompt);
+        const auto text_prompt = request.embeds ? draft_prompt() : std::vector<std::uint32_t>{};
+        const std::span<const std::uint32_t> prompt(request.embeds ? text_prompt : request.prompt);
         drafter->reset(prompt.first(prompt.size() - (whole ? 0U : 1U)));
         draft_prompt_indexed = true;
     }
@@ -4170,10 +4185,11 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         lane_regime->selector.end_pass_count(lane_arm, step_emitted, ms);
         lane_arm = spec::ArmSelector::kNone;
     };
-    // Supplied-row requests have no qualified drafter/lookup stream. This also covers native cycles that bypass
-    // max_window(): keep this round target-only until every decoding lane has an ordinary token history.
+    // Supplied rows need solo target prefill, including native cycles that bypass max_window(). Once the
+    // prefix is in KV, its lane and concurrent text lanes can use ordinary text decode and speculation.
     const bool supplied_rows = std::ranges::any_of(plan.decode_lanes, [&](auto id) {
-        return static_cast<bool>(lanes_[id]->request.embeds);
+        const auto& lane = *lanes_[id];
+        return lane.request.embeds && (lane.prompt_left() != 0U || session::is_embed_id(lane.pending));
     });
     speculate = speculate && !supplied_rows;
     const bool batch_speculate = batch_policy && speculate;
@@ -4193,7 +4209,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             backend_, id, lane_speculation, lane_spec_rows_, l.sampler.get(), startup);
         if (!sp->active()) {
             // the stream is the prompt then the emitted ids; its last token is the pending one (not committed)
-            std::vector<std::uint32_t> stream = l.request.prompt;
+            std::vector<std::uint32_t> stream = l.draft_prompt();
             stream.insert(stream.end(), l.result.ids.begin(), l.result.ids.end());
             if (stream.size() != l.position + 1U || stream.back() != l.pending)
                 throw std::logic_error("cohort decoder: lane speculation out of step with the lane");

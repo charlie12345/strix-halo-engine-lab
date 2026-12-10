@@ -24,6 +24,7 @@
 namespace strix::inkling2 {
 
 struct MiniServeOptions {
+    bool vision = true;  // --no-vision skips the tower before slot sizing
     std::string checkpoint;
     std::string tokenizer;
     std::string devices_path;

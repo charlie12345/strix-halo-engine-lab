@@ -1022,9 +1022,13 @@ inline constexpr profile::Engine kMiniHipProfileWithoutSerialGate = [] {
     return engine;
 }();
 inline const profile::Engine& mini_backend_profile(const profile::Engine& engine, std::string_view backend) {
-    if (backend == "hip") {
-        if (&engine == &kMiniProfile) return kMiniHipProfile;
-        if (&engine == &kMiniProfileWithoutSerialGate) return kMiniHipProfileWithoutSerialGate;
+    if (backend == "hip" && engine.tag == kMiniProfile.tag) {
+        // Both profiles share the model tag. Select the serial-gate variant by its declared
+        // identity, so copies and wrappers keep the same backend defaults and gate scope.
+        const bool serial_gate = std::ranges::any_of(engine.ladder, [](const auto& row) {
+            return row.identity == kMiniSp4GateFastBand.identity;
+        });
+        return serial_gate ? kMiniHipProfile : kMiniHipProfileWithoutSerialGate;
     }
     return engine;
 }

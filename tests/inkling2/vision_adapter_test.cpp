@@ -285,6 +285,19 @@ void test_geometry() {
     CHECK(real.canvas(1024, 768) == (vis::Size{1040, 800}));
     CHECK(real.tokens(1024, 768) == 520U);
     CHECK(real.tokens(40, 40) == 1U);
+    CHECK(real.rows_for_size(1024, 768) == 520U);
+    for (const auto identity : {ink::VisionIdentity::legacy, ink::VisionIdentity::axial_v1}) {
+        ink::VisionAdapter adapter(c, "sha", identity);
+        for (const auto size : {vis::Size{1, 1}, vis::Size{10, 6}, vis::Size{6, 10}, vis::Size{257, 259}}) {
+            vis::Image image;
+            image.width = size.width;
+            image.height = size.height;
+            image.rgb.resize(image.pixels() * 3U);
+            const auto grid = adapter.patches(image);
+            CHECK(adapter.rows_for_size(size.width, size.height) == adapter.layout(grid).role.size());
+        }
+        CHECK(adapter.rows_for_size(8000, 5000) <= adapter.resize().max_rows);
+    }
     CHECK(real.max_encoder_rows() == 4096U * 4U + 1U);
     const vis::EncoderConfig ec = real.config();
     CHECK(ec.patch_dim() == 1200U && ec.temporal == 1U && ec.head_dim() == 64U && ec.embed_norm && !ec.final_norm && !ec.patch_bias);

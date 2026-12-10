@@ -49,17 +49,24 @@ inline MiniVisionCheckpoint read_mini_vision_checkpoint(const weight::ConfinedDi
 
 inline std::unique_ptr<serve::SerialMediaInput> make_mini_media(std::shared_ptr<const weight::Source> checkpoint,
                                                                const VisionSpec& config,
-                                                               VisionIdentity identity) {
+                                                               VisionIdentity identity,
+                                                               std::size_t cache_bytes = 0U) {
     vision::SerialMediaSpec spec;
-    const auto shard_bytes = checkpoint->size();
+    // Hash the held shard's contents, never its path or byte count: equal-size checkpoints may differ.
+    const auto digest = checkpoint->identity();
+    std::string weights_digest = "sha256-";
+    constexpr char hex[] = "0123456789abcdef";
+    for (const auto byte : digest.bytes) {
+        weights_digest += hex[byte >> 4U];
+        weights_digest += hex[byte & 15U];
+    }
     spec.shard_source = std::move(checkpoint);
     spec.tensors = vision_tensor_specs(config);
     spec.ignored_prefix = std::string(kVisionIgnoredPrefix);
     spec.placeholder = std::string(serve::kInkling2ImagePlaceholder);
     spec.lm_width = config.text_width;
-    // Weight identity of the embed rows: the shard's size (no cross-run cache, so no content hash is needed).
     auto adapter = std::make_unique<VisionAdapter>(
-        config, "shard-bytes-" + std::to_string(shard_bytes), identity);
+        config, std::move(weights_digest), identity);
     return std::make_unique<vision::SerialMedia>(std::move(adapter), std::move(spec),
         [](const vision::EncoderConfig& c, const vision::EncoderWeights& w) -> std::unique_ptr<vision::EncoderBackend> {
 #if defined(__HIPCC__)
@@ -73,7 +80,7 @@ inline std::unique_ptr<serve::SerialMediaInput> make_mini_media(std::shared_ptr<
 #else
             return std::make_unique<vision::ReferenceEncoder>(c, w);  // the CPU reference CLI
 #endif
-        });
+        }, cache_bytes);
 }
 
 // One image input of a run: the shared SerialMedia plus the handles it read. The CLI refuses an output that is one of
@@ -138,7 +145,8 @@ inline MiniMediaOpener mini_media_opener(const profile::Resolution& tier, std::o
 inline std::shared_ptr<serve::SerialMediaInput> open_mini_http_media(const std::string& checkpoint,
                                                                     const profile::Resolution& tier,
                                                                     std::ostream& receipt,
-                                                                    std::optional<VisionSpec> config = {}) {
+                                                                    std::optional<VisionSpec> config = {},
+                                                                    std::size_t cache_bytes = vision::EmbedCache::kDefaultBudget) {
     const auto model = std::filesystem::canonical(checkpoint);
     const weight::ConfinedDirectory directory(model.parent_path());
     auto shard = directory.open(model.filename());
@@ -153,7 +161,7 @@ inline std::shared_ptr<serve::SerialMediaInput> open_mini_http_media(const std::
     const auto media_tier = mini_vision_media_tier(tier);
     const bool axial = mini_vision_axial(media_tier);
     auto media = make_mini_media(assets.shard, config ? *config : assets.spec,
-                                 axial ? VisionIdentity::axial_v1 : VisionIdentity::legacy);
+                                 axial ? VisionIdentity::axial_v1 : VisionIdentity::legacy, cache_bytes);
     receipt << "image identity " << media->adapter().identity() << '\n';
     if (axial)
         receipt << "image profile " << kMiniVisionRecipe << "=axial@1 qualification " << media_tier.qualification() << '\n';

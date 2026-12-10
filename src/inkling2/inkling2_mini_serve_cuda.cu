@@ -28,7 +28,8 @@ MiniServeCohort make_mini_cuda_cohort(const MiniServeOptions& opt) {
         lowprec::capabilities(device), kMiniWideGroupedMoe, std::cerr);
     std::shared_ptr<serve::SerialMediaInput> media;
 #if defined(STRIX_INKLING2_MEDIA)
-    media = open_mini_http_media(opt.checkpoint, resolve_mini_profile(opt.weight_options, true), std::cerr);
+    if (opt.vision)
+        media = open_mini_http_media(opt.checkpoint, resolve_mini_profile(opt.weight_options, true), std::cerr);
 #endif
     MiniServeCohort cohort;
     const auto load = [&] { cohort = make_mini_device_cohort(opt, *bound, "CUDA", cold_layers, grouped); };

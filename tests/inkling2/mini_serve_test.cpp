@@ -435,9 +435,11 @@ void http_media() {
         }
     };
     constexpr std::string_view image_request = R"({"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}]}],"temperature":0,"max_tokens":2})";
-    for (const bool loaded : {false, true}) {
+    for (const bool available : {false, true}) for (const bool disabled : {false, true}) {
+        const bool loaded = available && !disabled;
         unsigned spliced = 0U;
-        const auto create = [&](const mini::MiniServeOptions&) {
+        const auto create = [&](const mini::MiniServeOptions& opt) {
+            require(opt.vision != disabled, "HTTP vision opt-out reaches the backend before loading");
             mini::MiniServeCohort device;
             device.backend = std::make_unique<sv::FixedKvCohort<Decoder>>(std::make_unique<Decoder>(spliced), 32U, 2U, 2U);
             if (loaded) device.media = std::make_shared<Media>();
@@ -462,6 +464,7 @@ void http_media() {
         selection.model.name = "inkling2-mini";
         selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "exact",
                                "--speculation", "off", "--context", "32", "--prefill-rows", "4"};
+        if (disabled) selection.arguments.emplace_back("--no-vision");
         auto service = factories.find("inkling2")->create(selection);
         std::exception_ptr failure;
         std::thread owner([&] { try { service->runtime().run(); } catch (...) { failure = std::current_exception(); } });
@@ -481,7 +484,8 @@ void http_media() {
             for (unsigned repeat = 0; repeat < 2U; ++repeat) {
                 const auto reply = request("/v1/chat/completions", image_request);
                 require(reply.status == (loaded ? 200 : 400), "HTTP image acceptance does not match loaded weights");
-                if (!loaded) require(reply.body.find("loaded vision") != std::string::npos, "missing-projector error");
+                if (!loaded) require(reply.body.find(disabled ? "disabled" : "loaded vision") != std::string::npos,
+                                     "HTTP reports the image admission refusal reason");
             }
             require(spliced == (loaded ? 4U : 0U), "HTTP failed to splice both rows on repeated requests");
             const auto text = request("/v1/chat/completions",

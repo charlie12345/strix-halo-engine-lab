@@ -61,6 +61,7 @@ def run(router, description, a, b, refusal=None, pair=False):
         cmd.append("--pair")
         inspected = subprocess.run(cmd + ["--print-effective-config"], check=True, capture_output=True, text=True)
         assert json.loads(inspected.stdout)["pair_decode"] == "replica", inspected.stdout
+        assert json.loads(inspected.stdout)["router"]["policy_preset"] == "incumbent", inspected.stdout
     with (tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=description.parent) as log,
           subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT) as proc):
         def output():
@@ -160,6 +161,22 @@ def policy_switches(router, a, b):
     off = router_status(router, a, b, "--work-aware=priced", "--no-work-aware", "--slot-cap", "--no-slot-cap",
                         "--idle-peer-guard", "--no-idle-peer-guard")
     assert off["work_policy"] == "count" and off["slot_cap"] is False and off["idle_peer_guard"] is False, off
+
+    # --preset optimal: the three policies and the every-worker KV credit in one switch; an explicit off switch wins.
+    optimal = router_status(router, a, b, "--preset", "optimal")
+    assert optimal["policy_preset"] == "optimal" and optimal["work_policy"] == "priced", optimal
+    assert optimal["slot_cap"] is True and optimal["idle_peer_guard"] is True, optimal
+    assert optimal["kv_reservation"] == "worker-if-every-worker-publishes", optimal
+    assert "kv_bytes_per_token" not in optimal, optimal  # these workers publish no KV layout
+    trimmed = router_status(router, a, b, "--no-slot-cap", "--preset=optimal")
+    assert trimmed["slot_cap"] is False and trimmed["work_policy"] == "priced", trimmed
+    assert default["policy_preset"] == "incumbent" and default["kv_reservation"] == "off", default
+    shown = subprocess.run([router, "--replica", f"http://127.0.0.1:{a.server_port}",
+                            "--replica", f"http://127.0.0.1:{b.server_port}", "--preset", "optimal",
+                            "--print-effective-config"], check=True, capture_output=True, text=True, timeout=10)
+    policy = json.loads(shown.stdout)["router"]
+    assert policy["policy_preset"] == "optimal" and policy["work_policy"] == "priced", policy
+    refused(router, a, b, "--preset: expected optimal or incumbent", "--preset", "fast")
 
     refused(router, a, b, "--work-aware: expected tokens or priced", "--work-aware=fast")
     refused(router, a, b, "--cohort-dilation: expected a number", "--cohort-dilation", "-1")

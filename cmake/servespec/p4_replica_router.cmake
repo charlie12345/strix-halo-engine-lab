@@ -2,7 +2,8 @@
 strix_servespec_serve_sources(
     src/serve/replica_router.cpp
     src/serve/http_client.cpp
-    src/serve/replica_proxy.cpp)
+    src/serve/replica_proxy.cpp
+    src/serve/router_cli.cpp)
 
 if(TARGET strix_serve)
     add_executable(strix-router "${CMAKE_SOURCE_DIR}/apps/strix_router_main.cpp")
@@ -25,4 +26,10 @@ strix_servespec_host_test(NAME strix-replica-proxy-tests
     TIMEOUT 120)
 if(WIN32 AND TARGET strix-replica-proxy-tests)
     target_link_libraries(strix-replica-proxy-tests PRIVATE ws2_32)
+endif()
+strix_servespec_host_test(NAME strix-router-cli-tests
+    SOURCES tests/router_cli_tests.cpp
+    LIBS strix_serve)
+if(WIN32 AND TARGET strix-router-cli-tests)
+    target_link_libraries(strix-router-cli-tests PRIVATE ws2_32)
 endif()

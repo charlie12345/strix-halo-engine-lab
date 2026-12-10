@@ -87,6 +87,28 @@ changes only where and when a request is forwarded, never what a worker computes
 
 `--no-work-aware`, `--no-idle-peer-guard` and `--no-slot-cap` state the defaults explicitly.
 
+### One switch: `--preset optimal`
+
+`--preset optimal` turns on the three policies above together: `--work-aware=priced --idle-peer-guard --slot-cap`.
+It also uses the KV credit that the workers publish (`--kv-bytes-per-token worker`), but only while **every**
+healthy worker publishes `kv_bytes_per_token` and `kv_bytes_free`. If any worker publishes neither, the router
+reserves no KV. This differs from an explicit `worker`, which never chooses a worker whose free KV is unknown.
+`--preset incumbent` (the default) names the default placement explicitly.
+
+An explicit switch of the same policy overrides the preset, wherever it appears on the command line.
+`--preset optimal --no-slot-cap` gives the preset without the cap.
+`--preset optimal --kv-bytes-per-token 0` gives the preset without KV reservation, and
+`--kv-bytes-per-token worker` restores the stricter explicit meaning. The preset is opt-in. The default stays
+`incumbent` until a two-node device receipt qualifies the preset. `GET /router/status` and `--print-effective-config`
+report `policy_preset` and `kv_reservation` (`off`, `config`, `worker` or `worker-if-every-worker-publishes`). At
+startup the router prints the resolved policy as one `strix-router policy {...}` line.
+
+```sh
+strix-router --listen 0.0.0.0:8090 --preset optimal \
+    --replica http://NODE_A:8080 --replica http://NODE_B:8080
+strix-router --replica http://NODE_A:8080 --replica http://NODE_B:8080 --preset optimal --print-effective-config
+```
+
 ### Idle-peer guard (`--idle-peer-guard`)
 
 A busy replica that holds a request's prefix gives the request to an idle replica unless keeping it is clearly
@@ -155,13 +177,54 @@ taking a freed slot directly. The queue serves the shortest prompt first, and ev
 queue timeout, whatever the prompt lengths: a request can be overtaken only by requests that arrive in the first
 half of its timeout, so a very long prompt is not starved by a steady stream of short ones.
 
+## Launching from `strix serve --pair` and `strix-serve --pair`
+
+Both launchers start this binary with `--pair`, the model description, `--listen` (from `--host`/`--bind` and
+`--port`) and the two `--replica` endpoints. Every other router option comes from the router's own option
+table (`include/strix/serve/router_options.hpp`), so a pair launch reaches the same switches as a direct
+invocation. Pass router options before `--` (with `strix serve`) or after `--` (with either launcher).
+Options the launcher sets (`--listen`, `--replica`, `--pair`, `--description`, `--profile`,
+`--print-effective-config`) are refused there, and so are engine options. Give engine options to the workers.
+`--placement replica` selects the declared replica form of a model that does not default to it. A router option
+without `--pair` is refused by name.
+
+```sh
+# recommended two-node launch (one worker per node, started with the same pack, tier and options)
+strix serve qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --port 9000 \
+    --preset optimal
+strix-serve --model qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --port 9000 \
+    -- --preset optimal
+# inspect the command and the resolved policy without starting anything
+strix serve qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --preset optimal --dry-run
+strix serve qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --preset optimal \
+    --print-effective-config
+```
+
+## HTTP and CLI parity
+
+The router changes only where and when a request is forwarded. A worker behind it computes exactly what it
+computes when addressed directly. Generation features are therefore configured on each worker, and the worker
+resolves them with the same resolver as the single-request CLI of its family.
+
+| Feature | CLI (`strix run`, engine CLI) | HTTP worker (`strix serve`, `strix-serve`, model server) | Through `strix-router` |
+| --- | --- | --- | --- |
+| `--profile exact\|fast\|turbo` | shared `strix::profile` resolver | same resolver; `strix-serve` and `strix serve` forward the tier | router admission tier with `--description`; workers keep their own |
+| Bit-changing levers (environment and lever registry) | `strix::levers` / `envcfg` | same reader in the server process; serve/CLI parity gate `strix-serve-cli-parity-tests` | unchanged (bytes are passed through) |
+| `--kv` precision | forwarded to the engine | forwarded to the engine | unchanged; with `--preset optimal` the router reserves the published KV credit |
+| Drafters (MTP, DFlash, lookup) | on by default where the drafter is bound | same default on HTTP; per-family parity rows in the gate | unchanged |
+| `--pair-mode` | `strix run\|serve` resolver | `strix-serve` resolver (same function) | start workers with it; the router refuses it |
+| Pair exchange switches (`STRIX_*_XPORT_FMT`, run-ahead) | rank defaults resolver | the same resolver in the serve main | unchanged |
+| `--loop` / `--loop-exit` | shared loop resolver | shared resolver; forwarded on every native handoff | refused (a worker option) |
+| Prefix cache, sessions, sampling seed and temperature | not applicable or per request | per request on the worker | sessions and prefixes keep their worker (affinity) |
+| Router policies | not applicable | not applicable | `--preset optimal` or individual switches; `strix serve --pair` forwards them |
+
 ## Check
 
 - `GET /health`: 200 while at least one replica is healthy.
 - `GET /router/status`: per replica health, capacity, requests in flight, both ledgers and both estimators, and how
   requests were placed (`by_session`, `by_prefix`, `by_load`, `by_fanout` for session deletes); the active policy
-  (`work_policy`, `idle_peer_guard`,
-  `slot_cap`, `cohort_dilation`) and the queue counters (`queued`, `queued_total`, `queue_timeouts`,
+  (`policy_preset`, `work_policy`, `idle_peer_guard`,
+  `slot_cap`, `kv_reservation`, `cohort_dilation`) and the queue counters (`queued`, `queued_total`, `queue_timeouts`,
   `queue_rejected`, `unplaced`, `unmeasured_generations`).
 - Every forwarded response carries `X-Strix-Replica: <index>`; the answer to a session delete also carries
   `X-Strix-Fanout: <replicas that answered>`.
@@ -171,12 +234,16 @@ half of its timeout, so a very long prompt is not starved by a steady stream of 
 `--poll-ms` (status poll period, default 250), `--connect-timeout-ms` (2000), `--idle-timeout-s` (0 = none),
 `--block-bytes` (1024), `--affinity-entries` (4096), `--max-connections` (256), `--status-target` (`/api/status`),
 `--description` (none: no admission check), `--profile` (the model's `presets.default`),
-`--kv-bytes-per-token` (0 = no KV reservation; `worker` = the workers' published value), and the policy switches of the section above.
+`--kv-bytes-per-token` (0 = no KV reservation; `worker` = the workers' published value), `--preset`
+(`incumbent`), and the policy switches of the section above. Value options also accept `--name=value`.
+`--print-effective-config` prints the resolved policy as `router` (with `--description`, beside the replica
+admission) and starts nothing.
 
 ## Roll back
 
 Stop `strix-router` and point clients at one node's server again. Nothing on the nodes was changed. To return to
-the default placement without stopping clients for long, restart the router without the opt-in switches.
+the default placement without stopping clients for long, restart the router without the opt-in switches (or
+without `--preset optimal`).
 
 ## Limits
 

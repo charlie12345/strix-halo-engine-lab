@@ -27,10 +27,13 @@ namespace strix::serve {
     native.print_effective_config = request.print;
     native.pair = request.pair;
     native.pair_replicas = request.pair_replicas;
+    // --loop / --loop-exit reach the backend launcher on every handoff, so the effective configuration it prints
+    // states the same `loop` decision as strix run|serve and the shell's own inspection. --all-on is resolved and
+    // exported by the shell before the handoff, so only a pair launch (which refuses it) carries it.
+    native.loop = request.loop;
+    native.loop_exit = request.loop_exit;
     if (request.pair) {
         native.rank = request.rank;
-        native.loop = request.loop;
-        native.loop_exit = request.loop_exit;
         native.all_on = request.all_on;
         native.all_on_band = request.all_on_band;
     }

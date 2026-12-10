@@ -41,6 +41,8 @@ struct Request {
     std::string placement;
     bool pair = false;
     std::vector<std::string> pair_replicas{};
+    // serve --pair: strix-router options given before `--` (strix/serve/router_options.hpp), e.g. --preset optimal.
+    std::vector<std::string> router_args{};
     std::optional<std::uint64_t> prefix_intermediate_limit = {};
 };
 

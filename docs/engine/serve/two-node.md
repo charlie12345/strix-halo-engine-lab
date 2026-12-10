@@ -57,6 +57,22 @@ replica uses that worker's URL. The idle rank exits after its receipt.
 strix serve qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --port 9000
 ```
 
+The recommended two-node router launch adds the router policy preset. `--preset optimal` sets priced
+placement, the idle-peer guard, the slot cap and the workers' published KV credit, used only while every worker
+publishes it. The preset is opt-in. The default router placement is unchanged until a two-node device receipt
+qualifies the preset. Router options are forwarded from either launcher; see
+[launching from strix serve](../../router.md#launching-from-strix-serve---pair-and-strix-serve---pair):
+
+```sh
+strix serve qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --port 9000 \
+    --preset optimal
+# the same through the server shell, and an inspection that starts nothing
+strix-serve --model qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --port 9000 \
+    -- --preset optimal
+strix serve qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --preset optimal \
+    --print-effective-config
+```
+
 With `--deploy FILE`, the worker resolves the deployment plan first and the
 pair-mode decision charges the plan's context and slot count, both for
 `--print-effective-config` (which then prints `pair_mode` and `deployment`) and
@@ -244,7 +260,20 @@ executable's `--help` for the values it accepts.
 | `--pair-model FILE` | Hy4 rank model description used by the placement binding. |
 | `--pair-expected` | Hy4 rank, added by `strix` for a native pair launch: the rank refuses to run alone. |
 | `--pair-round-costs FILE` | MiniMax serve input with measured mixed-round costs. Requires `STRIX_SERVE_MIXED_ROUNDS=1`. |
-| `--pair` (router, `strix serve`, `strix-serve`) | Route requests to two running workers given with `--replica URL` twice. The workers must report the same `execution_identity`. |
+| `--pair` (router, `strix serve`, `strix-serve`) | Route requests to two running workers given with `--replica URL` twice. The workers must report the same `execution_identity`. The launchers forward every router option of the shared table (`include/strix/serve/router_options.hpp`), for example `--preset optimal`, `--slot-cap` or `--placement replica`, and refuse engine options. |
+
+## HTTP and CLI parity
+
+A replica worker computes what the same engine computes for a single CLI request. The tier, levers, KV
+precision, drafter defaults, pair mode and exchange switches go through one resolver per family on both entry
+points. `strix-serve-cli-parity-tests` gates the resolved configuration of every built family, and the
+[router parity table](../../router.md#http-and-cli-parity) lists each feature. The router adds only placement:
+
+| Entry point | Engine options | Router options | Inspection |
+| --- | --- | --- | --- |
+| Worker: `strix serve MODEL`, `strix-serve --model MODEL`, family server | yes (both ranks alike) | refused | `--print-effective-config` |
+| Router: `strix serve MODEL --pair`, `strix-serve --model MODEL --pair` | refused | forwarded (before or after `--`) | `--print-effective-config`, `--dry-run` |
+| Router: `strix-router` | not applicable | every option | `--print-effective-config` |
 
 ## Receipts and inspection
 

@@ -853,6 +853,44 @@ void qwen4_hip_route_parity(const fs::path& data) {
             "Qwen4 EXACT shares the model, profile and lever arguments with each server worker");
 }
 
+// strix serve --pair starts strix-router: every router option (one table, strix/serve/router_options.hpp) reaches it
+// from before or after `--`, the launcher keeps the endpoints and admission, and router options without --pair or
+// engine options with it are refused by name.
+void pair_router_options(const fs::path& data) {
+    const auto registry = strix::model_registry::load((data / "models/registry.toml").string());
+    const auto description = strix::model_description::load((data / "models/qwen4-35b-a3b.toml").string());
+    Probes probes;
+    const auto dry = [&](std::vector<std::string> args) {
+        std::ostringstream out;
+        const int status = strix::cli::launch(parse(args), registry, &description, "bin", data, probes,
+                                              [](const auto&) { return true; }, out);
+        require(status == 0, "pair dry run");
+        auto line = out.str();   // the printed command quotes every argument
+        std::erase(line, '\'');
+        std::erase(line, '"');
+        return line;
+    };
+    const std::vector<std::string> pair{"serve", "qwen4-35b-a3b", "--pair", "--replica", "http://a:8080",
+                                        "--replica", "http://b:8080", "--port", "9000", "--dry-run"};
+    auto with = [&](std::vector<std::string> extra) { auto args = pair; args.insert(args.end(), extra.begin(), extra.end()); return args; };
+    const auto plain = dry(pair);
+    require(plain.find("strix-router") != std::string::npos && plain.find("--preset") == std::string::npos,
+            "a pair launch without router options keeps the incumbent router command");
+    const auto before = dry(with({"--preset", "optimal", "--no-slot-cap", "--max-queued=8"}));
+    require(before.find("--preset optimal --no-slot-cap --max-queued=8") != std::string::npos,
+            "router options before -- reach strix-router in order");
+    const auto after = dry(with({"--", "--preset", "optimal", "--poll-ms", "40"}));
+    require(after.find("--preset optimal --poll-ms 40") != std::string::npos, "router options after -- reach strix-router");
+    const auto replica = dry(with({"--placement", "replica"}));
+    require(replica.find("--placement replica") != std::string::npos, "--placement replica reaches the router admission");
+    refuses([&] { (void)dry(with({"--", "--context", "8192"})); }, "not a strix-router option");
+    refuses([&] { (void)dry(with({"--", "--listen", "0.0.0.0:1"})); }, "set by the launcher itself");
+    refuses([&] { (void)dry(with({"--placement", "layers"})); }, "--pair routes to running workers");
+    refuses([&] { (void)dry({"serve", "qwen4-35b-a3b", "--preset", "optimal", "--asset", "m.gguf", "--dry-run"}); },
+            "requires serve --pair");
+    refuses([] { (void)parse({"run", "qwen4-35b-a3b", "--preset", "optimal"}); }, "unexpected");
+}
+
 // strix run inkling2-mini reaches the native HIP CLI in every tier with the tier word and the caller's arguments.
 void inkling_launcher_routes_native_cli(const fs::path& data) {
     for (const std::string tier : {"exact", "fast", "turbo"}) {
@@ -1088,6 +1126,7 @@ int main() {
         qwen4_cuda_route(STRIX_CLI_BUILD_DATA);
         qwen4_hip_route_parity(STRIX_CLI_BUILD_DATA);
         pair_mode_every_family(STRIX_CLI_BUILD_DATA);
+        pair_router_options(STRIX_CLI_BUILD_DATA);
         registry_root_fallback();
         readme_commands_resolve(STRIX_CLI_README, STRIX_CLI_BUILD_DATA);
         return 0;

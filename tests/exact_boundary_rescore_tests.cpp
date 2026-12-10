@@ -216,6 +216,25 @@ void refusal_tests() {
     expect(few.cut.all && all.valid && all.rescored == 0U && all.ids == std::vector<std::uint32_t>({0U, 1U, 2U, 3U}),
            "k above the eligible count selects every eligible item without the exact kernel");
     expect(eb::gamma(128U) > 0x1p-17F && eb::gamma(128U) < 0x1.01p-17F, "gamma(128) is 128 u, rounded up");
+    // A radius is a bound: negative (even below one ulp of the score) or NaN refuses; zero is the one-ulp interval.
+    {
+        const auto refused = [](float radius) {
+            const std::vector<eb::Interval> row{eb::around(1.0F, radius), eb::around(0.5F, 0.0F)};
+            return std::isnan(row[0].lower) && std::isnan(row[0].upper) && !eb::plan(row, 1U).valid();
+        };
+        expect(refused(-1.0e-9F) && refused(-0x1p-149F) && refused(-1.0F) &&
+                   refused(-std::numeric_limits<float>::infinity()) && refused(std::numeric_limits<float>::quiet_NaN()),
+               "a negative or NaN radius refuses, also below one ulp of the score");
+        const eb::Interval zero = eb::around(1.0F, 0.0F), negative_zero = eb::around(1.0F, -0.0F);
+        expect(zero.lower < 1.0F && zero.upper > 1.0F && negative_zero.lower == zero.lower && negative_zero.upper == zero.upper &&
+                   eb::plan(std::vector<eb::Interval>{zero}, 1U).valid(),
+               "a zero radius keeps the outward-rounded one-ulp interval");
+        const std::vector<eb::Interval> wide{eb::around(1.0F, std::numeric_limits<float>::infinity())};
+        expect(!eb::plan(wide, 1U).valid(), "an infinite radius refuses");
+        expect(std::isinf(eb::gamma(1U << 22U)) && std::isinf(eb::gamma(1U << 24U)) && std::isfinite(eb::gamma((1U << 22U) - 1U)) &&
+                   !eb::plan(std::vector<eb::Interval>{eb::around(1.0F, eb::reassociation_radius(1U << 22U, 1.0F))}, 1U).valid(),
+               "gamma outside its domain (n >= 2^22) is +inf and its interval refuses");
+    }
 }
 
 // ---- 4. screened LM head with a coded activation ----

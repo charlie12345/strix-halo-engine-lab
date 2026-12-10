@@ -232,8 +232,10 @@ Ranked select_ranked(std::span<const Interval> intervals, const Plan& p, Exact&&
 
 // gamma(n) = n u / (1 - n u), u = 2^-24, rounded up: the relative error of an FP32 sum of n terms against the sum
 // of their magnitudes, for any association and with or without contraction, when every addition rounds once to
-// nearest. Valid for n < 2^22.
+// nearest. Valid for n < 2^22; beyond that the bound is not established and gamma returns +inf, which every
+// interval built from it carries into a refused plan.
 inline float gamma(unsigned n) {
+    if (n >= (1U << 22U)) return std::numeric_limits<float>::infinity();
     const double m = static_cast<double>(n) * 0x1p-24;
     const double g = m / (1.0 - m);
     const auto f = static_cast<float>(g);
@@ -248,8 +250,12 @@ inline float reassociation_radius(unsigned terms, float sum_abs) {
     return 2.0F * gamma(terms) * sum_abs * (1.0F + 0x1p-20F) + static_cast<float>(terms) * 0x1p-125F;
 }
 
-// Outward-rounded interval of an approximate score a with |a - x| <= radius.
+// Outward-rounded interval of an approximate score a with |a - x| <= radius. A radius that is negative or NaN is not
+// a bound: the interval is NaN and the plan refuses. Without this, a negative radius below one ulp of the score
+// (-1e-9 around 1.0) survived the outward rounding as a valid one-ulp interval.
 inline Interval around(float approximate, float radius) {
+    if (!(radius >= 0.0F))
+        return {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()};
     return {std::nextafter(approximate - radius, -std::numeric_limits<float>::infinity()),
             std::nextafter(approximate + radius, std::numeric_limits<float>::infinity())};
 }

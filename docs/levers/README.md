@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2029. Undocumented: 947. Unreferenced candidates: 201.
+Switches: 2033. Undocumented: 947. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1556,6 +1556,10 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_WINDOW_COST` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_PAGED_ATTN_METADATA` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PAGED_KV_FUSED_STORE` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_PAGED_KV_MODE` | choice | site | exact | `docs/engine/paged-kv-binding.md` |
+| `STRIX_PAGED_KV_RECENT_PAGES` | number | site | fast | `docs/engine/paged-kv-binding.md` |
+| `STRIX_PAGED_KV_SINK_PAGES` | number | site | fast | `docs/engine/paged-kv-binding.md` |
+| `STRIX_PAGED_TRIGRAM_LOOKUP` | flag | off | fast | `docs/engine/paged-kv-binding.md` |
 | `STRIX_PAIR_DECODE_RELAY` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_PAIR_FAILURE_NOTICE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PAIR_LANE_OVERLAP` | flag | on | unclassified | `docs/models/ernie-5.5-flash-preview/device-pair.md` |

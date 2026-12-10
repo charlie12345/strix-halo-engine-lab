@@ -128,6 +128,76 @@ One command codes a checkpoint: routed experts at 4 bits, dense layers and the h
   [Pack binding](docs/engine/rot-lut-pack-binding.md) ·
   [one-command build](docs/formats/rot-lut.md#one-command-build---auto).
 
+### Prebuilt accelerator packs (Hugging Face)
+
+Three public repositories under [hyukudan](https://huggingface.co/hyukudan) hold ready-made drafter and rot-lut
+files. Each one carries `SHA256SUMS.txt`, an Apache-2.0 license and a card with provenance and limits.
+
+| Repository | Files | State today |
+| --- | --- | --- |
+| [Qwen4-35B-A3B-MTP-Q8_0](https://huggingface.co/hyukudan/Qwen4-35B-A3B-MTP-Q8_0) | `qwen4-35b-a3b-mtp-1207-q8_0.gguf` (883 MiB) and its relayout receipt | Found automatically in `MTP/` beside the Qwen4 GGUF. Drafts are verified by the target. |
+| [Qwen4-35B-A3B-strix-rot-lut46](https://huggingface.co/hyukudan/Qwen4-35B-A3B-strix-rot-lut46) | `qwen4-bound-lut46.rotlut-pack` (16.2 GiB, `rot_lut4+6` target pack) and `qwen4-dflash2-lut4-36.rotlut-pack` (127 MiB, `rot_lut4` DFlash2 drafter pack) | Opt-in, TURBO only. The target pack changes bits and has no gate v2 verdict. |
+| [Inkling-2-Mini-strix-rot-lut46](https://huggingface.co/hyukudan/Inkling-2-Mini-strix-rot-lut46) | `inkling2-dflash2-lut4` (193 MiB), `inkling2-mini-dense-head-lut46` (721 MiB) and `inkling2-mini-mtp-lut4` (157 MiB) packs | Format artifacts. No device run with Inkling 2 Mini and no gate v2 verdict. |
+
+**Download and verify.** `hf` comes with `pip install -U huggingface_hub`. Older releases call it
+`huggingface-cli download`, with the same arguments.
+
+```bash
+hf download hyukudan/Qwen4-35B-A3B-MTP-Q8_0 --local-dir MTP                 # beside the Qwen4 GGUF
+hf download hyukudan/Qwen4-35B-A3B-strix-rot-lut46 --local-dir packs/qwen4
+hf download hyukudan/Inkling-2-Mini-strix-rot-lut46 --local-dir packs/inkling2
+for d in MTP packs/qwen4 packs/inkling2; do (cd "$d" && sha256sum -c SHA256SUMS.txt); done
+```
+
+**Qwen4 MTP drafter.** With `MTP/qwen4-35b-a3b-mtp-1207-q8_0.gguf` beside the target, the plain commands decode
+with exact MTP speculation. `--no-mtp` gives the same tokens one at a time.
+
+```bash
+./build/strix-hip-decode-token qwen4-35b-a3b-q4_k.gguf $(cat prompt.ids) --generate 256
+./build/strix-serve --model qwen4-35b-a3b --asset qwen4-35b-a3b-q4_k.gguf --port 8080
+```
+
+**Qwen4 rot-lut packs.** These need a build that includes the rot-lut pack binding (`--rot-lut-pack`,
+`--dflash-rot-lut`). The target pack is never discovered automatically, so name it.
+
+```bash
+# CLI: rot_lut4+6 target pack
+./build/strix-hip-decode-token qwen4-35b-a3b-q4_k.gguf $(cat prompt.ids) --generate 256 --profile turbo \
+  --rot-lut-pack packs/qwen4/qwen4-bound-lut46.rotlut-pack --rot-lut-source qwen4-35b-a3b-bf16-pleiq4nl.gguf
+
+# CLI: the same, plus the DFlash2 drafter with its rot_lut4 pack
+./build/strix-hip-decode-token qwen4-35b-a3b-q4_k.gguf $(cat prompt.ids) --generate 256 --profile turbo \
+  --rot-lut-pack packs/qwen4/qwen4-bound-lut46.rotlut-pack --rot-lut-source qwen4-35b-a3b-bf16-pleiq4nl.gguf \
+  --dflash DFLASH_DIR --dflash-rot-lut packs/qwen4/qwen4-dflash2-lut4-36.rotlut-pack
+
+# HTTP: the same switches as server-level environment variables
+STRIX_ROT_LUT_PACK=packs/qwen4/qwen4-bound-lut46.rotlut-pack \
+STRIX_ROT_LUT_SOURCE=qwen4-35b-a3b-bf16-pleiq4nl.gguf \
+  ./build/strix-serve --model qwen4-35b-a3b --profile turbo --asset qwen4-35b-a3b-q4_k.gguf --port 8080
+```
+
+- **Checkpoint binding.** `qwen4-bound-lut46` was coded from the BF16 GGUF that the
+  [Qwen4 converter](tools/qwen4/convert.py) writes (`qwen4-35b-a3b-bf16-pleiq4nl.gguf`, SHA-256
+  `d8fe6faf47b55cfc6753675c23b1bd39d46b67dd95459b180b4b2d8a13a54965`). It is served on the Q4_K GGUF through
+  `--rot-lut-source`. Neither GGUF is published, so build both and compare the BF16 digest first.
+- **A different base GGUF.** A pack never binds to other bytes; the engine names the mismatch. Code your own
+  instead: `./build/strix-rot-lut-pack-build --weights YOUR.gguf --auto 4+6 --family qwen`, then pass the
+  resulting `YOUR.rotlut-pack` to `--rot-lut-pack`.
+- **Drafter pack.** `qwen4-dflash2-lut4-36` is bound to `model.safetensors` of
+  [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2). The target verifies
+  every drafted token, so this pack cannot change the output ids.
+- **What to expect.** The target pack is a different numerical identity from Q4_K. The stored weights stay
+  resident beside it, so it adds memory. No speed is claimed here: the campaign on merged `main` will decide.
+- **Inkling 2 Mini.** Only `inkling2-dflash2-lut4` has a route that reads it (`--dflash-rot-lut`), and that
+  route is not on `main` yet. `inkling2-mini-dense-head-lut46` is all 6-bit, has no head entry and is refused by
+  the current Inkling binding, because it holds tensors with no declared stage. No route reads
+  `inkling2-mini-mtp-lut4` yet. Each pack can be checked against its source checkpoint:
+
+```bash
+./build/strix-rot-lut-pack-build --inspect packs/inkling2/inkling2-dflash2-lut4.rotlut-pack \
+  --weights model.safetensors
+```
+
 ### Two nodes over USB4
 
 **Replicas behind the router.** When the model fits one node, run one server per node and put `strix-router` in

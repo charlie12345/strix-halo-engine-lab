@@ -7969,7 +7969,8 @@ struct Qpf2kSaved {
 bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatchContext> combine_rows,
     std::span<const ExecutionDispatchContext> inject_rows, std::span<const ExecutionDispatchContext> rows,
     const HipHyperMixLauncherConfig& config, const HipElementwiseLauncherConfig& elementwise,
-    const std::function<float*(std::uint64_t)>& reserve_workspace, bool private_combined_row) {
+    const std::function<float*(std::uint64_t)>& reserve_workspace, bool private_combined_row,
+    const HcRoutedMergeHandoff* routed_merge) {
     require_canonical_residual(config, "folded prefill rows");
     const bool combine = !combine_rows.empty(), capability = static_cast<bool>(reserve_workspace);
     const bool supported_form = capability ? hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank) :
@@ -8003,6 +8004,11 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
         if (at(r.input[k]) != at(r.input[0]) + k * input_stride) return qpf2k_decline("HC input not uniform");
     const std::uint32_t count = wide.count;
     if (in.count != count || (combine && cb.count != count)) return qpf2k_decline("row counts differ");
+    // PF-2: the prologue forms the routed rows only for the exact view the MoE pass left unwritten.
+    const bool fuse_merge = routed_merge != nullptr;
+    if (fuse_merge && !(combine && moe_merge::handoff_matches(routed_merge->merge, cb.second, cb.second_stride, count, config.hidden_size) &&
+            (!qpf2k_hc_check() || routed_merge->standalone)))
+        return qpf2k_decline("routed merge handoff is not the combined routed view");
     // The HC step reads exactly the streams the inject writes; the inject reads the combine's output.
     if (at(in.output) != at(r.input[0]) || in.output_stride != input_stride) return qpf2k_decline("the HC step does not read the injected streams");
     if (combine && (at(cb.output) != at(in.second) || cb.output_stride != in.second_stride))
@@ -8044,6 +8050,17 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
             return qpf2k_decline("combined rows alias an input");
         if (overlap(combined, hyper) || overlap(combined, streams) || overlap(combined, gates))
             return qpf2k_decline("combined rows alias the streams");
+    }
+    if (fuse_merge) {
+        // The route slots and the weight copy of the pass are owner allocations outside the arena; no written row may
+        // reach them (the private workspace below is a separate allocation as well).
+        const auto& m = routed_merge->merge;
+        const std::uint64_t slot_row = std::uint64_t{m.top_k} * m.hidden * (m.bf16_slots ? 2U : 4U);
+        const Extent slots = extent(m.rawdots, slot_row, slot_row);
+        const Extent merge_weights = extent(m.weights, m.weight_stride, std::uint64_t{m.top_k} * sizeof(float));
+        for (const Extent written : {streams, combined, normalized})
+            if (overlap(written, slots) || overlap(written, merge_weights))
+                return qpf2k_decline("routed merge operands alias a written row");
     }
     // An arena workspace that aliases a folded input (dead MoE / attention temporaries placed over it) moves to an
     // owner-held buffer: the fold writes rows while other rows still read their inputs.
@@ -8103,7 +8120,21 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
         }
     }
     const auto run = [&] {
-        qpf2k_launch_inject_norm(a, combine, config, stream);
+        if (fuse_merge) {
+            const auto& d = routed_merge->merge;
+            Qpf2kRoutedMergeRows m{};
+            m.rawdots = d.rawdots; m.weights = d.weights; m.weight_stride = d.weight_stride;
+            m.status = d.status; m.csr_status = d.csr_status; m.status_or = d.status_or;
+            m.top_k = d.top_k; m.bf16_slots = d.bf16_slots; m.h32 = d.h32;
+            qpf2k_launch_inject_merge_norm(a, m, config, stream);
+            static std::once_flag witness;
+            std::call_once(witness, [&] {
+                std::fprintf(stderr, "qpf2k MoE fused inject active: routed top-k merge + shared add + HC inject + invRMS in one launch "
+                    "(rows %u, top_k %u, hidden %u, %s slots%s, %s epilogue; no routed row written or read)\n", count, d.top_k,
+                    config.hidden_size, d.bf16_slots ? "BF16" : "FP32", d.h32 ? ", H32 experts" : "",
+                    a.recompute_inverse ? "recompute" : a.next_inject ? "INT8-down + next-inject" : a.down_codes ? "INT8-down" : "normalized");
+            });
+        } else qpf2k_launch_inject_norm(a, combine, config, stream);
         check_hip(hipGetLastError(), "qpf2k HC folded inject + norm launch");
         launch_wide_hyper_rows(prepared, tile_rows, wide, config, tiles, true, true, true, folded_i8, a.next_inject != nullptr);
     };
@@ -8111,7 +8142,7 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
         run();
         qpf2k_folds.fetch_add(1U, std::memory_order_relaxed);
         if (::strix::levers::raw("STRIX_QPF2K_HC_VERBOSE"))
-            std::fprintf(stderr, "qpf2k HC fold %s rows %u%s\n", combine ? "combine+inject+norm" : "inject+norm", count,
+            std::fprintf(stderr, "qpf2k HC fold %s rows %u%s\n", fuse_merge ? "merge+combine+inject+norm" : combine ? "combine+inject+norm" : "inject+norm", count,
                 combine && !materialize_combined ? " combined=private" : "");
         return true;
     }
@@ -8127,6 +8158,8 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
         return s;
     };
     {
+        // PF-2: the reference launches read the standalone merge's routed rows; the fold then forms them itself.
+        if (fuse_merge) routed_merge->standalone();
         const Qpf2kSaved saved_hyper(in.first, in.first_stride, width, count, stream);
         const Qpf2kSaved saved_shared(a.hidden, a.hidden_stride, hidden, count, stream);
         const Qpf2kSaved saved_gates(in.weights, in.weights_stride, 16U, count, stream);
@@ -8152,7 +8185,7 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
         std::fprintf(stderr, "qpf2k HC check call fold: rows %u all destinations equal\n", count);
     }
     qpf2k_folds.fetch_add(1U, std::memory_order_relaxed);
-    if (::strix::levers::raw("STRIX_QPF2K_HC_VERBOSE")) std::fprintf(stderr, "qpf2k HC fold %s rows %u (checked)\n", combine ? "combine+inject+norm" : "inject+norm", count);
+    if (::strix::levers::raw("STRIX_QPF2K_HC_VERBOSE")) std::fprintf(stderr, "qpf2k HC fold %s rows %u (checked)\n", fuse_merge ? "merge+combine+inject+norm" : combine ? "combine+inject+norm" : "inject+norm", count);
     return true;
 }
 std::uint64_t hip_hyper_mix_testing_prefill_folds() { return qpf2k_folds.load(); }

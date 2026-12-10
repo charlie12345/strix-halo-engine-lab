@@ -3,6 +3,7 @@
 #include "strix/q51_known_rows.hpp"
 #include "strix/moe_route_prune.hpp"
 #include "strix/moe_prompt_pass_plan.hpp"
+#include "strix/moe_routed_merge.hpp"
 #include <array>
 #include <span>
 #include <stdexcept>
@@ -276,6 +277,9 @@ struct KQuantPromptRows {
     bool compact_rawdots = false;  // BF16 rounding of each slot dot before the FP32 weighted sum.
     // Non-null: the routed experts run the integer W4A4 g64 body on this resident image (see enqueue_prefill).
     const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4 = nullptr;
+    // PF-2 (STRIX_QPF2K_MOE_FUSED_INJECT=1, strix/moe_routed_merge.hpp): the owner armed this step, so a one-pass call
+    // may leave its merge to the folded HC inject + norm step (kquant_prompt_deferred_merge). Ignored otherwise.
+    bool defer_merge = false;
 };
 [[nodiscard]] bool kquant_prompt_supported(const KQuantPromptRows&) noexcept;
 // Supported and reserved for its geometry and row count (what enqueue_kquant_prompt requires).
@@ -284,6 +288,14 @@ struct KQuantPromptRows {
 void reserve_kquant_prompt(unsigned rows, unsigned hidden, unsigned intermediate, unsigned experts, unsigned top_k,
     bool compact_bf16 = false, bool compact_activation = false);
 void enqueue_kquant_prompt(const KQuantPromptRows&, hipStream_t);
+// PF-2: STRIX_QPF2K_MOE_FUSED_INJECT (governed flag, default off, read once).
+[[nodiscard]] bool kquant_prompt_fused_inject_enabled();
+// The merge the last enqueue_kquant_prompt left unlaunched (null: none). Its operands stay valid until the next
+// enqueue_kquant_prompt; exactly one of the three calls below ends it (each returns whether one was pending).
+[[nodiscard]] const ::strix::moe_merge::DeferredMerge* kquant_prompt_deferred_merge() noexcept;
+bool kquant_prompt_deferred_merge_fused() noexcept;    // the fused HC prologue ran it
+bool kquant_prompt_flush_deferred_merge();             // launches the standalone merge on the pass's stream
+bool kquant_prompt_drop_deferred_merge() noexcept;     // the run failed: its rows are abandoned
 std::array<std::uint64_t, 2> prefill_test_image_generations();
 void prefill_test_poison_da16(hipStream_t stream, unsigned rows);
 // qpf2k/moe-mi test hooks: STRIX_QPF2K_MOE_SMALL override (batches with <= rows assignments take the depth-3 body; 0 = off,

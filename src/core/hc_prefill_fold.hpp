@@ -49,4 +49,23 @@ std::size_t prefill_fold_steps(std::span<const ExecutionStep> steps, std::size_t
     return 0U;
 }
 
+// PF-2 (strix/moe_routed_merge.hpp): the moe_combine step that takes the routed-expert step `first`'s rows into a
+// combine + inject + HC fold, or 0 when the routed merge must stay with its own step. The routed rows must have that
+// combine as their only reader, in the same layer, and the combine must start a full fold (prefill_fold_steps == 2).
+template <class FullEntry>
+std::size_t prefill_routed_merge_fold_step(std::span<const ExecutionStep> steps, std::size_t first, bool combine,
+    const FullEntry& full) {
+    if (!combine || first >= steps.size() || steps[first].op != SerialOp::moe_experts || !full(first)) return 0U;
+    const auto reads_routed = [&](const ExecutionStep& step) {
+        return std::ranges::find(step.dependencies, steps[first].id) != step.dependencies.end();
+    };
+    std::size_t at = 0U;
+    for (std::size_t i = first + 1U; i < steps.size(); ++i) {
+        if (!reads_routed(steps[i])) continue;
+        if (at || steps[i].op != SerialOp::moe_combine || steps[i].layer != steps[first].layer) return 0U;
+        at = i;
+    }
+    return at && prefill_fold_steps(steps, at, true, false, full) == 2U ? at : 0U;
+}
+
 }  // namespace strix::core::hc

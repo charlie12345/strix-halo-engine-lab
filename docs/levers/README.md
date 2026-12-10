@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2025. Undocumented: 948. Unreferenced candidates: 202.
+Switches: 2026. Undocumented: 949. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1776,6 +1776,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_MOE_DEFAULTED` | text | site | unclassified | `docs/reference/qwen-yarn-host-table.md` |
 | `STRIX_QPF2K_MOE_DIRECT_B` | flag | off | profile | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_DOWN_LDS_EPI` | text | site | profile | `docs/engine/optimization-table.md` |
+| `STRIX_QPF2K_MOE_FUSED_INJECT` | flag | off | exact | **UNDOCUMENTED** |
 | `STRIX_QPF2K_MOE_HDR` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_LAG` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_MOE_MC` | text | site | unclassified | `docs/engine/optimization-table.md` |

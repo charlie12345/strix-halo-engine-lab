@@ -1,4 +1,5 @@
 #include "core/hc_prefill_fold.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/hip_check.hpp"
 #include "core/row_layout.hpp"
 #include "moe_core/decode_schedule.hpp"
@@ -1127,6 +1128,15 @@ struct HipKnownPrefixWindow::Impl {
         bool single_device_run) {
         if (!prefill_folded.empty() && prefill_folded.front() == i) { prefill_folded.erase(prefill_folded.begin()); return true; }
         if (!prefill_folded.empty()) throw std::logic_error("known prefill folded step was not reached in order");
+        // PF-2: a routed merge the MoE pass left to this combine's fold. Unless the fold's prologue takes it, the
+        // standalone merge is launched here, before the combine (folded or not) reads the routed rows.
+        const bool routed_pending = serial.execution.steps[i].op == SerialOp::moe_combine &&
+            moe_experts_known_prefill_deferred_merge() != nullptr;
+        const auto keep_routed_merge = [&](const char* why) {
+            if (!routed_pending || !moe_experts_known_prefill_deferred_merge_flush()) return;
+            profile::record_decline({"STRIX_QPF2K_MOE_FUSED_INJECT", "1", "standalone routed merge + folded or separate inject",
+                                     profile::DeclineOrigin::backend, "", std::string("phase=prefill ") + why}, std::cerr);
+        };
         auto following = core::hc::prefill_fold_steps(serial.execution.steps, i,
             capability || hyper_mix_prefill_fold_enabled(true), capability || hyper_mix_prefill_fold_enabled(false), full);
         if (following && capability && pp_fold_end != UINT32_MAX) {
@@ -1137,9 +1147,9 @@ struct HipKnownPrefixWindow::Impl {
                     hyper_mix_prefill_fold_enabled(true), hyper_mix_prefill_fold_enabled(false), full);
             }
         }
-        if (!following) return false;
+        if (!following) { keep_routed_merge("the combine does not start a fold at this step"); return false; }
         const auto rows = current_rows();
-        if (!core::hc::prefill_fold_rows(rows.size())) return false;
+        if (!core::hc::prefill_fold_rows(rows.size())) { keep_routed_merge("the row count does not fold"); return false; }
         const auto hc = contexts_of(i + following);
         const auto inject = following == 2U ? contexts_of(i + 1U) : std::vector<ExecutionDispatchContext>{};
         const auto combine_rows = following == 2U ? rows : std::span<const ExecutionDispatchContext>{};
@@ -1149,10 +1159,55 @@ struct HipKnownPrefixWindow::Impl {
         const bool private_combined_row = following == 2U && single_device_run &&
             core::hc::prefill_combined_row_is_private(serial.execution.steps, i);
         prefill_folded.reserve(following);
-        if (!hyper_mix_known_prefill_rows_launch_folded(combine_rows, inject_rows, hc, hyper_for(hc),
-                elementwise_config, workspace, private_combined_row)) return false;
+        bool launched = false;
+        if (const auto* deferred = routed_pending && following == 2U ? moe_experts_known_prefill_deferred_merge() : nullptr) {
+            // The diagnostic (STRIX_QPF2K_HC_CHECK=1) launches the standalone merge for its reference chain.
+            const HcRoutedMergeHandoff handoff{*deferred, [] { (void)moe_experts_known_prefill_deferred_merge_flush(); }};
+            launched = hyper_mix_known_prefill_rows_launch_folded(combine_rows, inject_rows, hc, hyper_for(hc),
+                elementwise_config, workspace, private_combined_row, &handoff);
+            // Publishes the step status after the prologue's merge.
+            if (launched) moe_experts_known_prefill_deferred_merge_fused();
+        }
+        if (!launched) {
+            keep_routed_merge("the folded HC step does not take the routed rows");
+            if (!hyper_mix_known_prefill_rows_launch_folded(combine_rows, inject_rows, hc, hyper_for(hc),
+                    elementwise_config, workspace, private_combined_row)) return false;
+        }
         for (std::size_t offset = 1U; offset <= following; ++offset) prefill_folded.push_back(i + offset);
         return true;
+    }
+    // PF-2 (STRIX_QPF2K_MOE_FUSED_INJECT=1, EXACT schedule; strix/moe_routed_merge.hpp). At a K-quant prompt routed
+    // step whose routed rows only feed a combine that starts a full combine + inject + HC fold, the owner launches the
+    // step armed: its one-pass call leaves the top-k merge to that fold's prologue (prefill_fold above), which then
+    // forms merge + shared add + HC inject + inverse RMS in one launch and never writes or reads the routed rows.
+    // Anything else (terminal or observed steps, a multi-pass step, the exact chain, an unadmitted geometry) runs the
+    // incumbent step; a pending merge that its fold does not take is launched standalone before the combine.
+    bool prefill_defer_routed_merge(std::size_t i, const std::function<std::span<const ExecutionDispatchContext>()>& current_rows,
+        const std::function<bool(std::size_t)>& full, bool capability) {
+#if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
+        const auto& steps = serial.execution.steps;
+        if (!moe_q4k_a8::known_rows::kquant_prompt_fused_inject_enabled() || steps[i].op != SerialOp::moe_experts) return false;
+        const auto keep = [](const char* why) {
+            profile::record_decline({"STRIX_QPF2K_MOE_FUSED_INJECT", "1", "standalone routed merge", profile::DeclineOrigin::backend, "",
+                                     std::string("phase=prefill ") + why}, std::cerr);
+            return false;
+        };
+        if (!prefill || i >= prefill->tile8.r2_variant.size() ||
+            prefill->tile8.r2_variant[i] != KnownWindowR2Variant::routed_q51_union_rows8_v1 || !routed_config.prompt_kquant_wmma)
+            return keep("the routed step is not the K-quant prompt envelope");
+        if (!prefill_folded.empty()) return keep("the routed step is inside a folded sequence");
+        if (!core::hc::prefill_routed_merge_fold_step(steps, i, capability || hyper_mix_prefill_fold_enabled(true), full))
+            return keep("the combine + inject + HC steps after it do not fold (off, terminal, observed, or another reader)");
+        auto armed = routed_config;
+        armed.prompt_defer_routed_merge = true;
+        moe_experts_known_prefill_exact_rows_launch(current_rows(), armed, routed_workspace, exact_serial);
+        if (!moe_experts_known_prefill_deferred_merge())
+            (void)keep("the pass kept its merge (exact chain, multi-pass step or unadmitted geometry)");
+        return true;
+#else
+        (void)i; (void)current_rows; (void)full; (void)capability;
+        return false;
+#endif
     }
     // STRIX_HC_PERSISTENT=1 STRIX_HC_PERSISTENT_INJECT=1: an inject rows step followed by its HC rows step
     // (attn inject -> MLP mix, MLP inject -> next attention mix or the final mix) runs as one persistent HC
@@ -3102,6 +3157,11 @@ struct HipKnownPrefixWindow::Impl {
             const HipLaunchScope active(execution_scope);
             lap("scope");
             KnownWindowExecutionHooks hooks;
+            // PF-2: no deferred routed merge outlives this run (a failed run abandons its rows).
+            struct RoutedMergeScope {
+                RoutedMergeScope() { moe_experts_known_prefill_deferred_merge_drop(); }
+                ~RoutedMergeScope() { moe_experts_known_prefill_deferred_merge_drop(); }
+            } routed_merge_scope;
             hooks.preflight_scope = [&] { validate_scope(); };
             hooks.preflight_plan = [&] { validate_metadata(); };
             if(prefill_service) {
@@ -3109,6 +3169,8 @@ struct HipKnownPrefixWindow::Impl {
                 hooks.yield_point=[this](std::size_t){service_boundary();};
             }
             hooks.complete = [&] {
+                if(moe_experts_known_prefill_deferred_merge())
+                    throw std::logic_error("known prefill deferred routed merge was left without its HC step");
                 if(capture) capture->enqueue_device_acceptance(gdn_row_span_config.control);
                 if(completion_event) hip_check(hipEventRecord(completion_event,scope.stream),"record MTP target completion");
                 complete();
@@ -3186,6 +3248,7 @@ struct HipKnownPrefixWindow::Impl {
                 hooks.prefill_before_step = [this, capability_hc_fold, single_device_run = !pp_native_range.enabled](std::size_t i,
                     const std::function<std::span<const ExecutionDispatchContext>()>& rows,
                     const std::function<bool(std::size_t)>& full, const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of) {
+                    if (prefill_defer_routed_merge(i, rows, full, capability_hc_fold)) return true;
                     return prefill_fold(i, rows, full, contexts_of, capability_hc_fold, single_device_run);
                 };
             hooks.preflight_memo=&preflight_memo;hooks.recipe_memo=&recipe_memo;hooks.preflight_slots=&preflight_slots;

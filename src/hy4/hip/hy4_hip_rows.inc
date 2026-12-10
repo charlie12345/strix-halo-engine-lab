@@ -206,6 +206,7 @@ void linear_vrows(const std::string& name, const float* x, std::uint32_t width, 
         linear(name, x, width, outputs, y, round, bias);
         return;
     }
+    if (rot_head_rows(name, x, width, outputs, R, y, round, bias)) return;  // the step's rot-lut head, R rows
     const auto& tw = t(name);
     // The FAST head copy (head_q8) is the step's decode head (linear("output.weight")): the verify rows read the same Q8_0
     // rows through the shared q8 rows form, so a row stays bitwise the step at that position with the copy on too.

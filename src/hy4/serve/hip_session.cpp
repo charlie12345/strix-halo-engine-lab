@@ -324,12 +324,12 @@ struct PairAssets {
 // Replica router admission (serve::worker_execution_identity): every GGUF part (the pair hello's model identity), the
 // requested profile, the resolution fingerprint and the route, so two workers admit each other only on equal tokens.
 std::string router_identity(const Options& options, const ModelContentIdentity& model, std::uint64_t profile,
-                            const std::string& route) {
+                            const std::string& route, const std::string& rot_lut = {}) {
     char fingerprint[17];
     std::snprintf(fingerprint, sizeof fingerprint, "%016llx", static_cast<unsigned long long>(profile));
     return sv::worker_execution_identity("hy4", model_content_identity_hex(model),
         options.profile.profile ? ::strix::profile::name(*options.profile.profile) : "default",
-        std::string("profile=") + fingerprint + "|route=" + route);
+        std::string("profile=") + fingerprint + "|route=" + route + rot_lut);
 }
 
 SessionAssets load_pair_service(const Options& options, const PackFacts& pack, hb::ForwardOptions native,
@@ -389,7 +389,8 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     api.status_slots = options.slots;
     {
         const auto id = router_identity(options, model, profile, "layers:" + std::to_string(options.pair_cut) + ":rows:" +
-                                                                 std::to_string(prompt_rows));
+                                                                 std::to_string(prompt_rows),
+                                        ::strix::hy4::rot_lut_route(native.rot_lut.get()));
         api.deployment.execution_identity = [id] { return id; };
     }
     api.request_timings = true;
@@ -530,9 +531,11 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.context = static_cast<std::uint32_t>(context);
     native.verify_rows = rows::kMaxVerifyRows;
     for (const auto& part : weight_pack::gguf_parts(options.gguf)) native.parts.emplace_back(part);
-    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF and its stage classes
-    // are declined by name, since no stage of this forward binds a rot-lut form yet (hy4/hy4_rot_lut.hpp).
-    static_cast<void>(::strix::hy4::bind_rot_lut_pack(native.parts, resolved->resolution.profile, std::cerr));
+    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF; the forward consumes
+    // the head class and the other stage classes are declined by name (hy4/hy4_rot_lut.hpp).
+    native.rot_lut = ::strix::hy4::forward_rot_lut_pack(native.parts, resolved->resolution.profile, std::cerr);
+    if (options.tensor_pair && native.rot_lut && native.rot_lut->consumes(::strix::hy4::rot_lut_family::Stage::head))
+        throw std::invalid_argument("--tp2 does not bind the rot-lut head (STRIX_ROT_LUT_PACK): one node or --pair-cut");
     const auto load_profile = forward_profile(resolved->resolution);
     native.prompt_rows = options.prompt_rows.value_or(load_profile.prompt_rows.value_or(native.prompt_rows));
     native.head_q8 = options.head_q8.value_or(load_profile.head_q8.value_or(native.head_q8));
@@ -583,7 +586,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         std::vector<ModelContentFile> files;
         for (std::size_t i = 0; i < native.parts.size(); ++i) files.push_back({std::to_string(i), native.parts[i]});
         execution_identity = router_identity(options, build_model_content_identity(files),
-                                             resolved->resolution.fingerprint(), "one-node");
+                                             resolved->resolution.fingerprint(), "one-node",
+                                             ::strix::hy4::rot_lut_route(native.rot_lut.get()));
     }
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
     if (options.slots > 1U) {  // DFly2's rows alias one sequence's caches: the slots draft with the MTP chain per lane

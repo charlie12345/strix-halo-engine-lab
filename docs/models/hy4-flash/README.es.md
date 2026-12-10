@@ -152,6 +152,10 @@ ejecución en par y sus tiempos están pendientes. Con más de un slot en un nod
 (sus filas de halo son de una sola secuencia) y su activación explícita se rechaza al arrancar.
 `--prefix-cache-mb` y `--sessions` solo existen en el par por capas.
 
+`STRIX_ROT_LUT_PACK=PACK` (sin definir por defecto) enlaza un pack rot-lut comprobado: el forward de Hy4 consume la
+clase de cabeza (`output.weight`) mediante el lanzador compartido en un nodo y en el par por capas; las clases densas
+y de expertos quedan declinadas. Es un borrador explícito: sin ejecución en dispositivo, puerta de calidad ni tiempos.
+
 ## Medidas
 
 ### Decode en Strix Halo

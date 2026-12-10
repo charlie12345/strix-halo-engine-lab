@@ -34,7 +34,7 @@ the run computes on a route that cannot honor it is refused by name instead.
 |---|---|---|---|
 | Inkling 2 Mini (`src/inkling2/inkling2_mini_multipliers.hpp`) | refused by name: the resident decoder has no reader of the shared 64-token pages | chain arms of the command line and of the lone served lane | verified; head, dense and expert classes declined |
 | Nemotron 3.5 Bolt E4B (`src/gemma4/engine/multipliers.hpp`) | refused by name: no decode attention launcher reads the shared pages | the DFlash draft session of the run, whichever arm holds it | not bound |
-| Hy4 (`src/hy4/hy4_rot_lut.hpp`) | not bound | not bound | verified; head, dense and expert classes declined; a split GGUF is refused |
+| Hy4 (`src/hy4/hy4_rot_lut.hpp`) | not bound | not bound | verified; head class consumed by the HIP forward on one node and the layer split (explicit draft: no device receipt or gate yet; tensor-parallel ranks refuse it); dense and expert classes declined; a split GGUF is refused |
 | ERNIE (`include/strix/ernie/rot_lut.hpp`) | not bound | not bound | verified; head, dense and expert classes declined |
 
 ### Paged KV

@@ -178,7 +178,18 @@ void test_family_maps() {
               !hy4::rot_lut_stage("blk.x.ffn_up.weight") && !hy4::rot_lut_stage("blk..ffn_up.weight") &&
               !hy4::rot_lut_stage("per_layer_token_embd.weight") && !hy4::rot_lut_stage("blk.3.attn_q_a.weight"),
         "Hy4: norms, the router, the embedding and undeclared projections have no stage");
-    check(hy4::kRotLutStageForms == 0U, "Hy4 declares no rot-lut stage form yet");
+    check(hy4::kRotLutStageForms == fam::stage_bit(Stage::head),
+        "Hy4 binds the head stage form only (dense and routed classes stay declined)");
+    {
+        const auto request = hy4::rot_lut_request(strix::profile::Name::fast, "pack");
+        check(request.stage_forms == fam::stage_bit(Stage::head) && request.family == hy4::kRotLutFamily &&
+                  (request.stage_forms & fam::stage_bit(Stage::dense)) == 0U &&
+                  (request.stage_forms & fam::stage_bit(Stage::moe)) == 0U,
+            "Hy4 request carries the head form");
+        fam::Binding binding;
+        check(hy4::rot_lut_route(nullptr).empty() && hy4::rot_lut_route(&binding).empty(),
+            "Hy4: no pack adds nothing to an execution identity");
+    }
 
     // Inkling 2 Mini (safetensors names).
     namespace ink = strix::inkling2;
@@ -400,8 +411,28 @@ void test_families(const std::string& dir) {
         std::ostringstream out;
         const auto bound = fam::bind_pack(strix::hy4::rot_lut_request(Name::fast, path), checkpoint.digest, checkpoint.resolver(), out);
         check(bound.enabled() && bound.bound[0] == 1U && bound.bound[1] == 1U && bound.bound[2] == 1U &&
-                  bound.find_expert("blk.4.ffn_up_exps.weight", 9U) != nullptr && contains(out.str(), "hy4-flash has no rot-lut head"),
-            "Hy4 binds head, dense and expert entries and declines its stages by name");
+                  bound.find_expert("blk.4.ffn_up_exps.weight", 9U) != nullptr,
+            "Hy4 binds head, dense and expert entries");
+        check(bound.consumes(fam::Stage::head) && !bound.consumes(fam::Stage::dense) && !bound.consumes(fam::Stage::moe) &&
+                  !contains(out.str(), "hy4-flash has no rot-lut head") && contains(out.str(), "hy4-flash has no rot-lut dense") &&
+                  contains(out.str(), "hy4-flash has no rot-lut moe"),
+            "Hy4 consumes the head class and declines the dense and routed classes by name");
+        check(contains(bound.receipt(strix::hy4::kRotLutFamily), "head=1:consumed") &&
+                  contains(bound.receipt(strix::hy4::kRotLutFamily), "dense=1:declined") &&
+                  contains(bound.receipt(strix::hy4::kRotLutFamily), "moe=1:declined"),
+            "Hy4 receipt states the consumed and the declined classes");
+        check(strix::hy4::rot_lut_route(&bound) == "|rot-lut-head=" + bound.summary.tag,
+            "Hy4: a consumed head pack is part of the execution identity");
+        {
+            // A pack without the head class: nothing is consumed and no identity moves.
+            const auto dense_path = dir + "/hy4-dense.pack";
+            check(write_pack(dense_path, checkpoint, {{"blk.4.ffn_down.weight", "dense", &dense, 6U}}), "write the Hy4 dense pack");
+            std::ostringstream quiet;
+            const auto dense_only = fam::bind_pack(strix::hy4::rot_lut_request(Name::fast, dense_path), checkpoint.digest,
+                checkpoint.resolver(), quiet);
+            check(dense_only.enabled() && !dense_only.consumes(fam::Stage::head) && strix::hy4::rot_lut_route(&dense_only).empty(),
+                "Hy4: a pack without the head consumes nothing");
+        }
         check(contains(refusal_of([&] {
                   static_cast<void>(fam::bind_pack(strix::hy4::rot_lut_request(Name::standard, path), checkpoint.digest,
                       checkpoint.resolver(), out));
@@ -410,6 +441,8 @@ void test_families(const std::string& dir) {
         // The launch hook: off without the switch; a split pack is refused by name.
         const std::vector<std::filesystem::path> one{"model.gguf"}, two{"a.gguf", "b.gguf"};
         check(!strix::hy4::bind_rot_lut_pack(one, Name::fast, out).enabled(), "Hy4 launch hook: off by default");
+        check(strix::hy4::forward_rot_lut_pack(one, Name::fast, out) == nullptr,
+            "Hy4 forward hook: no binding object without the switch (the incumbent forward)");
         check(contains(refusal_of([&] { static_cast<void>(strix::hy4::bind_rot_lut_pack(two, Name::fast, out, path)); }), "2 GGUF parts"),
             "Hy4 launch hook: a split checkpoint is refused by name");
     }

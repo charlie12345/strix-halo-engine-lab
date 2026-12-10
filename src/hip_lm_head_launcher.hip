@@ -6,6 +6,7 @@
 #include "core/mtp/hip_mtp_draft_selector.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "core/hip_q8_c1_gemv.hpp"
 #include "strix/qpf2k_defaults.hpp"
@@ -45,6 +46,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <iostream>
 #include <string>
 #include <utility>
 #include <type_traits>
@@ -1860,10 +1862,18 @@ bool lm_head_cohort_a8_wmma_enabled() {
     static const bool on = ::strix::envcfg::flag("STRIX_LM_HEAD_COHORT_A8_WMMA", false);
     return on && !known_window_cohort_feature_off("heada8");
 }
-// The family's scratch pool; a failed allocation keeps the incumbent pieces.
+// The family's scratch pool; a failed allocation keeps the incumbent pieces and says so once (strix-decline/v1).
 bool lm_head_cohort_a8_scratch() {
     static const bool ok = [] {
-        try { q8_rows::dense_a8_reserve(); return true; } catch (const std::exception&) { return false; }
+        try {
+            q8_rows::dense_a8_reserve();
+            return true;
+        } catch (const std::exception& error) {
+            ::strix::profile::record_decline({"STRIX_LM_HEAD_COHORT_A8_WMMA", "1", "incumbent cohort head pieces",
+                ::strix::profile::DeclineOrigin::backend, "", std::string("A8 scratch allocation failed: ") + error.what()},
+                std::cerr);
+            return false;
+        }
     }();
     return ok;
 }

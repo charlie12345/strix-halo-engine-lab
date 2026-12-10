@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 namespace strix {
+class HipHcCohortWmmaWorkspace;
 // Host-only scope shared by the existing static launchers. One serialized
 // scheduler owns the stream and every allocation through actual completion.
 struct HipLaunchContext {
@@ -26,6 +27,9 @@ struct HipLaunchContext {
     const std::uint32_t* mtp_device_drafts = nullptr;
     std::uint64_t mtp_window_begin = 0;
     std::uint32_t mtp_window_rows = 0;
+    // The decode cohort's own HC WMMA workspace (hip_hyper_mix_launcher.hpp), held by the cohort owner that outlives
+    // every scope naming it; null outside a cohort that reserved one (prefill never has one).
+    HipHcCohortWmmaWorkspace* hc_cohort_wmma = nullptr;
 };
 inline thread_local const HipLaunchContext* active_hip_launch_context = nullptr;
 [[nodiscard]] inline const HipLaunchContext* current_hip_launch_context() noexcept {

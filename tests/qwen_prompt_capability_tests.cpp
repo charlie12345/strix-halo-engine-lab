@@ -1224,6 +1224,23 @@ int main() try {
         expect(known_prefill_moe_rows(plan, true, false, false, true) == KnownPrefillMoeRows::grouped &&
             known_prefill_moe_rows(plan, true, false, false, false) == KnownPrefillMoeRows::grouped,
             "A8 envelope union takes the full-T grouped entry");
+        // Step scope (STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS): a plan whose T is below the scope keeps the full-T grouped
+        // entry (its steps run the A8 row launcher) but never runs the envelope, so its identity does not name it.
+        const auto saved_rows = plan.logical_rows;
+        plan.a8_envelope_min_rows = q51_known_rows::a8_envelope_min_rows(1);
+        plan.logical_rows = 64U;
+        expect(!known_prefill_a8_envelope_runs(plan) &&
+            known_prefill_moe_rows(plan, true, false, false, true) == KnownPrefillMoeRows::grouped,
+            "A8 envelope scope: a 64-row plan keeps the grouped entry and runs the A8 row launcher only");
+        plan.logical_rows = 72U;
+        expect(known_prefill_a8_envelope_runs(plan), "A8 envelope scope: a 72-row plan runs the envelope");
+        plan.a8_envelope_min_rows = 0U;
+        plan.logical_rows = 16U;
+        expect(known_prefill_a8_envelope_runs(plan), "A8 envelope scope off: every plan runs the envelope");
+        plan.a8_envelope_union = false;
+        expect(!known_prefill_a8_envelope_runs(plan), "no A8 envelope union, no envelope");
+        plan.a8_envelope_union = true;
+        plan.logical_rows = saved_rows;
         expect(known_prefill_moe_rows(plan, false, false, false, true) == KnownPrefillMoeRows::tiled &&
             known_prefill_moe_rows(plan, true, true, false, true) == KnownPrefillMoeRows::a8_csr,
             "STRIX_PREFILL_FULL_MOE=0 and the A8 CSR profile keep their routes");

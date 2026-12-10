@@ -43,6 +43,7 @@
 #include "strix/distributed_stage_resources.hpp"
 #include "strix/lane_chain_hyper_output.hpp"
 #include "core/hc_geometry.hpp"
+#include "core/row_layout.hpp"
 #include "core/hc_prefill_down.hpp"
 #include "core/hc_recompute.hpp"
 #include "core/hc_weight_cache.hpp"
@@ -3789,7 +3790,7 @@ struct HyperWideRows {
     const float* recompute_norm = nullptr;
     std::uint64_t recompute_stride = 0;
 };
-template <typename T> __device__ __forceinline__ T* wide_row(T* base, std::uint64_t stride, std::uint32_t row) {
+template <typename T> __host__ __device__ __forceinline__ T* wide_row(T* base, std::uint64_t stride, std::uint32_t row) {
     return reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(base) + static_cast<std::uint64_t>(row) * stride);
 }
 
@@ -6584,7 +6585,7 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
     unsigned output3_band, bool output3_zero_low_rank_stride, unsigned low_band,
     ::strix::core::hc::DownPrefillPlan down_i8, const HipHcDownBank::Entry* bank,
     const std::int8_t* codes, const float* deltas,
-    std::uint64_t down_generation = 0U, std::uint64_t up_generation = 0U) {
+    std::uint64_t down_generation = 0U, std::uint64_t up_generation = 0U, const HcwScratch* owned = nullptr) {
     using H = HcwShape<G>;
     constexpr bool kFastPath = std::is_same_v<G, HcwGeometry>;
     // The wide2 output kernel reads the transposed low values the wide2 projection writes (rows padded
@@ -6691,10 +6692,15 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
     [[maybe_unused]] const auto fast_path_only = [](const char* form) {
         throw std::logic_error(std::string("HC WMMA rows: ") + form + " not compiled for this HC geometry");
     };
+    // An owner's scratch (the decode cohort workspace) covers the WMMA projection and the WMMA outputs only: every
+    // other form here writes process scratch of the prefill route, which the owner must not share.
+    if (owned && (projection_kernel != 2U || (!out16 && output_kernel != 2U) || wide.low_t || wide.normalized16 ||
+                  wide.inverse || qpf2k_hc_check() || down_i8))
+        throw std::logic_error("HC WMMA rows: an owner-scoped scratch admits the WMMA projection and outputs only");
     if (projection_kernel == 2U || output_kernel == 2U || out16) {
         if (wide.count > kHcwLowRows || config.hc_count != H::streams)
             throw std::invalid_argument("HC WMMA rows: row count or stream count unsupported");
-        const auto scratch = hcw_scratch(wide.count);
+        const auto scratch = owned ? *owned : hcw_scratch(wide.count);
         const auto* weight_bank = config.prefill_weight_bank.get();
         const _Float16* cached_down = (weight_bank && weight_bank->q8_bf16 == q8_bf16)
             ? static_cast<const _Float16*>(::strix::core::hc::find_weight_entry(
@@ -7083,17 +7089,33 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
     check_hip(hipGetLastError(), "prefill HC wide rows output launch");
     }
 }
+// The parts of a decode cohort's own HC WMMA workspace (HipHcCohortWmmaWorkspace): its scratch, FP32 injection
+// expansion, staging image and low-producer receipt, so a cohort round never touches the prefill route's process
+// scratch or receipt. Rows: the largest cohort round it holds.
+struct HcwCohortParts {
+    HcwScratch scratch{};
+    float* injection = nullptr;
+    unsigned char* stage = nullptr;
+    std::uint64_t stage_bytes = 0;
+    std::uint32_t rows = 0;
+    std::mutex mutex;
+    WideHyperLowState low_state;
+};
 void launch_wide_hyper_kernels(const HyperWideRows& wide, const void* down, const void* inject, const void* up,
     const HipHyperMixLauncherConfig& config, unsigned projection, unsigned output, hipStream_t stream,
     unsigned band = UINT32_MAX, bool zero_stride = false, unsigned low_band = UINT32_MAX,
     std::uint64_t* low_generation = nullptr, ::strix::core::hc::DownPrefillPlan down_i8 = {},
     const HipHcDownBank::Entry* bank = nullptr, const std::int8_t* codes = nullptr, const float* deltas = nullptr,
-    std::uint64_t down_generation = 0U, std::uint64_t up_generation = 0U) {
+    std::uint64_t down_generation = 0U, std::uint64_t up_generation = 0U, HcwCohortParts* cohort = nullptr) {
     // Shared across both template instantiations. Serialize host submissions so a
     // receipt cannot be checked concurrently with a scratch producer's launch.
-    static std::mutex low_mutex;
-    static WideHyperLowState low_state;
-    const std::lock_guard lock(low_mutex);
+    // A cohort workspace brings its own receipt, lock and scratch (owner-scoped: prefill is never interleaved).
+    static std::mutex process_low_mutex;
+    static WideHyperLowState process_low_state;
+    auto& low_state = cohort ? cohort->low_state : process_low_state;
+    const HcwScratch* owned = cohort ? &cohort->scratch : nullptr;
+    if (cohort && wide.count > cohort->rows) throw std::logic_error("HC cohort WMMA rows exceed the owner's workspace");
+    const std::lock_guard lock(cohort ? cohort->mutex : process_low_mutex);
     if (projection != kSkipKernel) {
         if (low_generation) *low_generation = 0;
         low_state.invalidate();
@@ -7103,7 +7125,7 @@ void launch_wide_hyper_kernels(const HyperWideRows& wide, const void* down, cons
             if (!wide.recompute_inverse) {
                 launch_wide_hyper_kernels_impl<false, G>(wide, down, inject, up, config, projection, output, stream,
                     low_state, low_generation, band, zero_stride, low_band, down_i8, bank, codes, deltas,
-                    down_generation, up_generation);
+                    down_generation, up_generation, owned);
                 return;
             }
             if constexpr (std::is_same_v<G, HcwGeometry>) qpf2k_hc_recompute_witness();
@@ -7114,6 +7136,7 @@ void launch_wide_hyper_kernels(const HyperWideRows& wide, const void* down, cons
                         G::hidden, G::streams, G::rank, wide.count);
                 });
             }
+            if (cohort) throw std::logic_error("HC cohort WMMA rows do not take the recompute route");
             launch_wide_hyper_kernels_impl<true, G>(wide, down, inject, up, config, projection, output, stream,
                 low_state, low_generation, band, zero_stride, low_band, {}, nullptr, nullptr, nullptr,
                 down_generation, up_generation);
@@ -7372,10 +7395,12 @@ void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRo
 
 // WMMA cohort step (STRIX_HC_COHORT_WMMA=1, default off; core::hc::cohort_wmma_admitted). The rows of a decode cohort
 // belong to several sessions, so their views are not one stride apart as the WMMA forms need. The step stages them:
-// the rows norm kernel writes every row's normalized values into one uniform-pitch image of the stream, the WMMA
-// projection and the WMMA output run on that image as on a prompt step, and one copy launch per 32 rows stores each
-// row's output and injection values in its session's views. Normalized bits are the incumbent's; low, injection and
-// output values are the WMMA forms' (FAST / TURBO only). The session's normalized / low workspace is not written.
+// the rows norm kernel writes every row's normalized values into one uniform-pitch image in the cohort's own
+// workspace (HipHcCohortWmmaWorkspace: staging image, weight packs, low image, injection expansion and low receipt,
+// reserved by the cohort owner at setup and released with it), the WMMA projection and the WMMA output run on that
+// image as on a prompt step, and one copy launch per 32 rows stores each row's output and injection values in its
+// session's views. Normalized bits are the incumbent's; low, injection and output values are the WMMA forms' (FAST /
+// TURBO runs only). The session's normalized / low workspace is not written, and the prefill scratch is never used.
 struct HyperCohortScatter { void* output[32]; float* injection[32]; };
 template <typename Word>
 __global__ __launch_bounds__(256) void hyper_cohort_scatter_kernel(HyperCohortScatter to, const void* output,
@@ -7393,27 +7418,89 @@ __global__ __launch_bounds__(256) void hyper_cohort_scatter_kernel(HyperCohortSc
     }
 }
 
-// Staging image of the WMMA cohort step, owned per stream (launches on a stream are ordered; a larger image replaces
-// the previous one only after the stream drained it).
-unsigned char* hyper_cohort_wmma_stage(hipStream_t stream, std::uint64_t bytes) {
-    struct Buffer { void* memory = nullptr; std::uint64_t bytes = 0; };
-    static std::mutex mutex;
-    static std::map<hipStream_t, Buffer> buffers;
-    const std::lock_guard lock(mutex);
-    auto& b = buffers[stream];
-    if (b.bytes < bytes) {
-        if (b.memory) { check_hip(hipStreamSynchronize(stream), "drain HC cohort WMMA staging"); check_hip(hipFree(b.memory), "free HC cohort WMMA staging"); }
-        b.memory = nullptr; b.bytes = 0;
-        check_hip(hipMalloc(&b.memory, bytes), "HC cohort WMMA staging allocation");
-        b.bytes = bytes;
-    }
-    return static_cast<unsigned char*>(b.memory);
+// Row pitches of the cohort staging image: 64-byte rows; the output rows, which the WMMA output walks in lockstep,
+// take the process row-layout policy (core::physical_row_stride: off page multiples from 16 rows on).
+struct HyperCohortStage {
+    std::uint64_t normalized = 0, output = 0, injection = 0;
+    [[nodiscard]] std::uint64_t row_bytes() const noexcept { return normalized + output + injection; }
+};
+HyperCohortStage hyper_cohort_stage(std::uint64_t width, std::uint64_t rank, std::uint64_t hidden, std::uint64_t storage,
+    std::uint64_t streams, std::uint64_t rows) {
+    const auto pitch = [](std::uint64_t bytes) { return (bytes + 63U) / 64U * 64U; };
+    return {pitch((width + rank) * sizeof(float)),
+        ::strix::core::physical_row_stride(pitch(hidden * storage), rows, ::strix::core::kRowAlignment),
+        pitch(streams * sizeof(float))};
+}
+// The largest cohort round the workspace holds, and its staging bytes per row over every compiled WMMA geometry
+// and both output storages.
+constexpr std::uint32_t kHcCohortWmmaRows = kCohortOperatorMaxRows < kHcwLowRows ? kCohortOperatorMaxRows : kHcwLowRows;
+template <class... Gs>
+std::uint64_t hyper_cohort_stage_row_bytes(::strix::core::hc::GeometryList<Gs...>) {
+    std::uint64_t m = 0;
+    for (const std::uint64_t storage : {std::uint64_t{2}, std::uint64_t{4}})
+        ((m = std::max(m, hyper_cohort_stage(Gs::width, Gs::rank, Gs::hidden, storage, Gs::streams, kHcCohortWmmaRows).row_bytes())), ...);
+    return m;
+}
+// Byte layout of one workspace allocation: scratch (packs, low16, overflow), FP32 injection, staging image.
+struct HcCohortWmmaLayout {
+    std::uint64_t scratch = 0, injection = 0, stage = 0;
+    [[nodiscard]] std::uint64_t total() const noexcept { return scratch + injection + stage; }
+};
+HcCohortWmmaLayout hc_cohort_wmma_layout() {
+    const auto align = [](std::uint64_t bytes) { return (bytes + 255U) / 256U * 256U; };
+    HcCohortWmmaLayout l;
+    l.scratch = align((kHcwDownPackHalves + kHcwUpPackHalves + std::uint64_t{kHcCohortWmmaRows} * kHcwMaxRank) * 2U + 256U);
+    l.injection = align(hcw_injection_floats(HcPromptGeometries{}) * sizeof(float));
+    l.stage = align(std::uint64_t{kHcCohortWmmaRows} * hyper_cohort_stage_row_bytes(HcPromptGeometries{}));
+    return l;
 }
 }  // namespace
 
+class HipHcCohortWmmaWorkspace {
+public:
+    HcwCohortParts parts;
+    hipStream_t stream = nullptr;
+    void* memory = nullptr;
+};
+void HipHcCohortWmmaWorkspaceRelease::operator()(HipHcCohortWmmaWorkspace* workspace) const noexcept {
+    if (!workspace) return;
+    // The owner releases it before its stream: every launch that read it completes first.
+    if (workspace->memory) {
+        if (workspace->stream && hipStreamSynchronize(workspace->stream) != hipSuccess) std::_Exit(3);
+        if (hipFree(workspace->memory) != hipSuccess) std::_Exit(3);
+    }
+    delete workspace;
+}
+bool hc_cohort_wmma_requested() {
+    static const bool requested = strix::envcfg::flag("STRIX_HC_COHORT_WMMA", false);
+    return requested;
+}
+std::uint64_t hc_cohort_wmma_workspace_bytes() { return hc_cohort_wmma_layout().total(); }
+HipHcCohortWmmaWorkspaceOwner make_hc_cohort_wmma_workspace(hipStream_t stream) {
+    if (!stream) throw std::invalid_argument("HC cohort WMMA workspace requires the cohort's stream");
+    const auto layout = hc_cohort_wmma_layout();
+    HipHcCohortWmmaWorkspaceOwner owner(new HipHcCohortWmmaWorkspace);
+    owner->stream = stream;
+    check_hip(hipMalloc(&owner->memory, layout.total()), "allocate HC cohort WMMA workspace");
+    auto* base = static_cast<unsigned char*>(owner->memory);
+    if (reinterpret_cast<std::uintptr_t>(base) % 256U) throw std::runtime_error("HC cohort WMMA workspace is not 256-byte aligned");
+    auto& p = owner->parts;
+    auto* halves = reinterpret_cast<_Float16*>(base);
+    p.scratch.down = halves;
+    p.scratch.up = halves + kHcwDownPackHalves;
+    p.scratch.low16 = p.scratch.up + kHcwUpPackHalves;
+    p.scratch.overflow = reinterpret_cast<unsigned*>(p.scratch.low16 + std::uint64_t{kHcCohortWmmaRows} * kHcwMaxRank);
+    p.injection = reinterpret_cast<float*>(base + layout.scratch);
+    p.stage = base + layout.scratch + layout.injection;
+    p.stage_bytes = layout.stage;
+    p.rows = kHcCohortWmmaRows;
+    check_hip(hipMemsetAsync(p.scratch.overflow, 0, 256U, stream), "initialize HC cohort WMMA workspace");
+    check_hip(hipStreamSynchronize(stream), "complete HC cohort WMMA workspace initialization");
+    return owner;
+}
+
 bool hyper_mix_cohort_wmma_launch(const HyperCohortWmmaStep& step, const HipHyperMixLauncherConfig& config) {
     namespace hc = ::strix::core::hc;
-    static const bool requested = strix::envcfg::flag("STRIX_HC_COHORT_WMMA", false);
     const auto total = static_cast<std::uint32_t>(step.inputs.size());
     if (step.outputs.size() != total || step.injections.size() != total)
         throw std::logic_error("HC cohort WMMA row views differ in count");
@@ -7428,10 +7515,13 @@ bool hyper_mix_cohort_wmma_launch(const HyperCohortWmmaStep& step, const HipHype
     const bool has_inject = step.inject.address != 0U;
     hc::CohortWmmaQuery query{};
     query.rows = total;
-    query.max_rows = std::min<std::uint32_t>(kCohortOperatorMaxRows, kHcwLowRows);
-    query.requested = requested;
+    // The cohort's own workspace (HipLaunchContext::hc_cohort_wmma, reserved by the cohort owner at setup).
+    const auto* scope = current_hip_launch_context();
+    auto* owner = scope ? scope->hc_cohort_wmma : nullptr;
+    query.max_rows = owner ? owner->parts.rows : kHcCohortWmmaRows;
+    query.requested = hc_cohort_wmma_requested();
     query.ab_off = known_window_cohort_feature_off("hcwmma");
-    query.fast_wmma = config.fast_prefill_wmma;
+    query.fast_wmma = config.fast_prefill_wmma && config.cohort_wmma_tier;
     query.wmma_geometry = hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank) &&
         config.hc_count == kWideStreams && config.hidden_size % (32U * kWideOutputWaves) == 0U;
     query.wmma_output = output == 2U || (output == 1U && qpf2k_hc_out16());
@@ -7442,28 +7532,28 @@ bool hyper_mix_cohort_wmma_launch(const HyperCohortWmmaStep& step, const HipHype
             step.inject.type == 8U && step.inject.bytes == q8_bytes(config.hc_count, width))) &&
         strix::hc_geometries::wide_injection(fast_path, has_inject, has_inject ? step.inject.type : 0U);
     query.diagnostic_forms = other_forms || qpf2k_hc_check();
-    query.captured = current_hip_launch_context() && current_hip_launch_context()->graph_capture;
-    query.scratch_ready = true;
-    if (!hc::cohort_wmma_admitted(query)) return false;
-    const auto stream = hip_execution_stream();
-    // Execution never grows the WMMA scratch: a round whose rows (or Q8_0 injection image) were not reserved at setup
-    // keeps the incumbent forms. Nothing has been launched for the step before these lookups.
-    try {
-        (void)hcw_scratch(total);
-        if (has_inject && step.inject.type != 0U) (void)hcw_injection_scratch();
-    } catch (const std::runtime_error&) {
-        static std::atomic<bool> noted{false};
-        if (!noted.exchange(true)) std::fprintf(stderr, "hc-cohort-wmma declined: WMMA scratch not reserved for %u rows\n", total);
+    query.captured = scope && scope->graph_capture;
+    // Execution never allocates: only a cohort whose owner reserved its workspace at setup takes the WMMA forms.
+    query.scratch_ready = owner != nullptr && owner->stream == scope->stream;
+    if (!hc::cohort_wmma_admitted(query)) {
+        if (query.requested && !owner) {
+            static std::atomic<bool> noted{false};
+            if (!noted.exchange(true))
+                std::fprintf(stderr, "hc-cohort-wmma declined: the cohort owner reserved no HC WMMA workspace\n");
+        }
         return false;
     }
+    const auto stream = hip_execution_stream();
+    auto& parts = owner->parts;
     const void* inject = has_inject ? hcw_injection_f32(reinterpret_cast<const void*>(step.inject.address), step.inject.type,
-        config.hc_count, width, stream) : nullptr;
+        config.hc_count, width, stream, parts.injection) : nullptr;
     const std::uint64_t storage = config.activation == HipActivationStorage::bf16 ? 2U : 4U;
-    const auto pitch = [](std::uint64_t bytes) { return (bytes + 63U) / 64U * 64U; };
-    // The output pitch is not a multiple of 4096 (rows one page apart alias in the cache).
-    const std::uint64_t normalized_stride = pitch((width + config.lowrank) * sizeof(float)),
-        output_stride = pitch(config.hidden_size * storage) + 128U, injection_stride = pitch(config.hc_count * sizeof(float));
-    auto* stage = hyper_cohort_wmma_stage(stream, total * (normalized_stride + output_stride + injection_stride));
+    const auto strides = hyper_cohort_stage(width, config.lowrank, config.hidden_size, storage, config.hc_count, total);
+    const std::uint64_t normalized_stride = strides.normalized, output_stride = strides.output,
+        injection_stride = strides.injection;
+    if (std::uint64_t{total} * strides.row_bytes() > parts.stage_bytes)
+        throw std::logic_error("HC cohort WMMA staging image exceeds the owner's workspace");
+    auto* stage = parts.stage;
     if (reinterpret_cast<std::uintptr_t>(stage) % 64U) throw std::logic_error("HC cohort WMMA staging image is misaligned");
     HyperWideRows wide{};
     wide.normalized = reinterpret_cast<float*>(stage);
@@ -7492,7 +7582,8 @@ bool hyper_mix_cohort_wmma_launch(const HyperCohortWmmaStep& step, const HipHype
         });
         check_hip(hipGetLastError(), "HC cohort WMMA normalization launch");
         launch_wide_hyper_kernels(wide, reinterpret_cast<const void*>(step.down.address), inject,
-            reinterpret_cast<const void*>(step.up.address), config, 2U, output, stream);
+            reinterpret_cast<const void*>(step.up.address), config, 2U, output, stream, UINT32_MAX, false, UINT32_MAX,
+            nullptr, {}, nullptr, nullptr, nullptr, &parts);
         each_tile([&](std::uint32_t first, std::uint32_t n) {
             HyperCohortScatter to{};
             for (std::uint32_t r = 0; r < n; ++r) { to.output[r] = step.outputs[first + r]; to.injection[r] = step.injections[first + r]; }

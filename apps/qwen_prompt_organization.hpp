@@ -45,6 +45,8 @@ inline void bind_prompt_capability(HipLauncherCatalogConfig& catalog, const Opti
     if (options.prompt_moe_wmma) catalog.fast_prefill_components |= prompt_moe_w4a4_components(options);
     catalog.qsa_fast_int8 = options.qsa_fast_int8;
     catalog.capability_prefill_f16 = options.capability_prompt_f16 & kFastPrefillCapWmma;
+    const auto tier = lever_tier(options.product_profile.profile);
+    catalog.product_tier_fast = !options.baseline && (tier == qwen_lever::Tier::fast || tier == qwen_lever::Tier::turbo);
     catalog.prefill_hc_recompute_default = !options.baseline &&
         options.product_profile.profile == profile::Name::turbo &&
         (catalog.capability_prefill_f16 & kFastPrefillCapHcInjectNorm) != 0U;

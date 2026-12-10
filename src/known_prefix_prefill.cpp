@@ -84,7 +84,10 @@ std::pair<std::uint64_t,std::uint64_t> identities(const CompiledKnownPrefixPrefi
     for(char c:std::string_view("known-prefix-prefill-step-major-tile8-v1")) {numerical^=static_cast<unsigned char>(c);numerical*=1099511628211ULL;}
     hash(numerical,plan.tile8.window_kernel_plan_identity);hash(numerical,plan.logical_rows);hash(numerical,8U);
     if (plan.tile8.h32_routed_union) hash(numerical,0x483332574d4d4131ULL); // H32WMMA1
-    if (plan.a8_envelope_union) hash(numerical,0x4138454e56454c31ULL); // A8ENVEL1
+    if (known_prefill_a8_envelope_runs(plan)) {
+        hash(numerical,0x4138454e56454c31ULL); // A8ENVEL1
+        if (plan.a8_envelope_min_rows) {hash(numerical,0x4138454e56534331ULL);hash(numerical,plan.a8_envelope_min_rows);} // A8ENVSC1
+    } else if (plan.a8_envelope_union) hash(numerical,0x4138534552525731ULL); // A8SERRW1: every step runs the serial A8 rows
     hash(numerical,static_cast<std::uint64_t>(plan.output_policy));
     for(auto row:plan.logit_row_indices) hash(numerical,row);
     auto execution=numerical;hash(execution,plan.tile8.window_execution_identity);hash_arena(execution,plan.arena.physical);
@@ -101,6 +104,9 @@ std::pair<std::uint64_t,std::uint64_t> identities(const CompiledKnownPrefixPrefi
     require(execution&&numerical&&execution!=plan.tile8.window_execution_identity&&numerical!=plan.tile8.window_kernel_plan_identity,
         "known prefill identity is zero or collides with the closed window");return {execution,numerical};
 }
+}
+bool known_prefill_a8_envelope_runs(const CompiledKnownPrefixPrefill& plan) noexcept {
+    return plan.a8_envelope_union && q51_known_rows::a8_envelope_step_in_scope(plan.logical_rows, plan.a8_envelope_min_rows);
 }
 KnownPrefillMoeRows known_prefill_moe_rows(const CompiledKnownPrefixPrefill& plan,
     bool full_moe, bool a8_q51, bool a8_q80, bool prompt_wmma) noexcept {
@@ -202,6 +208,7 @@ CompiledKnownPrefixPrefill compile_known_prefix_prefill(const ModelContract& mod
         throw KnownPrefillBudgetExceeded("known prefill workspace budget leaves no room for one exact grouped MoE row");
     extend_prefill_arena(plan.arena.physical,plan.exact_grouped_moe);
     plan.a8_envelope_union=admits_a8_envelope_union(plan,serial);
+    plan.a8_envelope_min_rows=plan.a8_envelope_union?q51_known_rows::a8_envelope_min_rows_requested():0U;
     for(std::uint32_t row=0;row<request.logical_rows;++row)
         if(known_window_produces_logits(request.output_policy,row,request.logical_rows)) plan.logit_row_indices.push_back(row);
     const auto [execution,numerical]=identities(plan);plan.prefill_execution_identity=execution;plan.prefill_kernel_plan_identity=numerical;
@@ -240,6 +247,8 @@ void validate_compiled_known_prefix_prefill(const CompiledKnownPrefixPrefill& pl
          !known_window_has_exact_routed_union(plan.tile8,serial)), "known prefill grouped MoE workspace differs");
     require(plan.a8_envelope_union==admits_a8_envelope_union(plan,serial) && (!plan.a8_envelope_union || !plan.exact_grouped_moe.chunk_rows),
         "known prefill A8 envelope union differs");
+    require(plan.a8_envelope_min_rows==(plan.a8_envelope_union?q51_known_rows::a8_envelope_min_rows_requested():0U),
+        "known prefill A8 envelope step scope differs");
     auto physical=expected.physical;
     extend_prefill_arena(physical,plan.exact_grouped_moe);
     const auto same=[](const ExecutionArenaPlan& a,const ExecutionArenaPlan& b) {

@@ -63,7 +63,13 @@ struct CompiledKnownPrefixPrefill {
     // K-quant FP16 WMMA envelope, and rows it declines run the serial A8 launcher (never the 8-row A8 tile union).
     // Part of the numerical identity when set (known_prefix_prefill.cpp identities).
     bool a8_envelope_union=false;
+    // Step scope of that union (q51_known_rows::a8_envelope_min_rows_requested, 0 = every step): a full-T step of fewer
+    // rows runs the serial A8 launcher. A plan whose T is below it never runs the envelope and its identity names the
+    // serial A8 rows (A8SERRW1), not A8ENVEL1; a scoped plan that can run it hashes the scope next to A8ENVEL1.
+    std::uint32_t a8_envelope_min_rows=0;
 };
+// The plan's A8 envelope union can run the envelope on some full-T step (every step has at most T rows).
+[[nodiscard]] bool known_prefill_a8_envelope_runs(const CompiledKnownPrefixPrefill& plan) noexcept;
 
 enum class KnownPrefillMoeRows { tiled, a8_csr, grouped };
 

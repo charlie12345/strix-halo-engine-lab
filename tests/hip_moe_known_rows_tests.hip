@@ -490,6 +490,8 @@ int main(int argc,char** argv) try {
         const auto count=static_cast<unsigned>(std::stoul(argv[2]));
         require(count==16U||count==32U,"single-read fixture rows must be 16 or 32");
         const bool packed=envcfg::flag("STRIX_MOE_WINDOW_SINGLE_READ",true);  // the launcher default
+        // The launcher's singleton form (single-read only): the receipt names whether the arm ran it.
+        const bool singleton=packed&&envcfg::flag("STRIX_MOE_WINDOW_SINGLETON",false);
         require(!moe_q4k_a8::wmma_window_enabled(),"single-read fixture requires the float window");
         const auto cap=count==16U&&cohort_step_rows()==16U?16U:8U;
         Fixture<2048U,256U,512U,8U> f(count,true);
@@ -502,7 +504,7 @@ int main(int argc,char** argv) try {
         }
         for(unsigned mode:{0U,1U,2U}) f.reject_device(mode);
         f.readonly_and_guards();
-        std::cout<<"ROUTED_WINDOW_DEVICE PASS rows="<<count<<" packed="<<packed<<" modes=5 failures=3\n";
+        std::cout<<"ROUTED_WINDOW_DEVICE PASS rows="<<count<<" packed="<<packed<<" singleton="<<singleton<<" modes=5 failures=3\n";
         return 0;
     }
     if(argc==4&&std::string_view(argv[1])=="wmma-window") {

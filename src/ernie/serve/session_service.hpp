@@ -47,8 +47,13 @@ struct Options {
     bool slots_given = false;
     bool lane_speculation = false;
     sv::ServedMixedRounds mixed_rounds;
-    bool pair_decode_batch = false;        // explicit pending device identity and throughput receipts
-    std::string pair_decode_shape = "grouped";  // --pair-decode-shape grouped|rotated|auto (rank 0, packed rounds)
+    // --pair-decode-batch on|off. Not given: on for the layer pair with two or more slots (packed rounds: one forward
+    // per rank for every ready lane), off otherwise. `off` restores one physical decode row per pass.
+    bool pair_decode_batch = false;
+    bool pair_decode_batch_given = false;
+    // --pair-decode-shape grouped|rotated|auto (rank 0, packed rounds). grouped stays the default: the ids identity of
+    // rotated against grouped rounds is a device check (src/ernie/serve/hip_session.hip, kDecodeRowsInvariant).
+    std::string pair_decode_shape = "grouped";
     bool print_effective_config = false;    // --print-effective-config
     bool help = false;                      // --help
 };
@@ -86,7 +91,7 @@ struct LeaderAssets {
     sv::CohortRetention retention;
     std::function<std::shared_ptr<const sv::CohortTurn>(const sv::GenerationJob&)> turn;
     std::chrono::microseconds arrival_gather{sv::CohortSessionHooks::kArrivalGather};
-    bool greedy_id_only = false;
+    bool greedy_id_only = true;    // greedy requests read the follower's ids, not its score rows (--greedy-id-only 0)
     std::function<void()> abort;   // a failed request leaves the pair link out of step: stop it (optional)
 };
 struct SessionAssets {

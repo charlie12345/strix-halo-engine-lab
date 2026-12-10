@@ -60,9 +60,12 @@ run every request one at a time.
 The model drafter uses slot 0 when it is the only live request. Set
 `STRIX_MTP=0` on both ranks for target-only decoding or pass `--no-mtp`.
 
-Use `--greedy-id-only 1` in the family arguments to try the native ID-only
-wire for greedy HTTP requests. Sampled requests still receive scores. The
-default is `0` pending the device A/B. `--draft-depth N` caps draft proposals
+Greedy HTTP requests use the native ID-only wire by default
+(`--greedy-id-only 1`): rank 1 picks the first maximum of the same score row and
+returns the token id instead of the score row. Sampled requests still receive
+scores. Pass `--greedy-id-only 0` in the family arguments, or set
+`STRIX_ERNIE_GREEDY_ID_ONLY=0`, to restore the score wire. The device A/B of
+the two wires is pending. `--draft-depth N` caps draft proposals
 to 0–7 tokens, with 0 disabling drafting. `--window-costs` supplies measured
 half-window costs to the shared pipeline selector. With no costs, the solver
 uses `--prefill-window`.
@@ -144,11 +147,13 @@ A served receipt (the same chats through `/v1/completions`) is pending.
 
 ## Packed HTTP decode qualification
 
-`strix-serve --model ernie-5.5-flash-preview --asset MODEL_DIR -- --rank R --ctx 8192 --slots 8 --pair-decode-batch on`
-enables packed decode on the pair. Both ranks use the same flag, context and slot count. Prefill uses
+`strix-serve --model ernie-5.5-flash-preview --asset MODEL_DIR -- --rank R --ctx 8192 --slots 8`
+runs packed decode on the pair: `--pair-decode-batch` is on by default for `--world 2` with two or more
+slots. Both ranks use the same flag, context and slot count and agree the plan in the cohort hello. Prefill uses
 the layer pipeline. A plain decode round packs one target row per live request, with each row using
 its own resident KV history. A lone request uses the same forward as the serial path. Use
-`--pair-decode-batch off` (the default) for the incumbent per-lane forward.
+`--pair-decode-batch off` on both ranks for the incumbent per-lane forward. The device identity and
+throughput receipts of the packed default are pending.
 With packed decode, `--pair-decode-shape` on rank 0 sets how a step's rows reach the ranks. `grouped`
 (the default) sends one packed round. `rotated` splits the rows into two cohorts balanced by context
 and issues both before reading either reply. Rank 0 then runs the second cohort's layers while rank 1

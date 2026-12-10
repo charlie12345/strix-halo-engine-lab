@@ -11,6 +11,7 @@
 #include "strix/profile/decline.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -83,6 +84,41 @@ void shell_tests(const std::filesystem::path& root) {
           contains(serial_config, "\"draft\":{\"value\":\"off\",\"origin\":\"cli-opt-out\"}"), "explicit single-slot plan");
     const auto long_context = e::parse_options(std::vector<std::string>{"--ctx", "65536"});
     check(long_context.slots == 1U, "long contexts keep the original per-rank memory bound");
+    // Packed pair rounds are the default wherever they apply: the layer pair with two or more slots. Every other
+    // geometry keeps one row per pass, and `off` restores it on the pair.
+    {
+        const auto parse = [](std::vector<std::string> args) { return e::parse_options(args); };
+        const auto pair_default = parse({});
+        check(pair_default.world == 2U && pair_default.slots == 8U && pair_default.pair_decode_batch &&
+                  !pair_default.pair_decode_batch_given && pair_default.pair_decode_shape == "grouped",
+              "the layer pair packs its decode rounds by default");
+        const auto config = e::effective_config(pair_default).dump();
+        check(contains(config, "\"pair_decode_batch\":true") && contains(config, "\"pair_decode_shape\":\"grouped\"") &&
+                  contains(config, "shared CohortSession over packed pair decode rounds"),
+              "the effective config reports the packed default: " + config);
+        const auto off = parse({"--pair-decode-batch", "off"});
+        check(!off.pair_decode_batch && off.pair_decode_batch_given &&
+                  contains(e::effective_config(off).dump(), "\"pair_decode_batch\":false") &&
+                  contains(e::effective_config(off).dump(), "one physical decode row per pass"),
+              "--pair-decode-batch off restores the per-lane forward");
+        check(!parse({"--slots", "1"}).pair_decode_batch && !parse({"--world", "1"}).pair_decode_batch &&
+                  !parse({"--world", "1", "--slots", "8"}).pair_decode_batch && !parse({"--ctx", "65536"}).pair_decode_batch &&
+                  parse({"--slots", "2"}).pair_decode_batch && parse({"--ctx", "65536", "--slots", "4"}).pair_decode_batch,
+              "one slot, one node and the long-context single slot keep the unpacked route");
+        check(parse({"--pair-decode-shape", "auto"}).pair_decode_shape == "auto" &&
+                  parse({"--pair-decode-shape", "rotated"}).pair_decode_shape == "rotated",
+              "the default packed plan admits the explicit decode shapes");
+        // Greedy requests read ids, not score rows, unless the operator restores the score wire.
+        check(pair_default.pair.greedy_id_only && contains(config, "\"greedy_scores\":\"ids only\"") &&
+                  e::LeaderAssets{}.greedy_id_only,
+              "greedy requests take the ID wire by default: " + config);
+        const auto scores = parse({"--greedy-id-only", "0"});
+        check(!scores.pair.greedy_id_only && contains(e::effective_config(scores).dump(), "\"greedy_scores\":\"full scores\""),
+              "--greedy-id-only 0 restores full greedy score rows");
+        check(!parse({"--profile", "exact", "--greedy-id-only", "0"}).pair.greedy_id_only &&
+                  parse({"--profile", "exact"}).pair.greedy_id_only && parse({"--profile", "exact"}).pair_decode_batch,
+              "EXACT keeps both exact schedules and both off switches");
+    }
     const auto packed = e::parse_options(std::vector<std::string>{
         "--rank", "0", "--slots", "8", "--pair-decode-batch", "on", "--prompt-u32", "prompt.u32"});
     check(packed.pair_decode_batch && packed.slots == 8U && packed.prompt_u32 == "prompt.u32",
@@ -97,7 +133,9 @@ void shell_tests(const std::filesystem::path& root) {
           "the measured cohort rotation is an explicit decode shape");
     for (const auto& args : std::vector<std::vector<std::string>>{{"--world", "1", "--pair-decode-batch", "on"},
                 {"--slots", "1", "--pair-decode-batch", "on"}, {"--pair-decode-batch", "invalid"},
-                {"--pair-decode-shape", "rotated"}, {"--pair-decode-batch", "on", "--pair-decode-shape", "lanes"}}) {
+                {"--slots", "1", "--pair-decode-shape", "rotated"}, {"--world", "1", "--pair-decode-shape", "auto"},
+                {"--pair-decode-batch", "off", "--pair-decode-shape", "rotated"},
+                {"--pair-decode-batch", "on", "--pair-decode-shape", "lanes"}}) {
         bool refused = false;
         try { (void)e::parse_options(args); } catch (const std::invalid_argument&) { refused = true; }
         check(refused, "reject incompatible packed pair geometry");

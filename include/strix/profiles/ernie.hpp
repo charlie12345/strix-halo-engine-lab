@@ -47,8 +47,9 @@ inline constexpr profile::Lever kProfileRows[] = {
      .source = "Shared lane verify budget; 0 disables drafts",
      .identity = {{{"7", "ernie-draft-depth-v1"}, {"0", "ernie-draft-off-v1"}}}},
     {.name = "greedy_id_only", .env = "STRIX_ERNIE_GREEDY_ID_ONLY", .option = "--greedy-id-only",
-     .value = {}, .builtin = "0", .kind = profile::Kind::exact, .target = "", .off = "0",
-     .source = "Serve uses the native pair ID path for greedy requests; device A/B pending",
+     .value = {}, .builtin = "1", .kind = profile::Kind::exact, .target = "", .off = "0",
+     .source = "Serve uses the native pair ID path for greedy requests (the follower picks the first maximum of the "
+               "same score row); 0 restores the score wire. Device A/B pending",
      .identity = {{{"0", "ernie-pair-score-wire-v1"}, {"1", "ernie-pair-id-wire-v1"}}},
      .env_flag_match = EnvFlagMatch::exact},
 };

@@ -126,7 +126,7 @@ struct Settings {
     bool decoded_tile = false;
     bool prompt_e4m3_f16 = false;
     bool expert_grouping = true;
-    bool greedy_id_only = false;
+    bool greedy_id_only = true;
     bool window_given = false;
     std::string expert_pack;
     PrefillIu4 prefill_iu4;                  // STRIX_MOE_EXPERT_GEMM=w4a4 (fast/turbo): routed layers on the grouped W4A4 prefill, by the a4 policy

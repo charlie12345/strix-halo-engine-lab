@@ -357,7 +357,7 @@ executable's `--help` for the values it accepts.
 | `--pair-timing` | H3 Image prints accumulated GPU exposure per step. |
 | `--pair-port N` | Qwen3.8 dense and Hy4 TCP pair link port. It is separate from the HTTP listener port. |
 | `--pair-mbps N` | `strix-qwen-chain-plan` pair payload rate for the planner, in MB/s. |
-| `--pair-decode-batch on\|off` | ERNIE packs ready decode slots into one forward per rank. Match both ranks. |
+| `--pair-decode-batch on\|off` | ERNIE packs ready decode slots into one forward per rank. On by default for `--world 2` with two or more slots; `off` restores one row per pass. Match both ranks. |
 | `--pair-decode-shape auto\|grouped\|rotated` | ERNIE pair decode arrangement. See the [ERNIE pair guide](../../models/ernie-5.5-flash-preview/device-pair.md). |
 | `--pair-model FILE` | Hy4 rank model description used by the placement binding. |
 | `--pair-expected` | Hy4 rank, added by `strix` for a native pair launch: the rank refuses to run alone. |

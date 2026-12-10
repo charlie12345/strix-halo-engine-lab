@@ -1537,9 +1537,29 @@ void options() {
           pr::draft_mode(parse({"--no-mtp"}), nullptr) == "off" && pr::draft_mode(d, nullptr) == "auto",
           "CLI and serve share the draft stop switch before loading");
     check(d.window == pr::kDefaultWindow, "default prompt window");
-    check(d.product.profile == strix::profile::Name::fast && !d.decoded_tile && !d.greedy_id_only &&
+    check(d.product.profile == strix::profile::Name::fast && !d.decoded_tile && d.greedy_id_only &&
           d.draft_depth == pr::kVerifyRows - 1U, "FAST defaults");
     check(parse({"--profile", "exact"}).product.profile == strix::profile::Name::standard, "explicit EXACT");
+    // The ID wire is an exact schedule (the follower picks the first maximum of the same score row): on in every tier,
+    // with the option and the environment as its off switches.
+    check(pr::Settings{}.greedy_id_only && parse({"--profile", "exact"}).greedy_id_only &&
+          parse({"--profile", "turbo"}).greedy_id_only, "greedy requests take the ID wire in EXACT, FAST and TURBO");
+    for (const char* tier : {"exact", "fast", "turbo"})
+        check(!parse({"--profile", tier, "--greedy-id-only", "0"}).greedy_id_only &&
+              parse({"--profile", tier, "--greedy-id-only", "0"}).product.find("greedy_id_only")->status ==
+                  strix::profile::Status::off, "--greedy-id-only 0 restores the score wire");
+    {
+        const auto env = [](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_ERNIE_GREEDY_ID_ONLY" ? "0" : nullptr;
+        };
+        std::vector<std::string> args{"--profile", "fast"};
+        pr::Settings from_env;
+        pr::resolve_profile(args, from_env, env);
+        check(!from_env.greedy_id_only, "STRIX_ERNIE_GREEDY_ID_ONLY=0 restores the score wire");
+        std::vector<std::string> cli{"--profile", "fast", "--greedy-id-only", "1"};
+        pr::resolve_profile(cli, from_env, env);
+        check(from_env.greedy_id_only, "the option overrides the environment");
+    }
     const auto fast = parse({"--profile=fast"});
     check(!fast.decoded_tile && fast.product.find("decoded_tile")->status == strix::profile::Status::pending,
           "FAST leaves an unqualified candidate off");

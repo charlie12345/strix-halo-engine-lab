@@ -181,6 +181,7 @@ Options parse_options(std::span<const std::string> arguments) {
             const auto& mode = value();
             if (mode != "on" && mode != "off") throw std::invalid_argument(a + " needs on or off");
             o.pair_decode_batch = mode == "on";
+            o.pair_decode_batch_given = true;
         } else if (a == "--pair-decode-shape") {
             const auto& mode = value();
             if (mode != "grouped" && mode != "rotated" && mode != "auto")
@@ -228,6 +229,9 @@ Options parse_options(std::span<const std::string> arguments) {
     if (!o.slots_given && o.pair.context > pair::kContextLimit) o.slots = 1U;
     if (o.mixed_rounds.requested && (o.slots < 2U || o.pair.draft_depth == 0U || pair::draft_mode(o.pair) == "off"))
         o.lane_speculation = false;
+    // Packed pair rounds are the default wherever they apply (the layer pair with two or more slots); both ranks
+    // resolve the same plan from the same options and agree it in the cohort hello (pair::agree_cohort).
+    if (!o.pair_decode_batch_given) o.pair_decode_batch = o.world == 2U && o.slots >= 2U;
     if (o.pair_decode_batch && (o.world != 2U || o.slots < 2U))
         throw std::invalid_argument("--pair-decode-batch on needs --world 2 and at least two slots");
     if (o.pair_decode_shape != "grouped" && !o.pair_decode_batch)
@@ -414,7 +418,8 @@ const char* usage() {
            "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
            "  --slots N                 resident pair lanes (1..8, auto: 8 through 16K context, else 1); match both ranks\n"
            "  STRIX_ERNIE_LANE_SPEC=1   up to 32 slots with grouped verification on one node or both ranks\n"
-           "  --pair-decode-batch on|off  pack decode rows into one forward per rank, match both ranks (default off)\n"
+           "  --pair-decode-batch on|off  pack decode rows into one forward per rank, match both ranks (default on\n"
+           "                            with --world 2 and two or more slots; off = one row per pass)\n"
            "  --pair-decode-shape grouped|rotated|auto  rank 0 with packed rounds: one round (default), two cohorts\n"
            "                            per step, or chosen from measured stage times\n"
            "  --profile exact|fast|turbo fast is the default\n"
@@ -422,7 +427,7 @@ const char* usage() {
            "  --prefill-window ROWS     fixed width fallback, 2048 by default\n"
            "  --draft MODE              auto (default), lookup, dspark or off; greedy requests only (also --no-mtp or STRIX_MTP=0)\n"
            "  --draft-depth N           maximum draft tokens (0 disables drafting; default 7)\n"
-           "  --greedy-id-only 0|1      send IDs alone for greedy requests (default 0)\n"
+           "  --greedy-id-only 0|1      send IDs alone for greedy requests (default 1; 0 = full score rows)\n"
            "  --decoded-tile 0|1        candidate shared kernels under FAST/TURBO (default 0)\n"
            "  --expert-grouping 0|1    group MXFP4 experts when the decoded tile is eligible (default 1)\n"
            "  --expert-pack FILE        checked SP2 sidecar under TURBO\n"

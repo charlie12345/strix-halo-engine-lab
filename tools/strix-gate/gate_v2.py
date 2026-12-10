@@ -438,8 +438,13 @@ def null_control_applied(receipt):
     return control.get("nudged", 0) > 0 or (control.get("order") and control.get("applications", 0) > 0)
 
 
-def check_replay(ref_receipt, arm_receipt, ref_file, what, null=False):
-    """R1 bookkeeping: each arm replayed every route and the null exercised its declared control."""
+def check_replay(ref_receipt, arm_receipt, ref_file, what, null=False, max_tail_rows=0, allow_rechunk=True):
+    """R1 bookkeeping: each arm replayed every route and the null exercised its declared control.
+
+    Row-sequence replay (the arm splits the reference's token rows into other calls) is reported as rechunked_calls and
+    refused when allow_rechunk is false. A trimmed final layer leaves arm rows on their own routes
+    (tail_unreferenced_rows) and skips reference rows (tail_dropped_rows); "rows" counts the dropped rows as consumed,
+    so their sum is bounded by max_tail_rows (default 0: the caller declares the trimmed tail it expects)."""
     out = ref_receipt.get("out")
     if not out or "in" in ref_receipt or "null" in ref_receipt:
         raise GateError(f"{what}: the reference must record its routes free-running (out only)")
@@ -450,12 +455,23 @@ def check_replay(ref_receipt, arm_receipt, ref_file, what, null=False):
         raise GateError(f"{what}: replayed {rin['path']}, not the reference file {ref_file}")
     if not rin["complete"] or rin["consumed"] != out["records"] or rin["records"] != out["records"]:
         raise GateError(f"{what}: replay consumed {rin['consumed']} of {rin['records']} records, the reference wrote {out['records']}")
-    # A replay may split the reference's token rows into other calls (row-sequence replay); every row is still replayed.
     if rin.get("rows") != out.get("rows"):
         raise GateError(f"{what}: replay applied {rin.get('rows')} rows, the reference recorded {out.get('rows')}")
+    counters = {k: rin.get(k, 0) for k in ("rechunked_calls", "tail_unreferenced_rows", "tail_dropped_rows")}
+    if any(type(v) is not int or v < 0 for v in counters.values()):
+        raise GateError(f"{what}: malformed row-sequence replay counters {counters}")
+    tail_rows = counters["tail_unreferenced_rows"] + counters["tail_dropped_rows"]
+    if counters["rechunked_calls"] and not allow_rechunk:
+        raise GateError(f"{what}: {counters['rechunked_calls']} calls replayed by row sequence; this path replays call for call")
+    if tail_rows and not counters["rechunked_calls"]:
+        raise GateError(f"{what}: tail rows without row-sequence replay in the route receipt")
+    if counters["tail_dropped_rows"] > rin["rows"] or tail_rows > max_tail_rows:
+        raise GateError(f"{what}: trimmed-tail replay left {counters['tail_unreferenced_rows']} arm rows on their own routes and "
+                        f"dropped {counters['tail_dropped_rows']} reference rows; the declared bound is {max_tail_rows} "
+                        f"(--replay-tail-rows)")
     if null and not null_control_applied(arm_receipt):
         raise GateError(f"{what}: no applied null control in the route receipt")
-    return {"records": rin["consumed"], "rows": rin["rows"], "local_flips": arm_receipt.get("local_flips"),
+    return {"records": rin["consumed"], "rows": rin["rows"], **counters, "local_flips": arm_receipt.get("local_flips"),
             "null": arm_receipt.get("null")}
 
 
@@ -1286,7 +1302,8 @@ def _r4_case_routes(a, out, case, plan, slot, pinned, intake, artifacts, seen):
                 any(type(source[k]) is not int for k in ("consumed", "records", "rows")) or
                 source["rows"] != ref_log["out"]["rows"] or "out" in log):
             raise GateError(f"{case}.{arm}: R4 incomplete replay route coverage")
-        replay[arm] = check_replay(ref_log, log, route(a.ref), f"{case}.{arm}", null=arm in controls)
+        # R4 preregisters the call sequence and row counts: no row-sequence replay, no trimmed tail.
+        replay[arm] = check_replay(ref_log, log, route(a.ref), f"{case}.{arm}", null=arm in controls, allow_rechunk=False)
     flips = {}
     for role, arm in (("cand", a.cand_free), ("null", a.null_free)):
         calls = _r4_route_file(route(arm), artifacts[arm]["routes_sha256"], policy, slot)
@@ -1986,8 +2003,11 @@ def qual(a):
                 raise GateError(f"{case}: replayed and free-running qualification arms must be distinct")
             if not intake:
                 ref_r = route_receipt(err(a.ref), f"{case}.{a.ref}")
-                replay[case] = {"cand": check_replay(ref_r, route_receipt(err(a.cand), f"{case}.{a.cand}"), ref_route, f"{case}.{a.cand}"),
-                                "null": [check_replay(ref_r, route_receipt(err(n), f"{case}.{n}"), ref_route, f"{case}.{n}", null=True)
+                tail = getattr(a, "replay_tail_rows", 0)
+                replay[case] = {"cand": check_replay(ref_r, route_receipt(err(a.cand), f"{case}.{a.cand}"), ref_route,
+                                                     f"{case}.{a.cand}", max_tail_rows=tail),
+                                "null": [check_replay(ref_r, route_receipt(err(n), f"{case}.{n}"), ref_route, f"{case}.{n}",
+                                                      null=True, max_tail_rows=tail)
                                          for n in a.null]}
                 w["replay"] = replay[case]
                 null_flips = [route_flips(ref_route, route(n), opener) for n in a.null_free_all]
@@ -2579,6 +2599,9 @@ def main(argv=None):
     q.add_argument("--null-control-witness", metavar="JSON", help="bind captured nulls to the exact baseline and an applied order control")
     q.add_argument("--cand-free")
     q.add_argument("--null-free", action="append", help="free-running null arm (repeat: several seeds, averaged)")
+    q.add_argument("--replay-tail-rows", type=int, default=0,
+                   help="most rows per replay arm that a trimmed final layer may leave unreplayed (arm rows on their own "
+                        "routes + dropped reference rows; plain route-file path); default 0 refuses any")
     q.add_argument("--cases", nargs="*")
     q.add_argument("--format", default="steps", choices=["steps", "spool", "spool-tail", "head"])
     q.add_argument("--manifest", help="NAME TOKENS IDS_PATH [ARMS] rows (needed by head, spool-tail and --trace-diag)")

@@ -7,7 +7,14 @@
 //   STRIX_MOE_ROUTES_OUT=FILE   record free-running ids and weights after any null nudge; with replay, record the
 //                               arm's own ids and weights before replay for diagnostics
 //   STRIX_MOE_ROUTES_IN=FILE    replay: overwrite ids and weights with the recorded ones, call by call; the layer,
-//                               row count and top-k of every call must match the record (else std::runtime_error)
+//                               row count and top-k of every call must match the record (else std::runtime_error).
+//                               One exception, row-sequence replay: when a call has the record's layer and top-k but
+//                               another row count (the arm splits the same token rows into other calls), every
+//                               layer replays its own row stream in order from there on and the receipt gains
+//                               "rechunked_calls". Only the reference's FINAL layer (greatest layer index) may then be
+//                               a trimmed prompt tail, aligned on the end of the arm's first call of that layer; the
+//                               receipt counts "tail_unreferenced_rows" (arm rows left on their own routes) and
+//                               "tail_dropped_rows" (reference rows not replayed). The gate bounds all three.
 //   STRIX_MOE_ROUTE_NULL=L:SEED one-ulp null control: every selected weight of layer L moves by one FP32 ulp, up or
 //                               down by a seeded hash (applied after replay)
 //   STRIX_MOE_ROUTE_STATS=1     statistics only (never changes ids or weights): per layer the calls, rows, assignments,
@@ -290,9 +297,10 @@ public:
                     in_.read(reinterpret_cast<char*>(replay_weights_.data()), static_cast<std::streamsize>(n * sizeof(float)));
                     if (!in_) throw std::runtime_error("route replay: truncated record " + std::to_string(in_consumed_));
                     ++in_consumed_;
-                } else if (r.top_k == top_k) {
+                } else if (r.layer == layer && r.top_k == top_k) {
                     // The arm splits the same token rows into other calls (another prompt tile or packet): from here on
-                    // every layer replays its own row stream in order.
+                    // every layer replays its own row stream in order. A call of another layer than the record's is
+                    // a different call order, not a split: it refuses below.
                     enter_rechunk();
                     buffer_record(r);
                     reference_rows = take_rows(layer, rows, top_k, ids, weights);
@@ -498,8 +506,10 @@ private:
         if (q.first_rows == 0) q.first_rows = r.rows;
         ++in_consumed_;
     }
-    // Entering row-sequence replay: a layer with fewer reference rows than the others is trimmed (it routes only the
-    // prompt tail the logits read); if the arm has not called it yet, its first call is aligned on the tail's END.
+    // Entering row-sequence replay: the reference's final layer (greatest layer index) is trimmed when it has fewer
+    // reference rows than the busiest layer (it routes only the prompt tail the logits read); if the arm has not
+    // called it yet, its first call is aligned on the tail's END. No other layer qualifies: a skipped layer, a layer
+    // visited twice or a draft head with fewer rows keeps the strict row stream and refuses when the rows run out.
     void enter_rechunk() {
         std::map<std::uint32_t, std::uint64_t> total, before;
         std::uint64_t index = 0;
@@ -509,8 +519,11 @@ private:
         }));
         std::uint64_t most = 0;
         for (const auto& entry : total) most = std::max(most, entry.second);
-        for (const auto& entry : total)
-            if (entry.second < most && before.find(entry.first) == before.end()) pending_[entry.first].tail = true;
+        if (!total.empty()) {
+            const auto& final_layer = *total.rbegin();
+            if (final_layer.second < most && before.find(final_layer.first) == before.end())
+                pending_[final_layer.first].tail = true;
+        }
         rechunk_ = true;
     }
     // The next `rows` rows of `layer`'s stream into replay_ids_ / replay_weights_, reading records ahead as needed. The

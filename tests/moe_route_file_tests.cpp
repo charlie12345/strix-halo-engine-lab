@@ -215,6 +215,56 @@ int main() {
             static_cast<void>(tap.on_call(1, 2, 2, b.data(), wb.data()));
             check(throws([&] { tap.on_call(1, 2, 2, b.data(), wb.data()); }), "an untrimmed arm on a trimmed reference refuses");
         }
+        {   // a call of another layer than the record's is another call order, not a split: it refuses
+            RouteTap tap(c);
+            std::vector<std::uint32_t> b(4U);
+            std::vector<float> wb(4U);
+            check(throws([&] { tap.on_call(1, 2, 2, b.data(), wb.data()); }),
+                  "a layer mismatch with the record's top-k refuses instead of entering row-sequence replay");
+        }
+        // Uneven chunks on both sides with a trimmed final layer: reference prompt 0-4 as 3 + 2 rows, tail positions 3-4.
+        write_ref({{0, 0, 3}, {0, 3, 2}, {1, 3, 2}, {0, 5, 1}, {1, 5, 1}});
+        {   // the arm splits the prompt 2 + 3 and routes a 4-row tail of layer 1 (positions 1-4)
+            RouteTap tap(c);
+            std::vector<std::uint32_t> a0(4U), a1(6U), t(8U, 55U), d0(2U), d1(2U);
+            std::vector<float> wa0(4U), wa1(6U), wt(8U, 0.25F), wd0(2U), wd1(2U);
+            static_cast<void>(tap.on_call(0, 2, 2, a0.data(), wa0.data()));
+            static_cast<void>(tap.on_call(0, 3, 2, a1.data(), wa1.data()));
+            static_cast<void>(tap.on_call(1, 4, 2, t.data(), wt.data()));
+            static_cast<void>(tap.on_call(0, 1, 2, d0.data(), wd0.data()));
+            static_cast<void>(tap.on_call(1, 1, 2, d1.data(), wd1.data()));
+            const auto r = tap.receipt();
+            check(a0 == ids_at(0, 0, 2) && a1 == ids_at(0, 2, 3) &&
+                      t == std::vector<std::uint32_t>({55, 55, 55, 55, 103, 7, 104, 7}) && d1 == ids_at(1, 5, 1) &&
+                      r.find("\"complete\":true") != std::string::npos && r.find("\"rows\":9") != std::string::npos &&
+                      r.find("\"tail_unreferenced_rows\":2") != std::string::npos &&
+                      r.find("\"tail_dropped_rows\":0") != std::string::npos,
+                  "uneven split with a trimmed final layer: the tail aligns on the end and every reference row replays");
+        }
+        // Only the FINAL layer may be a trimmed tail. Layer 1 has fewer reference rows than layers 0 and 2 here (a
+        // skipped or partly visited middle layer): it keeps the strict row stream.
+        write_ref({{0, 0, 2}, {0, 2, 2}, {1, 3, 1}, {2, 0, 2}, {2, 2, 2}});
+        {   // an arm that asks the short middle layer for exactly its reference rows replays them
+            RouteTap tap(c);
+            std::vector<std::uint32_t> a(8U), m(2U, 55U), z(8U);
+            std::vector<float> wa(8U), wm(2U), wz(8U);
+            static_cast<void>(tap.on_call(0, 4, 2, a.data(), wa.data()));
+            static_cast<void>(tap.on_call(1, 1, 2, m.data(), wm.data()));
+            static_cast<void>(tap.on_call(2, 4, 2, z.data(), wz.data()));
+            const auto r = tap.receipt();
+            check(m == ids_at(1, 3, 1) && z == ids_at(2, 0, 4) && r.find("\"complete\":true") != std::string::npos &&
+                      r.find("\"tail_unreferenced_rows\":0") != std::string::npos &&
+                      r.find("\"tail_dropped_rows\":0") != std::string::npos,
+                  "a short middle layer replays its row stream with no tail alignment");
+        }
+        {   // an arm that routes more rows of the short middle layer is refused, not tail-aligned in silence
+            RouteTap tap(c);
+            std::vector<std::uint32_t> a(8U), m(6U, 55U);
+            std::vector<float> wa(8U), wm(6U);
+            static_cast<void>(tap.on_call(0, 4, 2, a.data(), wa.data()));
+            check(throws([&] { tap.on_call(1, 3, 2, m.data(), wm.data()); }),
+                  "a middle layer with fewer reference rows is not a trimmed tail: extra arm rows refuse");
+        }
         std::remove(ref_path.c_str());
     }
     // The exact path stays per call: its receipt has no row-sequence field.

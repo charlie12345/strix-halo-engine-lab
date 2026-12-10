@@ -557,7 +557,24 @@ class Statistics(unittest.TestCase):
         got = v2.check_replay(ref, arm, "c.REF.rte", "c.FAST")
         self.assertEqual((got["records"], got["local_flips"]["ids"]), (96, 120))
         # Row-sequence replay (another prompt split) passes with every row; a short row count refuses.
-        v2.check_replay(ref, dict(arm, **{"in": dict(arm["in"], rechunked_calls=80)}), "c.REF.rte", "c.FAST")
+        rechunked = dict(arm, **{"in": dict(arm["in"], rechunked_calls=80, tail_unreferenced_rows=0, tail_dropped_rows=0)})
+        got = v2.check_replay(ref, rechunked, "c.REF.rte", "c.FAST")
+        self.assertEqual((got["rechunked_calls"], got["tail_unreferenced_rows"], got["tail_dropped_rows"]), (80, 0, 0))
+        self.assertEqual(v2.check_replay(ref, arm, "c.REF.rte", "c.FAST")["rechunked_calls"], 0)
+        with self.assertRaisesRegex(v2.GateError, "call for call"):   # a path that preregisters its calls
+            v2.check_replay(ref, rechunked, "c.REF.rte", "c.FAST", allow_rechunk=False)
+        # A trimmed tail is refused unless the caller declares its bound; the counters come back in the report.
+        tailed = dict(arm, **{"in": dict(arm["in"], rechunked_calls=80, tail_unreferenced_rows=2, tail_dropped_rows=1)})
+        with self.assertRaisesRegex(v2.GateError, "replay-tail-rows"):
+            v2.check_replay(ref, tailed, "c.REF.rte", "c.FAST")
+        with self.assertRaisesRegex(v2.GateError, "replay-tail-rows"):
+            v2.check_replay(ref, tailed, "c.REF.rte", "c.FAST", max_tail_rows=2)
+        got = v2.check_replay(ref, tailed, "c.REF.rte", "c.FAST", max_tail_rows=3)
+        self.assertEqual((got["tail_unreferenced_rows"], got["tail_dropped_rows"]), (2, 1))
+        for bad in ({"tail_dropped_rows": 1}, {"rechunked_calls": -1}, {"rechunked_calls": 1.5},
+                    {"rechunked_calls": 1, "tail_dropped_rows": 9001}):
+            with self.assertRaises(v2.GateError):
+                v2.check_replay(ref, dict(arm, **{"in": dict(arm["in"], **bad)}), "c.REF.rte", "c.FAST", max_tail_rows=10000)
         with self.assertRaises(v2.GateError):
             v2.check_replay(ref, dict(arm, **{"in": dict(arm["in"], rows=8999)}), "c.REF.rte", "c.FAST")
         with self.assertRaises(v2.GateError):   # a null that never moved a weight is not a null

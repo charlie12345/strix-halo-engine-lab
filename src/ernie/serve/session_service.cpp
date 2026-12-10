@@ -187,6 +187,13 @@ Options parse_options(std::span<const std::string> arguments) {
             if (mode != "grouped" && mode != "rotated" && mode != "auto")
                 throw std::invalid_argument(a + " needs grouped, rotated or auto");
             o.pair_decode_shape = mode;
+        } else if (a == "--pair-layout") {
+            const auto& mode = value();
+            if (mode != "layer-cut" && mode != "tensor" && mode != "auto")
+                throw std::invalid_argument(a + " needs layer-cut, tensor or auto");
+            o.pair_layout = mode;
+        } else if (a == "--tp" || a == "--layer-cut") {
+            o.pair_layout = a == "--tp" ? "tensor" : "layer-cut";
         } else if (a == "--session-prompt" || a == "--session-suffix" || a == "--session-save" ||
                    a == "--session-load" || a == "--session-output" || a == "--session-control-output") {
             if (!o.session_cli) o.session_cli.emplace();
@@ -226,7 +233,7 @@ Options parse_options(std::span<const std::string> arguments) {
         else if (a == "--help" || a == "-h") o.help = true;
         else throw std::invalid_argument("unknown ernie option: " + a + " (see --help)");
     }
-    if (!o.slots_given && o.pair.context > pair::kContextLimit) o.slots = 1U;
+    if (!o.slots_given && (o.pair.context > pair::kContextLimit || (o.pair_layout == "tensor" && o.world == 2U))) o.slots = 1U;
     if (o.mixed_rounds.requested && (o.slots < 2U || o.pair.draft_depth == 0U || pair::draft_mode(o.pair) == "off"))
         o.lane_speculation = false;
     // Packed pair rounds are the default wherever they apply (the layer pair with two or more slots); both ranks
@@ -243,6 +250,13 @@ Options parse_options(std::span<const std::string> arguments) {
     if (o.world != 1U && (o.session_cache_mb != 0U || o.session_cli))
         throw std::invalid_argument("--session-cache-mb and the session CLI need --world 1");
     pair::resolve_prefill_iu4(o.pair);
+    // The served layout. An explicit tensor request that the launch cannot serve is an error; auto keeps the layer pair.
+    {
+        const char* const refusal = tensor_pair_refusal(o);
+        if (o.pair_layout == "tensor" && refusal != nullptr)
+            throw std::invalid_argument(std::string("--pair-layout tensor ") + refusal);
+        o.tensor_pair = o.pair_layout != "layer-cut" && refusal == nullptr;
+    }
     // One node with resident reuse or named sessions keeps exact KV rows: a prefill tile a tier column admitted as
     // provisional is declined there by name (an explicit tile request keeps its incumbent effect: reuse is reported off).
     if (o.world == 1U && (o.prefix_reuse || o.session_cache_mb != 0U || o.session_cli))
@@ -262,6 +276,17 @@ Options parse_options(std::span<const std::string> arguments) {
     namespace kvf = session::kv_forms;
     o.kv = kvf::resolve(kvf::Engine::ernie, kvf::Backend::hip, o.pair.product.profile, kv_request);
     return o;
+}
+
+const char* tensor_pair_refusal(const Options& o) {
+    if (o.world != 2U) return "needs --world 2";
+    if (o.slots != 1U) return "serves one lane (--slots 1)";
+    if (o.lane_speculation) return "does not run grouped lane speculation";
+    if (!o.pair.expert_pack.empty()) return "does not read an expert pack";
+    if (o.pair.prefill_iu4.any()) return "does not run the integer prefill tiles";
+    if (o.pair.decoded_tile) return "runs the checkpoint-order rows (no --decoded-tile)";
+    if (o.pair.window_given || !o.pair.window_costs.empty()) return "has no layer pipeline windows";
+    return nullptr;
 }
 
 std::string tokenizer_path(const Options& options) {
@@ -325,6 +350,8 @@ sv::Json effective_config(const Options& options) {
     values.set("http_slots", entry(sv::Json(std::uint64_t{options.slots}), options.slots_given ? "cli" : "builtin"));
     values.set("pair_decode_batch", sv::Json(options.pair_decode_batch));
     values.set("pair_decode_shape", sv::Json(options.pair_decode_shape));
+    values.set("pair_layout", entry(sv::Json(std::string(options.world == 1U ? "one-node" : options.tensor_pair ? "tensor" : "layer-cut")),
+                                    options.pair_layout == "layer-cut" ? "builtin" : options.pair_layout == "auto" ? "auto" : "cli"));
     values.set("max_tokens", entry(sv::Json(std::uint64_t{options.max_tokens}), options.max_tokens_given ? "cli" : "builtin"));
     values.set("tokenizer", entry(sv::Json(tokenizer_path(options)), options.tokenizer.empty() ? "model dir" : "cli"));
 
@@ -432,6 +459,9 @@ const char* usage() {
            "                            with --world 2 and two or more slots; off = one row per pass)\n"
            "  --pair-decode-shape grouped|rotated|auto  rank 0 with packed rounds: one round (default), two cohorts\n"
            "                            per step, or chosen from measured stage times\n"
+           "  --pair-layout layer-cut|tensor|auto  --world 2: the 22/21 layer pair (default), or both ranks on all\n"
+           "                            layers of one lane (tensor: --slots 1, match both ranks; --tp / --layer-cut\n"
+           "                            are accepted). auto = tensor with one lane and TP-compatible options\n"
            "  --profile exact|fast|turbo fast is the default\n"
            "  --kv native|bf16         use the native BF16 KV cache\n"
            "  --prefill-window ROWS     fixed width fallback, 2048 by default\n"

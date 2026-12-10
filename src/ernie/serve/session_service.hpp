@@ -54,6 +54,13 @@ struct Options {
     // --pair-decode-shape grouped|rotated|auto (rank 0, packed rounds). grouped stays the default: the ids identity of
     // rotated against grouped rounds is a device check (src/ernie/serve/hip_session.hip, kDecodeRowsInvariant).
     std::string pair_decode_shape = "grouped";
+    // --pair-layout layer-cut|tensor|auto (--world 2; --layer-cut and --tp are the native rank's spellings). layer-cut:
+    // the 22 / 21 pair with resident lanes. tensor: both ranks run all layers of one lane, every HTTP request as the
+    // native tensor-parallel request (--slots 1; match both ranks). auto: tensor when the launch has one lane and
+    // only TP-compatible options, else layer-cut. layer-cut stays the default until the served two-rank identity
+    // receipt of the tensor route exists.
+    std::string pair_layout = "layer-cut";
+    bool tensor_pair = false;               // resolved: this launch serves the tensor-parallel pair
     bool print_effective_config = false;    // --print-effective-config
     bool help = false;                      // --help
 };
@@ -61,6 +68,8 @@ struct Options {
 // The family argument parser (argument 0 is NOT a program name). Throws std::invalid_argument on an unknown option,
 // a missing value or a malformed number.
 [[nodiscard]] Options parse_options(std::span<const std::string> args);
+// Why this launch cannot serve the tensor-parallel pair (nullptr: it can). Both ranks evaluate it on the same options.
+[[nodiscard]] const char* tensor_pair_refusal(const Options&);
 // The tokenizer file the leader loads.
 [[nodiscard]] std::string tokenizer_path(const Options&);
 // The effective values, each with its origin, plus the context limits (labelled) and the levers where serving differs.

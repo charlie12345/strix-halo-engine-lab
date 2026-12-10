@@ -170,6 +170,50 @@ void shell_tests(const std::filesystem::path& root) {
         try { (void)parse({"--profile", "exact", "--index-bf16", "1"}); } catch (const std::invalid_argument&) { refused = true; }
         check(refused, "EXACT refuses the BF16 index scores");
     }
+    // The served pair layout: the layer pair is the default; tensor is one lane on both ranks, by option.
+    {
+        const auto parse = [](std::vector<std::string> args) { return e::parse_options(args); };
+        const auto layout = [](const e::Options& o) {
+            const auto config = e::effective_config(o).dump();
+            return contains(config, "\"pair_layout\":{\"value\":\"tensor\"") ? std::string("tensor")
+                 : contains(config, "\"pair_layout\":{\"value\":\"layer-cut\"") ? std::string("layer-cut")
+                 : contains(config, "\"pair_layout\":{\"value\":\"one-node\"") ? std::string("one-node") : config;
+        };
+        const auto served = parse({});
+        check(!served.tensor_pair && served.pair_layout == "layer-cut" && served.slots == e::kCohortSlots &&
+                  layout(served) == "layer-cut" && std::string_view(e::tensor_pair_refusal(served)) == "serves one lane (--slots 1)",
+              "the served default is the layer pair with its resident lanes: " + layout(served));
+        for (const auto& args : {std::vector<std::string>{"--pair-layout", "tensor"}, std::vector<std::string>{"--tp"},
+                                 std::vector<std::string>{"--pair-layout", "tensor", "--slots", "1", "--rank", "1"},
+                                 std::vector<std::string>{"--tp", "--profile", "exact"},
+                                 std::vector<std::string>{"--tp", "--prompt-e4m3-f16", "1"}}) {
+            const auto tp = parse(args);
+            check(tp.tensor_pair && tp.slots == 1U && !tp.pair_decode_batch && !tp.lane_speculation &&
+                      layout(tp) == "tensor" && e::tensor_pair_refusal(tp) == nullptr && !e::prefix_cache_status(tp).active,
+                  "--pair-layout tensor serves one lane on both ranks: " + layout(tp));
+        }
+        check(!parse({"--tp", "--layer-cut"}).tensor_pair && parse({"--layer-cut", "--tp"}).tensor_pair,
+              "the native rank's spellings are accepted; the last one wins");
+        const auto one_lane = parse({"--pair-layout", "auto", "--slots", "1"});
+        const auto lanes = parse({"--pair-layout", "auto"});
+        const auto windows = parse({"--pair-layout", "auto", "--slots", "1", "--prefill-window", "1024"});
+        const auto tiles = parse({"--pair-layout", "auto", "--slots", "1", "--decoded-tile", "1"});
+        check(one_lane.tensor_pair && layout(one_lane) == "tensor" && !lanes.tensor_pair && lanes.slots == e::kCohortSlots &&
+                  layout(lanes) == "layer-cut" && !windows.tensor_pair && !tiles.tensor_pair && tiles.pair.decoded_tile,
+              "auto takes the tensor pair with one lane and TP-compatible options, and keeps the lanes otherwise");
+        check(!parse({"--pair-layout", "auto", "--world", "1"}).tensor_pair &&
+                  layout(parse({"--pair-layout", "auto", "--world", "1"})) == "one-node", "one node has no pair layout");
+        for (const auto& args : {std::vector<std::string>{"--tp", "--slots", "2"}, std::vector<std::string>{"--tp", "--world", "1"},
+                                 std::vector<std::string>{"--tp", "--decoded-tile", "1"},
+                                 std::vector<std::string>{"--tp", "--prefill-window", "1024"},
+                                 std::vector<std::string>{"--tp", "--pair-decode-batch", "on"},
+                                 std::vector<std::string>{"--pair-layout", "rows"}, std::vector<std::string>{"--pair-layout"}}) {
+            bool refused = false;
+            try { (void)parse(args); } catch (const std::invalid_argument&) { refused = true; }
+            check(refused, "a tensor launch the pair cannot serve is refused: " + args.back());
+        }
+        check(contains(e::usage(), "--pair-layout layer-cut|tensor|auto"), "the usage names the layout option");
+    }
     const auto packed = e::parse_options(std::vector<std::string>{
         "--rank", "0", "--slots", "8", "--pair-decode-batch", "on", "--prompt-u32", "prompt.u32"});
     check(packed.pair_decode_batch && packed.slots == 8U && packed.prompt_u32 == "prompt.u32",

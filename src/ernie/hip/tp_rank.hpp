@@ -13,6 +13,8 @@
 // EXACT: every joined value is a row of the one-rank launch and every reduction reads the joined rows in the one-rank
 // order, so both ranks hold the one-rank streams bit for bit and pick the same ids as the layer-cut pair.
 #include "ernie/hip/rank_device.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/ernie/tp_prefill_plan.hpp"
 #include "strix/pair/expert_residency.hpp"
 #include "strix/pair/gather_fn.hpp"
 #include "xport/tp_rows_join_hip.hpp"
@@ -59,14 +61,28 @@ inline void set_tp_windows(Weights& w, unsigned rank, bool head_split) {
 class TpRank {
 public:
     static constexpr unsigned kRows = FfnTp::kRows;          // decode / verify capacity (unchanged)
-    static constexpr unsigned kPrefillRows = 128U;           // exact expert sweep's established prompt tile regime
-    static constexpr unsigned kWideMinRows = 64U;            // keep short prompts on the small-step schedule
+    // Widest prompt step of the wide prefill (default; pair::tp_prefill_piece keeps its attention pieces at 128 rows).
+    // STRIX_ERNIE_TP_PREFILL_ROWS=128 restores one attention piece per step; both ranks must set the same value.
+    static constexpr unsigned kPrefillRows = pair::kTpPrefillRows;
+    static constexpr unsigned kWideMinRows = pair::kTpWideMinRows;  // keep short prompts on the small-step schedule
     static constexpr std::size_t kSmallWireFloats = 512U * 1024U;
     // The MoE join carries top-k latent rows plus one half of the shared GLU, which also has latent width.
-    static constexpr std::size_t kPrefillWireFloats = std::size_t{kPrefillRows} * (kFfnTopK * kFfnLatent + kFfnExpertWidth / 2U);
-    static constexpr std::size_t gather_bytes(bool wide) {
-        return wide ? std::max(kSmallWireFloats * sizeof(float), kPrefillWireFloats * sizeof(std::uint16_t))
+    static constexpr std::size_t kWireRowFloats = kFfnTopK * kFfnLatent + kFfnExpertWidth / 2U;
+    static constexpr std::size_t wire_floats(unsigned prefill_rows) {
+        return pair::tp_prefill_wire_values(prefill_rows, kWireRowFloats);
+    }
+    static constexpr std::size_t gather_bytes(bool wide, unsigned prefill_rows = kPrefillRows) {
+        return wide ? std::max(kSmallWireFloats * sizeof(float), wire_floats(prefill_rows) * sizeof(std::uint16_t))
                     : kSmallWireFloats * sizeof(float);
+    }
+    // Bounds of the widest step: one join message and the join buffers of a rank (device memory next to the weights).
+    static_assert(kRows == pair::kTpStepRows);
+    static_assert(pair::tp_prefill_wire_values(kPrefillRows, kWireRowFloats) * sizeof(std::uint16_t) <= (std::size_t{64} << 20U),
+                  "one TP prefill join message stays within 64 MiB");
+    static_assert(pair::tp_prefill_wire_bytes(kPrefillRows, kWireRowFloats) <= (std::uint64_t{1} << 30U),
+                  "the TP prefill join buffers of a rank stay within 1 GiB");
+    [[nodiscard]] static unsigned prefill_rows_from_env() {
+        return pair::tp_prefill_rows(envcfg::integer("STRIX_ERNIE_TP_PREFILL_ROWS", static_cast<int>(kPrefillRows)));
     }
     struct PrefillStats {
         unsigned piece_rows = kRows;
@@ -81,14 +97,16 @@ public:
     // prompt_e4m3_f16: the explicit E4M3 projection staging (Weights) on this rank's row halves; prompt windows only
     // (more than 16 rows), so decode and verify rows keep the row sweep. Both ranks agree it (pair::prompt_program).
     TpRank(unsigned rank, const std::string& model, unsigned positions, ::strix::pair::GatherFn gather, hipStream_t stream,
-           bool speculate, bool wide_prefill, bool split_head, bool prompt_e4m3_f16 = false)
+           bool speculate, bool wide_prefill, bool split_head, bool prompt_e4m3_f16 = false,
+           unsigned prefill_rows = kPrefillRows)
         : rank_(rank), stream_(stream), wide_prefill_(wide_prefill), head_split_(split_head),
+          prefill_rows_(pair::tp_prefill_rows(prefill_rows)),
           w_(model, tp_checkpoint_read_policy(rank, speculate), {}, env_flag_default_off("STRIX_DECODED_TILE"), true,
              prompt_e4m3_f16) {
         set_tp_windows(w_, rank, head_split_);  // before any layer loads: this node uploads only its halves
         const auto residency = ::strix::pair::experts::Residency::by_rates(kFfnExperts, std::array{1.0, 1.0});
-        const unsigned rows_cap = wide_prefill_ ? kPrefillRows : kRows;
-        const std::size_t slot = wide_prefill_ ? kPrefillWireFloats : kSmallWireFloats;
+        const unsigned rows_cap = wide_prefill_ ? prefill_rows_ : kRows;
+        const std::size_t slot = wide_prefill_ ? wire_floats(prefill_rows_) : kSmallWireFloats;
         wire_ = device_alloc<float>(4U * slot);  // two [2][slot] buffers
         join_ = xport::tp_rows_join::RowsJoin(rank, gather, wire_, slot);
         if (wide_prefill_) {
@@ -126,6 +144,7 @@ public:
     [[nodiscard]] hipStream_t stream() const { return stream_; }
     [[nodiscard]] std::uint64_t joins() const { return join_.calls(); }
     [[nodiscard]] const PrefillStats& prefill_stats() const { return prefill_; }
+    [[nodiscard]] unsigned prefill_rows() const { return prefill_rows_; }
     void profile_prefill(StepClock* clock) { prefill_clock_ = clock; }
     [[nodiscard]] std::uint32_t kept_first() const { return ffn_.first; }
     [[nodiscard]] std::uint32_t kept_end() const { return ffn_.end; }
@@ -168,8 +187,8 @@ public:
     std::uint32_t step(std::span<const std::uint32_t> ids, unsigned position) {
         if (ids.empty()) throw std::invalid_argument("ERNIE TP: empty step");
         const bool prefill = position == 0U;
-        const bool wide = prefill && wide_prefill_ && ids.size() >= kWideMinRows;
-        const unsigned piece = wide ? kPrefillRows : kRows;
+        const bool wide = prefill && pair::tp_prefill_wide(ids.size(), wide_prefill_);
+        const unsigned piece = wide ? prefill_rows_ : kRows;
         const auto joins_before = join_.calls();
         const auto bytes_before = join_.sent_bytes();
         if (wide) check(hipMemsetAsync(wire_error_, 0, sizeof(unsigned), stream_), "TP prefill wire reset");
@@ -180,7 +199,7 @@ public:
         }
         unsigned rows = 0;
         for (std::size_t at = 0; at < ids.size(); at += rows) {
-            rows = static_cast<unsigned>(std::min<std::size_t>(piece, ids.size() - at));
+            rows = pair::tp_prefill_piece(ids.size() - at, piece, wide);
             join_.use_bf16(wide && rows > kRows);
             embed_upload(ids.subspan(at, rows));
             forward_->layers(rows, position + static_cast<unsigned>(at), stream_, observer_);
@@ -272,6 +291,7 @@ private:
     bool wide_prefill_;
     bool score_rows_ = false;
     bool head_split_;  // the lm_head by vocabulary halves (see the constructor)
+    unsigned prefill_rows_;  // widest prompt step of the wide prefill (whole attention pieces)
     Weights w_;
     float* wire_ = nullptr;
     std::uint16_t* wire_bf16_ = nullptr;

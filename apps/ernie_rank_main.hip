@@ -15,6 +15,7 @@
 #include "strix/serve/sampling_cli.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "ernie/hip/dspark/ernie_dspark_binding.hpp"
+#include "ernie/hip/tp_pair_link.hpp"
 #include "ernie/hip/tp_rank.hpp"
 #include "strix/ernie/tp_speculation.hpp"
 #include "strix/dist/open_transport.hpp"
@@ -469,14 +470,7 @@ int decode_timing(dev::HipRank& device, const std::vector<unsigned>& lengths, un
 // With the drafter (the pair's --draft resolver, default on; --draft off / --draft-depth 0: plain rounds above): the head
 // whole on both ranks (the drafter reads the whole lm_head), DSpark on rank 0, the shared cohort on rank 0 over the shared
 // speculative pair round and pair_follow on rank 1 (include/strix/ernie/tp_speculation.hpp). Same ids as plain greedy.
-struct LateGather {  // the gather callback bound once the pair transport is open (after the load)
-    strix::xport::tp_gather::HipPairGather* gather = nullptr;
-    static void fn(void* ctx, void* stream, void* slots, std::size_t slot_bytes, std::size_t bytes) {
-        auto* self = static_cast<LateGather*>(ctx);
-        if (self->gather == nullptr) throw std::logic_error("ernie tp: gather before the pair transport opened");
-        strix::xport::tp_gather::HipPairGather::Link::fn(&self->gather->link(), stream, slots, slot_bytes, bytes);
-    }
-};
+using dev::LateGather;  // the gather callback bound once the pair transport is open (ernie/hip/tp_pair_link.hpp)
 
 int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigned generate,
            const pr::RankOptions& plan, strix::dist::OpenedTransport opened,
@@ -491,8 +485,9 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
     const bool witness = strix::envcfg::flag("STRIX_ERNIE_TP_PREFILL_WITNESS", false);
     if (witness && pair_rounds) throw std::invalid_argument("TP prefill witness requires greedy decode with --draft off");
     const auto t_load = clock_type::now();
+    const unsigned prefill_rows = dev::TpRank::prefill_rows_from_env();
     dev::TpRank device(rank, settings.model, settings.context, strix::pair::GatherFn{&late, &LateGather::fn}, stream,
-                       speculate, plan.wide_prefill, plan.split_head, settings.prompt_e4m3_f16);
+                       speculate, plan.wide_prefill, plan.split_head, settings.prompt_e4m3_f16, prefill_rows);
     dev::StepClock prefill_clock;
     const bool profile_prefill = strix::env_flag_default_off("STRIX_ERNIE_PAIR_PROFILE");
     if (profile_prefill) device.profile_prefill(&prefill_clock);
@@ -503,12 +498,13 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
     std::fflush(stdout);
     if (!opened.receipt.empty()) std::printf("rank%u tp transport: %s\n", rank, opened.receipt.c_str());
     auto tpg = std::make_unique<strix::xport::tp_gather::HipPairGather>(std::move(opened), rank,
-        dev::TpRank::gather_bytes(plan.wide_prefill), stream, plan.channel);
+        dev::TpRank::gather_bytes(plan.wide_prefill, prefill_rows), stream, plan.channel);
     late.gather = tpg.get();
+    std::uint64_t control = std::uint64_t{1} << 32U;  // one control sequence for every host message of the pair
+    dev::agree_tp_prefill_rows(*tpg, control, prefill_rows);
     const strix::dist::PairAbortOnUnwind abort_on_failure(&tpg->host_transport(), rank);
     std::printf("rank%u tp route: %s draft=%s prefill=%s\n", rank, strix::pair::gather_route_name(tpg->link().route()),
                 rank == 0U ? draft_mode.c_str() : pair_rounds ? "follow" : "off", plan.wide_prefill ? "wide" : "small");
-    std::uint64_t control = std::uint64_t{1} << 32U;  // one control sequence for every host message of the pair
     const strix::spec::pair_round::Exchange exchange = [&](const std::uint8_t* mine, std::uint8_t* peer) {
         tpg->exchange_control(mine, peer, strix::spec::pair_round::kMessageBytes, control++);
     };

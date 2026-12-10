@@ -1,9 +1,11 @@
 // Bind resident ERNIE pair lanes to the shared HTTP cohort.
 #include "ernie/hip/dspark/ernie_dspark_binding.hpp"
+#include "ernie/hip/tp_pair_link.hpp"
 #include "ernie/serve/session_service.hpp"
 #include "strix/ernie/pair_speculation.hpp"
 #include "strix/ernie/rot_lut.hpp"
 #include "strix/ernie/serve_slots.hpp"
+#include "strix/ernie/tp_serve.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/lane_overlap.hpp"
 #include "strix/pair/link.hpp"
@@ -299,6 +301,96 @@ private:
     bool failed_ = false;
 };
 
+// The tensor-parallel pair behind HTTP (--pair-layout tensor): both ranks hold all 43 layers of one lane and join
+// their halves (ernie/hip/tp_rank.hpp). Every request is the native TP request of the rank binary: the shared cohort
+// and the drafter on rank 0 over the speculative pair round, tp_follow on rank 1 (strix/ernie/tp_serve.hpp). The pair
+// rounds keep the whole head on both ranks, so greedy ids, final scores and sampled rows are all served.
+[[nodiscard]] std::string tp_draft_mode(const Options& options) {
+    return options.pair.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(options.pair));
+}
+
+[[nodiscard]] pair::RankOptions tp_offer(const Options& options) {
+    return {
+        .layout = pair::RankLayout::tensor,
+        .tensor_supported = true,
+        .wide_prefill = envcfg::flag("STRIX_ERNIE_TP_PREFILL_WIDE", true),
+        .channel = envcfg::flag("STRIX_TP_CHANNEL", true),
+        .speculate = true,  // the pair round with a complete head, with or without a drafter
+        .split_head = false,
+        .context = options.pair.context,
+        .prompt_program = pair::prompt_program(options.pair),
+    };
+}
+
+void print_tp_ready(const Options& options, device::TpPairRank& tp, std::string_view draft) {
+    auto& rank = tp.rank();
+    if (!tp.transport_receipt().empty())
+        std::printf("ernie rank %u tp transport: %s\n", options.pair.rank, tp.transport_receipt().c_str());
+    std::printf("ernie rank %u ready layout tensor context %u slots 1 device GiB=%.2f experts=[%u,%u) route=%s draft=%s "
+                "prefill=%s\n", options.pair.rank, options.pair.context,
+                double(rank.weights().device_bytes()) / 1073741824.0, rank.kept_first(), rank.kept_end(),
+                std::string(tp.route()).c_str(), std::string(draft).c_str(), tp.plan().wide_prefill ? "wide" : "small");
+    std::fflush(stdout);
+}
+
+struct TpAssets {
+    std::string draft_mode;
+    device::TpPairRank tp;
+    std::optional<device::RankDsparkBinding<device::TpRank>> draft;
+
+    explicit TpAssets(const Options& options)
+        : draft_mode(tp_draft_mode(options)), tp(options.pair, tp_offer(options), draft_mode != "off") {
+        if (draft_mode != "off") draft.emplace(tp.rank(), draft_mode);
+    }
+};
+
+// TpAssets is the first base: constructed before and destroyed after the slot provider that references it.
+class TpResident : private TpAssets, public pair::TpServeSlots<device::TpRank, Link> {
+public:
+    explicit TpResident(const Options& options)
+        : TpAssets(options),
+          pair::TpServeSlots<device::TpRank, Link>(tp.rank(), tp.host(), tp.exchange(),
+                                                    draft ? draft->hooks() : pair::FollowerDraft{}, draft_mode,
+                                                    std::min(options.pair.context, pair::kContextMax), !tp.plan().split_head) {}
+    [[nodiscard]] device::TpPairRank& pair_rank() { return tp; }
+};
+
+SessionAssets load_tp_service(const Options& options) {
+    SessionAssets assets;
+    const auto context = std::min(options.pair.context, pair::kContextMax);
+    if (options.pair.rank == 1U) {
+        assets.follow = [options, context] {
+            device::TpPairRank tp(options.pair, tp_offer(options), false);
+            print_tp_ready(options, tp, "follow");
+            std::uint64_t requests = 0;
+            try {
+                requests = pair::tp_serve_follow(tp.rank(), tp.host(), tp.exchange(), context);
+            } catch (...) {
+                tp.host().abort("ernie tp follower stopped");
+                throw;
+            }
+            std::printf("ernie rank 1 done requests=%llu\n", static_cast<unsigned long long>(requests));
+            return 0;
+        };
+        return assets;
+    }
+    auto slots = std::make_unique<TpResident>(options);
+    auto* const resident = slots.get();
+    print_tp_ready(options, resident->pair_rank(), resident->mode());
+    auto backend = std::make_unique<sv::FixedKvCohort<TpResident>>(std::move(slots), context, pair::kVerifyRows, 1U);
+    backend->bind_lanes(std::make_unique<pair::PairDraft<TpResident>>(*resident, resident->mode()));
+    assets.leader.tokenizer = sv::load_ernie_tokenizer(tokenizer_path(options));
+    assets.leader.backend = std::move(backend);
+    assets.leader.config = pair::cohort_config(context, resident->mode(), options.pair.draft_depth);
+    assets.leader.config.prompt_group = sv::PrefillGroupPolicy::from_process_env(sv::PrefillGroupPolicy::Mode::automatic,
+        pair::kMaxRows + 1U);
+    (void)sv::bind_served_mixed_rounds(assets.leader.config, options.mixed_rounds, 1U,
+        options.pair.product.profile == profile::Name::standard, nullptr, "dspark-serial-pair-proposal-executor");
+    assets.leader.config.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
+    assets.leader.abort = [resident] { resident->abort(); };
+    return assets;
+}
+
 }  // namespace
 
 SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions&) {
@@ -306,6 +398,7 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
     // stage classes are declined by name, since no stage of this forward binds a rot-lut form yet (strix/ernie/rot_lut.hpp).
     static_cast<void>(bind_rot_lut_pack(options.pair.model, options.pair.product.profile, std::cerr));
     if (options.world == 1U) return load_local_service(options);
+    if (options.tensor_pair) return load_tp_service(options);
     SessionAssets assets;
     if (options.pair.rank == 1U) {
         assets.follow = [options] {

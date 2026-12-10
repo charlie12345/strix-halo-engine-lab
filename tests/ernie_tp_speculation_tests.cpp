@@ -4,6 +4,8 @@
 // end every request at the same committed position after the same verify passes, rank 1 rewinds exactly like rank 0, and
 // a second request on the same devices starts from a reset.
 #include "strix/ernie/checkpoint.hpp"
+#include "strix/ernie/tp_prefill_plan.hpp"
+#include "strix/ernie/tp_serve.hpp"
 #include "strix/ernie/tp_speculation.hpp"
 #include "strix/spec/dspark/dspark_block_forward.hpp"
 
@@ -222,6 +224,206 @@ void drafted_equals_plain() {
     check(again.ids == std::vector<std::uint32_t>(want.begin(), want.begin() + 20), "second request after a reset");
     check(b0.resets == 2U && b1.resets == 2U && b0.rows == b1.rows, "second request: both ranks reset once more");
 }
+
+// The pair's host channel between two in-process ranks (the prompt frames of the served TP pair).
+struct Pipe {
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<std::byte> box[2];
+    bool closed = false;
+    struct End {
+        Pipe* pipe;
+        unsigned rank;
+        void send(std::span<const std::byte> bytes) {
+            std::lock_guard lock(pipe->m);
+            pipe->box[1U - rank].insert(pipe->box[1U - rank].end(), bytes.begin(), bytes.end());
+            pipe->cv.notify_all();
+        }
+        void receive(std::span<std::byte> bytes) {
+            std::unique_lock lock(pipe->m);
+            auto& mine = pipe->box[rank];
+            pipe->cv.wait(lock, [&] { return pipe->closed || mine.size() >= bytes.size(); });
+            if (mine.size() < bytes.size()) throw std::runtime_error("pipe closed");
+            std::copy_n(mine.begin(), bytes.size(), bytes.begin());
+            mine.erase(mine.begin(), mine.begin() + static_cast<std::ptrdiff_t>(bytes.size()));
+        }
+        void abort(const char*) {
+            std::lock_guard lock(pipe->m);
+            pipe->closed = true;
+            pipe->cv.notify_all();
+        }
+    };
+    End end(unsigned rank) { return {this, rank}; }
+};
+
+using ServedSlots = pr::TpServeSlots<FakeTp, Pipe::End>;
+
+// The served TP pair: one resident lane behind the shared cohort on rank 0, tp_serve_follow on rank 1. Consecutive
+// requests of one server run as native TP requests and emit the ids of plain greedy decode on both ranks' rows.
+void served_pair(std::string_view mode, bool drafted) {
+    constexpr std::uint32_t context = 4096U;
+    const std::vector<std::vector<std::uint32_t>> prompts{{1U, 2U, 3U, 4U, 5U}, {7U, 0U, 6U}, {2U}};
+    const std::array<std::uint32_t, 3> budgets{33U, 1U, 20U};
+    Swap swap;
+    Pipe pipe;
+    FakeTp r0, r1;
+    auto lead_host = pipe.end(0U), follow_host = pipe.end(1U);
+    std::uint64_t followed = 0;
+    std::exception_ptr failed;
+    std::thread follower([&] {
+        try {
+            followed = pr::tp_serve_follow(r1, follow_host, swap.side(1U), context);
+        } catch (...) {
+            failed = std::current_exception();
+        }
+    });
+    std::vector<std::vector<std::uint32_t>> got(prompts.size());
+    std::vector<std::string> errors;
+    std::uint32_t proposals = 0;
+    try {
+        pr::FollowerDraft hooks;
+        if (drafted) {
+            hooks.start = [](std::uint32_t rows) { return rows != 0U; };
+            hooks.keep = [](std::uint32_t, std::uint32_t) {};
+            hooks.propose = [&](std::span<const float>, std::uint32_t anchor, std::uint32_t, std::span<std::uint32_t> ids) {
+                ++proposals;
+                for (auto& id : ids) id = anchor = next_of(anchor);
+                if (ids.size() > 1U && proposals % 2U == 0U) ids[1] = next_of(ids[1]);  // a rejected tail on both ranks
+            };
+        }
+        auto slots = std::make_unique<ServedSlots>(r0, lead_host, swap.side(0U), std::move(hooks), std::string(mode), context, false);
+        auto* const resident = slots.get();
+        check(resident->mode() == mode && !resident->final_logits_supported() &&
+              std::string_view(ServedSlots::prefill_group_refusal()) == "ernie-tp-single-prompt-executor",
+              "the served TP provider reports its mode, score policy and prompt executor");
+        strix::serve::FixedKvCohort<ServedSlots> backend(std::move(slots), context, pr::kVerifyRows, 1U);
+        backend.bind_lanes(std::make_unique<pr::PairDraft<ServedSlots>>(*resident, mode));
+        strix::serve::CohortDecoder decoder(backend, pr::cohort_config(context, mode, drafted ? pr::kVerifyRows - 1U : 0U));
+        for (std::size_t i = 0; i < prompts.size(); ++i) {
+            strix::serve::CohortRequest request;
+            request.prompt = prompts[i];
+            request.max_tokens = budgets[i];
+            request.context_tokens = context - static_cast<std::uint32_t>(prompts[i].size());
+            request.traits = {0U};  // the greedy ID policy of the served route
+            request.sampler_options.acceptance = strix::SampledAcceptance::coupled;
+            request.publish = [&got, i](std::span<const std::uint32_t> t) {
+                got[i].insert(got[i].end(), t.begin(), t.end());
+                return true;
+            };
+            request.reuse = request.retain = false;
+            decoder.submit(std::move(request));
+        }
+        decoder.run();
+        for (const auto& result : decoder.take_finished())
+            if (!result.error.empty()) errors.push_back(result.error);
+        check(resident->requests() == prompts.size(), "every request was framed to rank 1 once");
+    } catch (...) {
+        lead_host.abort("test");
+        follower.join();
+        throw;
+    }  // leaving the scope destroyed the provider, which sent the done header
+    follower.join();
+    if (failed) std::rethrow_exception(failed);
+    check(errors.empty(), "served TP requests finish without an error" + (errors.empty() ? std::string() : ": " + errors.front()));
+    for (std::size_t i = 0; i < prompts.size(); ++i) {
+        std::vector<std::uint32_t> want{next_of(prompts[i].back())};
+        while (want.size() < budgets[i]) want.push_back(next_of(want.back()));
+        check(got[i] == want, "served TP request " + std::to_string(i) + " emits the plain greedy ids");
+    }
+    check(followed == prompts.size(), "rank 1 followed every request and left on the done header");
+    check(r0.rows == r1.rows && r0.passes == r1.passes && r0.rewinds == r1.rewinds,
+          "served TP: both ranks hold the same rows after the same passes and rewinds");
+    check(r0.resets == prompts.size() && r1.resets == prompts.size(), "each request starts from a reset pair");
+    check(!drafted || (proposals > 0U && r0.rewinds > 0U), "the drafted served request verified and rejected proposals");
+}
+
+// The wide prefill piece plan: the row bound, its off value, and the attention pieces every plan keeps.
+void prefill_piece_plan() {
+    static_assert(pr::kTpPrefillRows == 1024U && pr::kTpPrefillRowsIncumbent == 128U && pr::kTpStepRows == 16U);
+    static_assert(pr::kTpPrefillRows % pr::kAttentionPiece == 0U);
+    // The widest join row of a layer: top-k latent rows plus one half of the shared GLU (10 x 2048 + 1024 values).
+    constexpr std::size_t row_values = 10U * 2048U + 1024U;
+    static_assert(pr::tp_prefill_wire_values(128U, row_values) == 2752512U);
+    static_assert(pr::tp_prefill_wire_values(1024U, row_values) * sizeof(std::uint16_t) == 44040192U);  // one join message
+    static_assert(pr::tp_prefill_wire_bytes(1024U, row_values) == 528482304U);  // join buffers of a rank
+    static_assert(pr::tp_prefill_wire_bytes(128U, row_values) == 66060288U);
+    for (const long long rows : {128LL, 256LL, 512LL, 1024LL})
+        check(pr::tp_prefill_rows(rows) == static_cast<unsigned>(rows), "whole attention pieces up to 1024 are accepted");
+    for (const long long rows : {0LL, 16LL, 127LL, 192LL, 1000LL, 1152LL, 2048LL, -128LL}) {
+        bool refused = false;
+        try { (void)pr::tp_prefill_rows(rows); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "STRIX_ERNIE_TP_PREFILL_ROWS=" + std::to_string(rows) + " is refused");
+    }
+    const auto plan = [](std::size_t prompt, unsigned cap, bool wide_prefill) {
+        std::vector<unsigned> pieces;
+        const bool wide = pr::tp_prefill_wide(prompt, wide_prefill);
+        for (std::size_t at = 0; at < prompt;) {
+            pieces.push_back(pr::tp_prefill_piece(prompt - at, wide ? cap : pr::kTpStepRows, wide));
+            at += pieces.back();
+        }
+        return pieces;
+    };
+    using Pieces = std::vector<unsigned>;
+    check(plan(63U, 1024U, true) == Pieces{16U, 16U, 16U, 15U} && plan(300U, 1024U, false).size() == 19U,
+          "short prompts and the small schedule keep 16-row steps");
+    check(plan(64U, 1024U, true) == Pieces{64U} && plan(127U, 1024U, true) == Pieces{127U} && plan(128U, 1024U, true) == Pieces{128U},
+          "a prompt within one attention piece is one step at either bound");
+    check(plan(136U, 1024U, true) == Pieces{128U, 8U} && plan(1024U, 1024U, true) == Pieces{1024U} &&
+          plan(1100U, 1024U, true) == Pieces{1024U, 76U} && plan(2700U, 1024U, true) == Pieces{1024U, 1024U, 640U, 12U},
+          "wide steps are whole attention pieces; the tail is one piece of its own");
+    for (const std::size_t prompt : {64U, 100U, 128U, 136U, 777U, 1024U, 1100U, 2700U, 8191U}) {
+        // 128 restores the incumbent sequence: min(128, remaining) at every step.
+        Pieces incumbent;
+        for (std::size_t at = 0; at < prompt; at += incumbent.back())
+            incumbent.push_back(static_cast<unsigned>(std::min<std::size_t>(128U, prompt - at)));
+        check(plan(prompt, 128U, true) == incumbent, "STRIX_ERNIE_TP_PREFILL_ROWS=128 restores the incumbent prompt steps");
+        for (const unsigned cap : {256U, 512U, 1024U}) {
+            std::size_t rows = 0;
+            for (const auto piece : plan(prompt, cap, true)) {
+                check(piece != 0U && piece <= cap && (piece % pr::kAttentionPiece == 0U || piece < pr::kAttentionPiece),
+                      "every step is whole attention pieces or one short tail");
+                rows += piece;
+            }
+            check(rows == prompt, "the steps cover the prompt once");
+        }
+    }
+}
+
+void served_pair_contract() {
+    Swap swap;
+    Pipe pipe;
+    FakeTp device;
+    auto host = pipe.end(0U);
+    const auto refuses = [](auto&& step) {
+        try {
+            step();
+        } catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    };
+    {
+        ServedSlots slots(device, host, swap.side(0U), {}, "off", 16U, false);
+        const std::vector<std::uint32_t> prompt{1U, 2U};
+        slots.allocate_slots(1U);
+        check(refuses([&] { slots.allocate_slots(2U); }), "the tensor pair serves one lane");
+        check(refuses([&] { (void)slots.prefill_slot_first(1U, prompt, true); }), "lane 1 is refused");
+        check(refuses([&] { slots.bind_slot(0U, 0U, std::array{2U}); }) && refuses([&] { slots.bind_slot(0U, 0U, std::array{3U}); }),
+              "score rows need the whole head; an unknown score policy is refused");
+        slots.bind_slot(0U, 0U, std::array{0U});
+        check(refuses([&] { (void)slots.prefill_slot_first(0U, std::vector<std::uint32_t>(16U, 1U), true); }) &&
+              refuses([&] { (void)slots.prefill_slot_first(0U, {}, true); }), "a prompt outside the context is refused");
+        check(slots.max_slot_window() == pr::kVerifyRows && !slots.model_ready(0U) && slots.requests() == 0U &&
+              pipe.box[1].empty(), "refused calls frame nothing to rank 1");
+        slots.release_slot(0U);  // nothing open: no message
+        check(pipe.box[1].empty(), "releasing an idle lane sends nothing");
+    }
+    check(pipe.box[1].size() == sizeof(pr::RequestHeader), "shutdown sends exactly the done header");
+    Pipe::End follow = pipe.end(1U);
+    std::vector<std::uint32_t> prompt;
+    unsigned budget = 0;
+    check(!pr::receive_tp_prompt(follow, 0U, 16U, prompt, budget), "rank 1 reads the done header and leaves");
+}
 }  // namespace
 
 int main() {
@@ -230,6 +432,10 @@ int main() {
         draft_after_prefill(56U);
         draft_after_prefill(2048U);
         drafted_equals_plain();
+        served_pair("off", false);
+        served_pair(strix::ernie::dspark_declaration.id, true);
+        served_pair_contract();
+        prefill_piece_plan();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';
         return 1;

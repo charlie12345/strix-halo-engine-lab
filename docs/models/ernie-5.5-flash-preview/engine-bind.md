@@ -119,14 +119,14 @@ order); the device EXACT contract is the device's own bits, batch invariant.
 
 Routed experts on two ranks: prompt chunks wider than 16 rows run the shared
 expert-major tiles (`moe_core/expert_rows_plan.hpp`), planned only over the
-rank's own experts. Decode and verify widths run the per-slot path by default,
-which also runs the peer's slots on the zero stand-in.
-`STRIX_ERNIE_TP_DECODE_TILES=1` gives those widths the one-rank tile choice
-(verify tiles of 4 or 8 at 2 to 8 rows, 4-row tiles at 13 to 16 rows, the slot
-path at 1 and at 9 to 12 rows). It is EXACT: owned slots keep their bits
-(host test `strix-ernie-expert-rows-plan-tests`), the peer's slots are never
-read by the owner join. It stays opt-in until a same-build two-rank check
-shows equal token IDs and a decode timing receipt.
+rank's own experts. Decode and verify widths take the one-rank tile choice by
+default (verify tiles of 4 or 8 at 2 to 8 rows, 4-row tiles at 13 to 16 rows,
+the slot path at 1 and at 9 to 12 rows). `STRIX_ERNIE_TP_DECODE_TILES=0`
+restores the per-slot path at those widths, which also runs the peer's slots
+on the zero stand-in. Both are EXACT: owned slots keep their bits (host test
+`strix-ernie-expert-rows-plan-tests`), the peer's slots are never read by the
+owner join. The same-build two-rank check of equal token IDs and the decode
+timing receipt are pending.
 
 ## Tier defaults
 

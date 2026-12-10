@@ -3,6 +3,7 @@
 # (strix-serve-standalone-link-tests) and a caller added to src/serve/api.cpp without its library fails there, not
 # only on a machine with a CUDA toolchain.
 include(${CMAKE_CURRENT_LIST_DIR}/StrixPower.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/StrixLeversRegistry.cmake)
 function(strix_add_standalone_serve serve_target handoff_target)
     set(_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/..")
     find_package(Threads REQUIRED)
@@ -33,6 +34,8 @@ function(strix_add_standalone_serve serve_target handoff_target)
     target_compile_features(${serve_target} PUBLIC cxx_std_20)
     # src/serve/api.cpp calls the shared power sampler: linked by name, this graph has no HIP gate to carry it.
     target_link_libraries(${serve_target} PUBLIC ${handoff_target} strix_power strix_session)  # api.cpp builds the per-request EmbedTable
+    # src/serve/engine.cpp captures the startup levers (strix::levers::capture_process reads the registry table).
+    target_link_libraries(${serve_target} PUBLIC strix_levers_registry)
     if(MSVC)
         target_compile_definitions(${serve_target} PRIVATE _CRT_SECURE_NO_WARNINGS)
         target_compile_definitions(${handoff_target} PRIVATE _CRT_SECURE_NO_WARNINGS)

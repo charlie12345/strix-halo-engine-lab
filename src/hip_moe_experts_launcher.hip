@@ -1,3 +1,28 @@
+// Seven TUs compile this file in the HIP runtime (build time only): this source as part 0 and six build-tree copies,
+// each with STRIX_MOE_EXPERTS_PART=k (cmake/StrixTuParts.cmake, strix_hip_runtime). Without the macro the file is the
+// whole launcher in one TU.
+//   0 serial   the serial kernels and their launches (launch_typed, A8 / Q5_1 slot, MTP stage), the launcher object
+//   1 wave     moe-wave-rows launches (gate/up, down, H32 / H256 staging)
+//   2, 3       exact grouped wave projection, FP32 / BF16 input
+//   4, 5       exact grouped tile projection, FP32 / BF16 input
+//   6 rows     exact grouped chain, known-window and known-prefill rows, exact rows, the wave-rows probe
+// Every part takes the prelude (types, device helpers, kernel templates, host policy). A kernel instantiation is
+// launched from one part only; another part reaches it through a host entry point of moe_experts_tu, defined by the
+// owning part. State with one copy per process is defined by part 0 (moe_experts_tu as well).
+#if !defined(STRIX_MOE_EXPERTS_PART)
+#define STRIX_MOE_EXPERTS_IN(part) 1
+#define STRIX_MOE_EXPERTS_OWNS(part) 0
+#else
+#define STRIX_MOE_EXPERTS_IN(part) (STRIX_MOE_EXPERTS_PART == (part))
+#define STRIX_MOE_EXPERTS_OWNS(part) (STRIX_MOE_EXPERTS_PART == (part))
+#pragma clang diagnostic push  // each part uses a subset of the prelude's helpers
+#pragma clang diagnostic ignored "-Wunused-function"
+#pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wunused-const-variable"
+#pragma clang diagnostic ignored "-Wunused-member-function"
+#pragma clang diagnostic ignored "-Wunneeded-internal-declaration"
+#endif
+#define STRIX_MOE_EXPERTS_OUT(part) (!STRIX_MOE_EXPERTS_IN(part))
 #include "moe_core/hip_bf16_dot2.hpp"
 #include "core/hadamard.hpp"
 #include "moe_core/hip_h32.hpp"
@@ -87,6 +112,101 @@
 #include <type_traits>
 
 namespace strix {
+
+// Types and host entry points shared by the part TUs of this file (see its head). Row views cross a TU boundary as
+// (base, row stride, slot stride): the view types stay in the unnamed namespace with the kernels they parameterise.
+namespace moe_experts_tu {
+using WeightKind = ::strix::weight::DecoderFormat;
+
+// Host types of the launcher. Their own namespace keeps the entry points below out of argument-dependent lookup.
+namespace host {
+struct TensorPair {
+    const ManifestTensor* manifest = nullptr;
+    const RuntimeTensorBinding* runtime = nullptr;
+};
+
+struct RoutedTensors {
+    TensorPair gate_up;
+    TensorPair gate;
+    TensorPair up;
+    TensorPair down;
+    bool fused_gate_up = false;
+};
+
+struct H256RoutedBanks {
+    std::shared_ptr<const q6p::iu4::Tensor> gate, up, down;
+    explicit operator bool() const { return static_cast<bool>(gate); }
+};
+}  // namespace host
+using host::H256RoutedBanks;
+using host::RoutedTensors;
+using host::TensorPair;
+
+// One copy per process (part 0): each caches a switch on first use.
+bool wave_rows_ahead_enabled();
+bool exact_grouped_tile_wide_slab();
+bool moe_r1_glue_fuse_enabled();
+bool moe_r1_tail_fold_enabled();
+
+// Part 0.
+template <typename Storage>
+void launch_typed(const HipMoeExpertsLauncherConfig& config, const ExecutionBufferAddress& hidden,
+    const ExecutionBufferAddress& route_indices, const ExecutionBufferAddress& route_weights,
+    const ExecutionBufferAddress& output, const ExecutionBufferAddress& temporary, const RoutedTensors& tensors,
+    const std::uint32_t* producer_status, const H256RoutedBanks& h256);
+void launch_moe_experts(const ExecutionDispatchContext& context, void* user_data);
+void enqueue_deferred_moe_status(const std::uint32_t* local, DeferredMoeDomain domain);
+template <typename Input>
+void launch_projection_by_kind(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t slot,
+    const RuntimeTensorBinding& weights, std::uint32_t input_width, std::uint32_t output_width, std::uint32_t experts,
+    float* output, const std::uint32_t* status);
+template <typename Output>
+void launch_down_by_kind(WeightKind kind, const float* intermediate, const std::uint32_t* routes, const float* route_weights,
+    std::uint32_t slot, const RuntimeTensorBinding& weights, std::uint32_t intermediate_size, std::uint32_t hidden_size,
+    std::uint32_t experts, Output* output, const std::uint32_t* status);
+void launch_batched_routed_activation(dim3 grid, hipStream_t stream, float* slots, std::uint32_t intermediate_size,
+    const std::uint32_t* status);
+// Part 1.
+template <bool StageH32, typename Input>
+void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
+    const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
+    std::uint32_t output_width, std::uint32_t experts, float* slots, const std::uint32_t* status, bool pair,
+    bool dot2, bool fused_activation);
+void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint32_t* routes,
+    const float* route_weights, std::uint32_t top_k, const RuntimeTensorBinding& weights,
+    std::uint32_t intermediate_size, std::uint32_t hidden_size, std::uint32_t experts, float* output,
+    const std::uint32_t* status, bool pair, bool dot2, bool stage_h32);
+template <typename Input>
+void launch_wave_rows_stage_h32_input(const Input* input, std::uint64_t input_row, std::uint64_t input_slot, float* output,
+    std::uint64_t output_row, std::uint64_t output_slot, std::uint32_t width, std::uint32_t rows,
+    const std::uint32_t* status);
+template <typename Storage>
+void launch_h256_routed_rows(const HipMoeExpertsLauncherConfig& c, const H256RoutedBanks& banks,
+    const Storage* input, float* activation, const std::uint32_t* routes, const float* route_weights,
+    float* slots, float* output, const std::uint32_t* status);
+// Parts 2 (In = float) and 3 (In = BF16 bits); parts 4 and 5 for the tile form.
+template <typename In>
+void exact_grouped_project(WeightKind kind, const In* input, std::uint64_t input_row, std::uint64_t input_slot,
+    std::uint32_t K, std::uint32_t E, const void* w, std::uint32_t width, std::uint32_t outs, const std::uint32_t* offsets,
+    const std::uint32_t* pairs, float* out, std::uint64_t out_row, std::uint64_t out_slot, std::uint32_t out_offset,
+    const std::uint32_t* status, hipStream_t stream, const void* w_hi, std::uint32_t split);
+template <typename In>
+void exact_grouped_project_tile(WeightKind kind, const In* input, std::uint64_t input_row, std::uint64_t input_slot,
+    std::uint32_t K, std::uint32_t E, const void* w, std::uint32_t width, std::uint32_t outs, const std::uint32_t* offsets,
+    const std::uint32_t* pairs, float* out, std::uint64_t out_row, std::uint64_t out_slot, std::uint32_t out_offset,
+    std::uint32_t out_group, const std::uint32_t* status, hipStream_t stream);
+// Part 6.
+template <typename Storage>
+void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32_t count, const Storage* inputs,
+    std::uint64_t inputs_row, std::uint64_t inputs_slot, const std::uint32_t* routes, std::uint64_t routes_row,
+    std::uint64_t routes_slot, const float* route_weights, std::uint64_t route_weights_row, std::uint64_t route_weights_slot,
+    Storage* outputs, std::uint64_t outputs_row, std::uint64_t outputs_slot, WeightKind gate_kind, const void* gate,
+    WeightKind up_kind, const void* up, bool fused, WeightKind down_kind, const void* down, void* workspace,
+    std::uint64_t workspace_bytes, hipStream_t stream, bool clear_status, int tile_mode);
+void launch_exact_grouped_activation_h32(dim3 grid, hipStream_t stream, float* slots, std::uint64_t slots_row,
+    std::uint64_t slots_slot, std::uint32_t top_k, std::uint32_t intermediate_size, const std::uint32_t* status);
+}  // namespace moe_experts_tu
+
 namespace {
 
 constexpr std::uint32_t kThreads = 256;
@@ -129,18 +249,8 @@ static_assert(sizeof(Q5KBlock) == 176);
 
 using WeightKind = ::strix::weight::DecoderFormat;
 
-struct TensorPair {
-    const ManifestTensor* manifest = nullptr;
-    const RuntimeTensorBinding* runtime = nullptr;
-};
-
-struct RoutedTensors {
-    TensorPair gate_up;
-    TensorPair gate;
-    TensorPair up;
-    TensorPair down;
-    bool fused_gate_up = false;
-};
+using moe_experts_tu::TensorPair;
+using moe_experts_tu::RoutedTensors;
 
 void hash_u64(
     std::uint64_t& hash,
@@ -550,6 +660,7 @@ __global__ void selected_projection_kernel(
     }
 }
 
+#if STRIX_MOE_EXPERTS_IN(0)
 __global__ void routed_activation_kernel(
     float* workspace,
     std::uint32_t intermediate_size, const std::uint32_t* status, const std::uint32_t* halt) {
@@ -574,6 +685,7 @@ __global__ void routed_activation_kernel(
          (1.0F + expf(-gate))) *
         up;
 }
+#endif
 
 // Element address of (row r, slot s): base + r * row + s * slot. Rows and per-pair slots of the serial owners are
 // strided (window rows: the retained row stride; per-row inputs: slot 0), so no device pointer tables are needed.
@@ -604,6 +716,7 @@ __device__ __forceinline__ void routed_activation_element(float* workspace, std:
 // Also the moe-wave-rows activation and the q4pf-P1 exact grouped trait (all builds).
 // Each y block owns one pre-existing [gate,up] slot. Arithmetic and x indexing
 // remain the original routed_activation_kernel's; status is immutable here.
+#if STRIX_MOE_EXPERTS_IN(0)
 __global__ void batched_routed_activation_kernel(
     float* slots,
     std::uint32_t intermediate_size, const std::uint32_t* status) {
@@ -631,6 +744,7 @@ __global__ void validate_routes_kernel(
         }
     }
 }
+#endif
 
 template <typename Storage>
 __global__ void commit_experts_kernel(
@@ -890,6 +1004,20 @@ void validate_tensor(
     }
 }
 
+#if STRIX_MOE_EXPERTS_OUT(0)
+template <typename Input>
+void launch_projection_by_kind(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t slot,
+    const RuntimeTensorBinding& weights, std::uint32_t input_width, std::uint32_t output_width, std::uint32_t experts,
+    float* output, const std::uint32_t* status) {
+    moe_experts_tu::launch_projection_by_kind<Input>(kind, input, routes, slot, weights, input_width, output_width, experts, output, status);
+}
+template <typename Output>
+void launch_down_by_kind(WeightKind kind, const float* intermediate, const std::uint32_t* routes, const float* route_weights,
+    std::uint32_t slot, const RuntimeTensorBinding& weights, std::uint32_t intermediate_size, std::uint32_t hidden_size,
+    std::uint32_t experts, Output* output, const std::uint32_t* status) {
+    moe_experts_tu::launch_down_by_kind<Output>(kind, intermediate, routes, route_weights, slot, weights, intermediate_size, hidden_size, experts, output, status);
+}
+#else
 template <typename Input>
 void launch_projection_by_kind(
     WeightKind kind,
@@ -958,6 +1086,7 @@ void launch_down_by_kind(
         hipGetLastError(),
         "HIP routed-expert down launch");
 }
+#endif
 
 // moe-wave-rows slot workspace: after the incumbent temporary block, 16-byte aligned; top_k x 2I floats.
 constexpr std::uint64_t wave_rows_slots_offset(std::uint64_t intermediate, std::uint64_t hidden) noexcept {
@@ -987,15 +1116,28 @@ void launch_wave_rows_stage_h32_input(InputView input, OutputView output, std::u
         input, output, width, status);
     check_hip(hipGetLastError(), "HIP wave-row H32 input staging");
 }
+#if STRIX_MOE_EXPERTS_OUT(1)  // single-row views: part 1 launches them; the cohort views stay with their only user
+template <typename Input>
+void launch_wave_rows_stage_h32_input(ExactAddr<const Input> input, ExactAddr<float> output, std::uint32_t width,
+    std::uint32_t rows, const std::uint32_t* status) {
+    moe_experts_tu::launch_wave_rows_stage_h32_input<Input>(input.base, input.row, input.slot, output.base, output.row,
+        output.slot, width, rows, status);
+}
+#endif
 
 // moe-wave-rows loads-ahead trait: chunks issued per group (8 = a whole 2048-feature Q4_K row, 4 Q5_1 down slots of 512).
 // STRIX_MOE_WAVE_AHEAD (default on; exact either way): this trait for the wave rows, the exact rows and the Q5_1
 // slot-parallel raw dots. =0, the baseline or STRIX_QPF2K_DEFAULTS=0 keep the one-chunk loops.
 constexpr unsigned kWaveRowsAhead = 8U;
-bool wave_rows_ahead_enabled() {
+}  // namespace
+#if STRIX_MOE_EXPERTS_IN(0)
+bool moe_experts_tu::wave_rows_ahead_enabled() {
     static const bool enabled = qpf2k::long_context_item_enabled("STRIX_MOE_WAVE_AHEAD", false);
     return enabled && !qpf2k::baseline;
 }
+#endif
+namespace {
+using moe_experts_tu::wave_rows_ahead_enabled;
 
 // Fused gate/up + activation (WaveLeaf::fused_activation, hip_moe_wave_rows.inc): Q4_K gate, one row per wave, whole
 // 256-feature chunks, no Dot2 / H32 staging; the opt-in loads-ahead trait keeps its own gate/up launch in front of it.
@@ -1004,6 +1146,21 @@ bool wave_rows_fused_activation(WeightKind gate_kind, std::uint32_t input_width,
     return gate_kind == WeightKind::q4_k && input_width % 256U == 0U && !pair && !dot2 && !wave_rows_ahead_enabled();
 }
 
+#if STRIX_MOE_EXPERTS_OUT(1)
+template <bool StageH32 = false, typename Input>
+void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
+    const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
+    std::uint32_t output_width, std::uint32_t experts, float* slots, const std::uint32_t* status, bool pair,
+    bool dot2 = false, bool fused_activation = false) {
+    moe_experts_tu::launch_wave_rows_gate_up<StageH32, Input>(kind, input, routes, top_k, gate, up, input_width, output_width, experts, slots, status, pair, dot2, fused_activation);
+}
+void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint32_t* routes,
+    const float* route_weights, std::uint32_t top_k, const RuntimeTensorBinding& weights,
+    std::uint32_t intermediate_size, std::uint32_t hidden_size, std::uint32_t experts, float* output,
+    const std::uint32_t* status, bool pair, bool dot2 = false, bool stage_h32 = false) {
+    moe_experts_tu::launch_wave_rows_down(kind, slots, routes, route_weights, top_k, weights, intermediate_size, hidden_size, experts, output, status, pair, dot2, stage_h32);
+}
+#else
 template <bool StageH32 = false, typename Input>
 void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
     const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
@@ -1110,7 +1267,13 @@ void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint3
 #undef STRIX_WAVE_DOWN_LAUNCH
     check_hip(hipGetLastError(), "HIP wave-row routed-expert down launch");
 }
+#endif
 
+#if STRIX_MOE_EXPERTS_OUT(0)
+void enqueue_deferred_moe_status(const std::uint32_t* local, DeferredMoeDomain domain) {
+    moe_experts_tu::enqueue_deferred_moe_status(local, domain);
+}
+#else
 __global__ void publish_deferred_moe_first_error(const std::uint32_t* local,
     std::uint32_t* record, std::uint32_t domain) {
     // One thread, one stream: completion of this node precedes the next layer's
@@ -1123,11 +1286,9 @@ void enqueue_deferred_moe_status(const std::uint32_t* local, DeferredMoeDomain d
         local,hip_deferred_moe_status(),static_cast<std::uint32_t>(domain));
     check_hip(hipGetLastError(),"publish deferred MoE first-error record");
 }
+#endif
 
-struct H256RoutedBanks {
-    std::shared_ptr<const q6p::iu4::Tensor> gate, up, down;
-    explicit operator bool() const { return static_cast<bool>(gate); }
-};
+using moe_experts_tu::H256RoutedBanks;
 
 H256RoutedBanks h256_routed_banks(const HipMoeExpertsLauncherConfig& c, const RoutedTensors& t) {
     if (t.fused_gate_up) return {};
@@ -1143,6 +1304,14 @@ H256RoutedBanks h256_routed_banks(const HipMoeExpertsLauncherConfig& c, const Ro
     return {std::move(gate), std::move(up), std::move(down)};
 }
 
+#if STRIX_MOE_EXPERTS_OUT(1)
+template <typename Storage>
+void launch_h256_routed_rows(const HipMoeExpertsLauncherConfig& c, const H256RoutedBanks& banks,
+    const Storage* input, float* activation, const std::uint32_t* routes, const float* route_weights,
+    float* slots, float* output, const std::uint32_t* status) {
+    moe_experts_tu::launch_h256_routed_rows<Storage>(c, banks, input, activation, routes, route_weights, slots, output, status);
+}
+#else
 template <typename Storage>
 void launch_h256_routed_rows(const HipMoeExpertsLauncherConfig& c, const H256RoutedBanks& banks,
     const Storage* input, float* activation, const std::uint32_t* routes, const float* route_weights,
@@ -1166,7 +1335,17 @@ void launch_h256_routed_rows(const HipMoeExpertsLauncherConfig& c, const H256Rou
     check_hip(hipGetLastError(), "HIP H256 A8 routed expert rows");
     q6p::iu4::h256_a8_expert_launches.fetch_add(1U, std::memory_order_relaxed);
 }
+#endif
 
+#if STRIX_MOE_EXPERTS_OUT(0)
+template <typename Storage>
+void launch_typed(const HipMoeExpertsLauncherConfig& config, const ExecutionBufferAddress& hidden,
+    const ExecutionBufferAddress& route_indices, const ExecutionBufferAddress& route_weights,
+    const ExecutionBufferAddress& output, const ExecutionBufferAddress& temporary, const RoutedTensors& tensors,
+    const std::uint32_t* producer_status = nullptr, const H256RoutedBanks& h256 = {}) {
+    moe_experts_tu::launch_typed<Storage>(config, hidden, route_indices, route_weights, output, temporary, tensors, producer_status, h256);
+}
+#else
 template <typename Storage>
 void launch_typed(
     const HipMoeExpertsLauncherConfig& config,
@@ -1232,8 +1411,13 @@ void launch_typed(
             launch_wave_rows_gate_up<true>(gate, accumulation, routes, K, *tensors.gate.runtime, *tensors.up.runtime,
                 H, I, E, slots, status, config.wave_pair);
             const ExactAddr<float> slot_view{slots, 0U, 2ULL * I};
+#if STRIX_MOE_EXPERTS_IN(6)
             STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_grouped_activation_kernel<ExactAddr, true>),
                 activation_grid, dim3(kThreads), 0, hip_execution_stream(), slot_view, K, I, status);
+#else  // part 0: the rows part launches every exact grouped activation
+            moe_experts_tu::launch_exact_grouped_activation_h32(activation_grid, hip_execution_stream(), slot_view.base,
+                slot_view.row, slot_view.slot, K, I, status);
+#endif
         } else {
             const bool fused = wave_rows_fused_activation(gate, H, config.wave_pair, dot2);
             launch_wave_rows_gate_up(gate, input, routes, K, *tensors.gate.runtime, *tensors.up.runtime,
@@ -1337,6 +1521,7 @@ void launch_typed(
         if (host_status != 0U) throw std::invalid_argument("HIP routed experts rejected invalid routes or nonfinite weights");
     }
 }
+#endif
 
 // q4pf-P1: EXACT grouped trait of the serial routed-expert kernels above (selected_projection_kernel,
 // routed_activation_kernel, selected_down_accumulate_kernel, commit_experts_kernel), for prompt rows whose
@@ -1378,12 +1563,16 @@ ExactCohortAddr<const float> exact_read_view(const ExactCohortAddr<float>& a) {
     return out;
 }
 
+#if STRIX_MOE_EXPERTS_OUT(6)
+#define STRIX_MOE_EXACT_GROUPED_SCAN_ELSEWHERE 1  // the scan kernel is not a template: part 6 alone defines it
+#endif
 #include "moe_core/hip_moe_exact_grouped.inc"
 
 std::uint64_t exact_grouped_workspace_bytes(std::uint32_t rows, const HipMoeExpertsLauncherConfig& c) {
     return moe_core::ExactGroupedGeometry{c.hidden_size, c.intermediate_size, c.expert_count, c.top_k}.bytes(rows);
 }
 
+#if STRIX_MOE_EXPERTS_IN(6)
 // Count, scan and fill the per-expert (row, slot) lists of `count` rows; status must be cleared with counts.
 template <template <class> class Addr>
 void exact_grouped_lists(std::uint32_t count, std::uint32_t K, std::uint32_t E, Addr<const std::uint32_t> routes,
@@ -1395,6 +1584,7 @@ void exact_grouped_lists(std::uint32_t count, std::uint32_t K, std::uint32_t E, 
     STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_fill_kernel<Addr>, pair_grid, dim3(kThreads), 0, stream, routes, count, K, cursor, pairs, status);
     check_hip(hipGetLastError(), "exact grouped CSR");
 }
+#endif
 // Weight kinds are the serial launcher's (weight_kind of the manifest type).
 // w_hi / split: the paired gate|up launch (exact_batched_expert_projection_kernel); a single tensor passes w, outs.
 template <typename In>
@@ -1440,6 +1630,22 @@ void exact_grouped_project(WeightKind kind, ExactAddr<const In> input, std::uint
 #undef STRIX_EXACT_LAUNCH
     check_hip(hipGetLastError(), "exact grouped projection");
 }
+// Parts that do not launch an input type forward its dispatch: FP32 input is part 2's, BF16 input part 3's.
+#define STRIX_MOE_EXPERTS_ELSEWHERE(In) \
+    template <> void exact_grouped_project<In>(WeightKind kind, ExactAddr<const In> input, std::uint32_t K, std::uint32_t E, \
+        const void* w, std::uint32_t width, std::uint32_t outs, const std::uint32_t* offsets, const std::uint32_t* pairs, \
+        ExactAddr<float> out, std::uint32_t out_offset, const std::uint32_t* status, hipStream_t stream, const void* w_hi, \
+        std::uint32_t split) { \
+        moe_experts_tu::exact_grouped_project<In>(kind, input.base, input.row, input.slot, K, E, w, width, outs, offsets, pairs, \
+            out.base, out.row, out.slot, out_offset, status, stream, w_hi, split); \
+    }
+#if STRIX_MOE_EXPERTS_OUT(2)
+STRIX_MOE_EXPERTS_ELSEWHERE(float)
+#endif
+#if STRIX_MOE_EXPERTS_OUT(3)
+STRIX_MOE_EXPERTS_ELSEWHERE(std::uint16_t)
+#endif
+#undef STRIX_MOE_EXPERTS_ELSEWHERE
 
 // Tile trait of the projection above (exact_tiled_expert_projection_kernel): the same dots, one thread per
 // (pair, output) walking the fixed tree depth-first over operands stored in tile order. Bitwise to the wave form by
@@ -1462,10 +1668,15 @@ constexpr bool exact_tile_kind(WeightKind kind) { return kind != WeightKind::h32
 inline constexpr strix::lever::Decl exact_grouped_tile_slab_lever{
     .name = "moe_exact_grouped_tile_slab64", .env = "STRIX_MOE_EXACT_TILE_SLAB64", .exactness = strix::lever::Exactness::bitwise,
     .default_on = true, .source = "moe_exact_grouped_selftest grouped == serial bytes with both slab plans"};
-bool exact_grouped_tile_wide_slab() {
+}  // namespace
+#if STRIX_MOE_EXPERTS_IN(0)
+bool moe_experts_tu::exact_grouped_tile_wide_slab() {
     static const bool on = strix::lever::select(exact_grouped_tile_slab_lever, {}).on;
     return on;
 }
+#endif
+namespace {
+using moe_experts_tu::exact_grouped_tile_wide_slab;
 
 template <typename In>
 void exact_grouped_project_tile(WeightKind kind, ExactAddr<const In> input, std::uint32_t K, std::uint32_t E, const void* w,
@@ -1505,10 +1716,37 @@ void exact_grouped_project_tile(WeightKind kind, ExactAddr<const In> input, std:
 #undef STRIX_EXACT_TILE_TERMS
     check_hip(hipGetLastError(), "exact grouped tile projection");
 }
+// Parts that do not launch an input type forward its dispatch: FP32 input is part 4's, BF16 input part 5's.
+#define STRIX_MOE_EXPERTS_ELSEWHERE(In) \
+    template <> void exact_grouped_project_tile<In>(WeightKind kind, ExactAddr<const In> input, std::uint32_t K, std::uint32_t E, \
+        const void* w, std::uint32_t width, std::uint32_t outs, const std::uint32_t* offsets, const std::uint32_t* pairs, \
+        ExactAddr<float> out, std::uint32_t out_offset, std::uint32_t out_group, const std::uint32_t* status, hipStream_t stream) { \
+        moe_experts_tu::exact_grouped_project_tile<In>(kind, input.base, input.row, input.slot, K, E, w, width, outs, offsets, pairs, \
+            out.base, out.row, out.slot, out_offset, out_group, status, stream); \
+    }
+#if STRIX_MOE_EXPERTS_OUT(4)
+STRIX_MOE_EXPERTS_ELSEWHERE(float)
+#endif
+#if STRIX_MOE_EXPERTS_OUT(5)
+STRIX_MOE_EXPERTS_ELSEWHERE(std::uint16_t)
+#endif
+#undef STRIX_MOE_EXPERTS_ELSEWHERE
 
 // Whole grouped chain of `count` rows (gate/up, activation, down and merge all grouped): the serial chain's values
 // (known-window exact rows on the serial chain, exact_serial_rows_enqueue, and moe_exact_grouped_selftest). The status
 // word is sticky across consecutive row chunks: only the first chunk clears it with the counts.
+#if STRIX_MOE_EXPERTS_OUT(6)
+template <typename Storage>
+void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32_t count,
+    ExactAddr<const Storage> inputs, ExactAddr<const std::uint32_t> routes, ExactAddr<const float> route_weights,
+    ExactAddr<Storage> outputs, WeightKind gate_kind, const void* gate, WeightKind up_kind, const void* up, bool fused,
+    WeightKind down_kind, const void* down, void* workspace, std::uint64_t workspace_bytes, hipStream_t stream,
+    bool clear_status = true, int tile_mode = -1) {
+    moe_experts_tu::enqueue_exact_grouped_moe<Storage>(c, count, inputs.base, inputs.row, inputs.slot, routes.base, routes.row,
+        routes.slot, route_weights.base, route_weights.row, route_weights.slot, outputs.base, outputs.row, outputs.slot,
+        gate_kind, gate, up_kind, up, fused, down_kind, down, workspace, workspace_bytes, stream, clear_status, tile_mode);
+}
+#else
 template <typename Storage>
 void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32_t count,
     ExactAddr<const Storage> inputs, ExactAddr<const std::uint32_t> routes, ExactAddr<const float> route_weights,
@@ -1575,9 +1813,11 @@ void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32
         ExactAddr<const float>{dots, static_cast<std::uint64_t>(K) * H, H}, route_weights, outputs, K, H, status);
     check_hip(hipGetLastError(), "exact grouped merge");
 }
+#endif
 
 
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+#if STRIX_MOE_EXPERTS_IN(0)
 // Integer classification avoids finite-math assumptions and never mutates the
 // graph aggregate except by OR. Each CTA snapshots the sticky status atomically
 // before its barrier; bad producers cannot expose indeterminate scratch values.
@@ -1756,22 +1996,30 @@ __global__ __launch_bounds__(1024) void q4k_a8_serial_tail_kernel(const float* r
         merge_deferred_moe_first_error(*record, final_status, static_cast<DeferredMoeDomain>(domain));
     }
 }
+#endif
+}  // namespace
+#if STRIX_MOE_EXPERTS_IN(0)
 // STRIX_MOE_R1_GLUE_FUSE (default on): the serial Q4K A8 experts step with A8 down runs its glue in two launches
 // (moe_q4k_a8::enqueue_serial_prologue_probe and q4k_a8_serial_tail_kernel) instead of nine (accumulation/status clear,
 // validate_routes_kernel, the probe's route check and quantizer, merge, finite scan, commit and the deferred status
 // publication). Eager deferred-status execution only. Off with STRIX_MOE_R1_GLUE_FUSE=0, under the baseline and
 // STRIX_QPF2K_DEFAULTS=0.
-bool moe_r1_glue_fuse_enabled() {
+bool moe_experts_tu::moe_r1_glue_fuse_enabled() {
     static const bool on = qpf2k::long_context_item_enabled("STRIX_MOE_R1_GLUE_FUSE", false);
     return on && !qpf2k::baseline;
 }
 // STRIX_MOE_R1_TAIL_FOLD (default on, needs the glue fuse): the separate one-CTA tail above goes away; the A8 down
 // launch merges its own slot partials (strix/moe_slot_merge.hpp, bitwise the same tail). 48 fewer launches per
 // Qwen MoE token. Off with STRIX_MOE_R1_TAIL_FOLD=0 (the two-launch glue), the baseline or STRIX_QPF2K_DEFAULTS=0.
-bool moe_r1_tail_fold_enabled() {
+bool moe_experts_tu::moe_r1_tail_fold_enabled() {
     static const bool on = qpf2k::long_context_item_enabled("STRIX_MOE_R1_TAIL_FOLD", false);
     return on && !qpf2k::baseline;
 }
+#endif
+namespace {
+using moe_experts_tu::moe_r1_glue_fuse_enabled;
+using moe_experts_tu::moe_r1_tail_fold_enabled;
+#if STRIX_MOE_EXPERTS_IN(0)
 void enqueue_serial_tail_for_test(bool fused, const float* rawdots, const std::uint32_t* routes,
     const float* route_weights, std::uint32_t hidden_size, std::uint32_t experts, std::uint32_t top_k,
     float* accumulation, std::uint16_t* output, std::uint32_t* status, void* record, hipStream_t stream) {
@@ -1792,6 +2040,7 @@ void enqueue_serial_tail_for_test(bool fused, const float* rawdots, const std::u
     }
     check_hip(hipGetLastError(), "Q4K A8 serial tail test enqueue");
 }
+#endif
 void require_q51_slot_eager_stream(hipStream_t stream) {
     if (hip_graph_status()!=nullptr)
         throw std::invalid_argument("slot-parallel Q5_1 down admits eager execution only");
@@ -1941,6 +2190,7 @@ PreparedQ4kA8 prepare_q4k_a8(const HipMoeExpertsLauncherConfig& config,
     return result;
 }
 
+#if STRIX_MOE_EXPERTS_IN(0)
 template <typename Storage>
 void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
     const ExecutionBufferAddress& route_indices,
@@ -2128,6 +2378,7 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
         tensors.down.manifest->ggml_type == 8U && config.q4k_a8_stats)
         config.q4k_a8_stats->a8_down_q80_legacy_submissions.fetch_add(1,std::memory_order_relaxed);
 }
+#endif
 #endif
 
 struct PreparedMoeExperts {
@@ -2355,6 +2606,11 @@ void preflight_moe_experts(const ExecutionDispatchContext& context, void* user_d
     (void)prepare_moe_experts(context, user_data);
 }
 
+#if STRIX_MOE_EXPERTS_OUT(0)
+void launch_moe_experts(const ExecutionDispatchContext& context, void* user_data) {
+    moe_experts_tu::launch_moe_experts(context, user_data);
+}
+#else
 void launch_moe_experts(const ExecutionDispatchContext& context, void* user_data) {
     if (context.logical_rows == 0U) return;
     const auto prepared = prepare_moe_experts(context, user_data, true);
@@ -2382,6 +2638,7 @@ void launch_moe_experts(const ExecutionDispatchContext& context, void* user_data
     }
     throw std::logic_error("unreachable routed-expert activation storage");
 }
+#endif
 
 std::string kernel_id(
     const ExecutionBindingRequest& request,
@@ -2486,6 +2743,161 @@ void validate_q51_slot_kernel_id(std::string_view id, const HipMoeExpertsLaunche
 }
 
 }  // namespace
+
+// Cross-part entry points (head of the file): each is defined by the part that owns the launches behind it.
+#if STRIX_MOE_EXPERTS_OWNS(0)
+template <typename Storage>
+void moe_experts_tu::launch_typed(const HipMoeExpertsLauncherConfig& config, const ExecutionBufferAddress& hidden,
+    const ExecutionBufferAddress& route_indices, const ExecutionBufferAddress& route_weights,
+    const ExecutionBufferAddress& output, const ExecutionBufferAddress& temporary, const RoutedTensors& tensors,
+    const std::uint32_t* producer_status, const H256RoutedBanks& h256) {
+    ::strix::launch_typed<Storage>(config, hidden, route_indices, route_weights, output, temporary, tensors, producer_status, h256);
+}
+template void moe_experts_tu::launch_typed<float>(const HipMoeExpertsLauncherConfig&, const ExecutionBufferAddress&, const ExecutionBufferAddress&,
+    const ExecutionBufferAddress&, const ExecutionBufferAddress&, const ExecutionBufferAddress&, const RoutedTensors&,
+    const std::uint32_t*, const H256RoutedBanks&);
+template void moe_experts_tu::launch_typed<std::uint16_t>(const HipMoeExpertsLauncherConfig&, const ExecutionBufferAddress&, const ExecutionBufferAddress&,
+    const ExecutionBufferAddress&, const ExecutionBufferAddress&, const ExecutionBufferAddress&, const RoutedTensors&,
+    const std::uint32_t*, const H256RoutedBanks&);
+void moe_experts_tu::launch_moe_experts(const ExecutionDispatchContext& context, void* user_data) {
+    ::strix::launch_moe_experts(context, user_data);
+}
+void moe_experts_tu::enqueue_deferred_moe_status(const std::uint32_t* local, DeferredMoeDomain domain) {
+    ::strix::enqueue_deferred_moe_status(local, domain);
+}
+template <typename Input>
+void moe_experts_tu::launch_projection_by_kind(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t slot,
+    const RuntimeTensorBinding& weights, std::uint32_t input_width, std::uint32_t output_width, std::uint32_t experts,
+    float* output, const std::uint32_t* status) {
+    ::strix::launch_projection_by_kind<Input>(kind, input, routes, slot, weights, input_width, output_width, experts, output, status);
+}
+template void moe_experts_tu::launch_projection_by_kind<float>(WeightKind, const float*, const std::uint32_t*, std::uint32_t, const RuntimeTensorBinding&,
+    std::uint32_t, std::uint32_t, std::uint32_t, float*, const std::uint32_t*);
+template void moe_experts_tu::launch_projection_by_kind<std::uint16_t>(WeightKind, const std::uint16_t*, const std::uint32_t*, std::uint32_t, const RuntimeTensorBinding&,
+    std::uint32_t, std::uint32_t, std::uint32_t, float*, const std::uint32_t*);
+template <typename Output>
+void moe_experts_tu::launch_down_by_kind(WeightKind kind, const float* intermediate, const std::uint32_t* routes, const float* route_weights,
+    std::uint32_t slot, const RuntimeTensorBinding& weights, std::uint32_t intermediate_size, std::uint32_t hidden_size,
+    std::uint32_t experts, Output* output, const std::uint32_t* status) {
+    ::strix::launch_down_by_kind<Output>(kind, intermediate, routes, route_weights, slot, weights, intermediate_size, hidden_size, experts, output, status);
+}
+template void moe_experts_tu::launch_down_by_kind<float>(WeightKind, const float*, const std::uint32_t*, const float*, std::uint32_t,
+    const RuntimeTensorBinding&, std::uint32_t, std::uint32_t, std::uint32_t, float*, const std::uint32_t*);
+void moe_experts_tu::launch_batched_routed_activation(dim3 grid, hipStream_t stream, float* slots, std::uint32_t intermediate_size,
+    const std::uint32_t* status) {
+    STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel, grid, dim3(kThreads), 0, stream, slots, intermediate_size,
+        status);
+}
+#endif
+#if STRIX_MOE_EXPERTS_OWNS(1)
+template <bool StageH32, typename Input>
+void moe_experts_tu::launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
+    const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
+    std::uint32_t output_width, std::uint32_t experts, float* slots, const std::uint32_t* status, bool pair,
+    bool dot2, bool fused_activation) {
+    ::strix::launch_wave_rows_gate_up<StageH32, Input>(kind, input, routes, top_k, gate, up, input_width, output_width, experts, slots, status, pair, dot2, fused_activation);
+}
+template void moe_experts_tu::launch_wave_rows_gate_up<true, float>(WeightKind, const float*, const std::uint32_t*, std::uint32_t,
+    const RuntimeTensorBinding&, const RuntimeTensorBinding&, std::uint32_t, std::uint32_t, std::uint32_t, float*,
+    const std::uint32_t*, bool, bool, bool);
+template void moe_experts_tu::launch_wave_rows_gate_up<false, float>(WeightKind, const float*, const std::uint32_t*, std::uint32_t,
+    const RuntimeTensorBinding&, const RuntimeTensorBinding&, std::uint32_t, std::uint32_t, std::uint32_t, float*,
+    const std::uint32_t*, bool, bool, bool);
+template void moe_experts_tu::launch_wave_rows_gate_up<false, std::uint16_t>(WeightKind, const std::uint16_t*, const std::uint32_t*, std::uint32_t,
+    const RuntimeTensorBinding&, const RuntimeTensorBinding&, std::uint32_t, std::uint32_t, std::uint32_t, float*,
+    const std::uint32_t*, bool, bool, bool);
+void moe_experts_tu::launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint32_t* routes,
+    const float* route_weights, std::uint32_t top_k, const RuntimeTensorBinding& weights,
+    std::uint32_t intermediate_size, std::uint32_t hidden_size, std::uint32_t experts, float* output,
+    const std::uint32_t* status, bool pair, bool dot2, bool stage_h32) {
+    ::strix::launch_wave_rows_down(kind, slots, routes, route_weights, top_k, weights, intermediate_size, hidden_size, experts, output, status, pair, dot2, stage_h32);
+}
+template <typename Input>
+void moe_experts_tu::launch_wave_rows_stage_h32_input(const Input* input, std::uint64_t input_row, std::uint64_t input_slot, float* output,
+    std::uint64_t output_row, std::uint64_t output_slot, std::uint32_t width, std::uint32_t rows,
+    const std::uint32_t* status) {
+    ::strix::launch_wave_rows_stage_h32_input(ExactAddr<const Input>{input, input_row, input_slot},
+        ExactAddr<float>{output, output_row, output_slot}, width, rows, status);
+}
+template void moe_experts_tu::launch_wave_rows_stage_h32_input<float>(const float*, std::uint64_t, std::uint64_t, float*, std::uint64_t,
+    std::uint64_t, std::uint32_t, std::uint32_t, const std::uint32_t*);
+template void moe_experts_tu::launch_wave_rows_stage_h32_input<std::uint16_t>(const std::uint16_t*, std::uint64_t, std::uint64_t, float*, std::uint64_t,
+    std::uint64_t, std::uint32_t, std::uint32_t, const std::uint32_t*);
+template <typename Storage>
+void moe_experts_tu::launch_h256_routed_rows(const HipMoeExpertsLauncherConfig& c, const H256RoutedBanks& banks,
+    const Storage* input, float* activation, const std::uint32_t* routes, const float* route_weights,
+    float* slots, float* output, const std::uint32_t* status) {
+    ::strix::launch_h256_routed_rows<Storage>(c, banks, input, activation, routes, route_weights, slots, output, status);
+}
+template void moe_experts_tu::launch_h256_routed_rows<float>(const HipMoeExpertsLauncherConfig&, const H256RoutedBanks&, const float*, float*,
+    const std::uint32_t*, const float*, float*, float*, const std::uint32_t*);
+template void moe_experts_tu::launch_h256_routed_rows<std::uint16_t>(const HipMoeExpertsLauncherConfig&, const H256RoutedBanks&, const std::uint16_t*, float*,
+    const std::uint32_t*, const float*, float*, float*, const std::uint32_t*);
+#endif
+#if STRIX_MOE_EXPERTS_OWNS(2) || STRIX_MOE_EXPERTS_OWNS(3)
+template <typename In>
+void moe_experts_tu::exact_grouped_project(WeightKind kind, const In* input, std::uint64_t input_row, std::uint64_t input_slot,
+    std::uint32_t K, std::uint32_t E, const void* w, std::uint32_t width, std::uint32_t outs, const std::uint32_t* offsets,
+    const std::uint32_t* pairs, float* out, std::uint64_t out_row, std::uint64_t out_slot, std::uint32_t out_offset,
+    const std::uint32_t* status, hipStream_t stream, const void* w_hi, std::uint32_t split) {
+    ::strix::exact_grouped_project<In>(kind, ExactAddr<const In>{input, input_row, input_slot}, K, E, w, width, outs, offsets,
+        pairs, ExactAddr<float>{out, out_row, out_slot}, out_offset, status, stream, w_hi, split);
+}
+#if STRIX_MOE_EXPERTS_OWNS(2)
+template void moe_experts_tu::exact_grouped_project<float>(WeightKind, const float*, std::uint64_t, std::uint64_t, std::uint32_t,
+    std::uint32_t, const void*, std::uint32_t, std::uint32_t, const std::uint32_t*, const std::uint32_t*, float*, std::uint64_t,
+    std::uint64_t, std::uint32_t, const std::uint32_t*, hipStream_t, const void*, std::uint32_t);
+#else
+template void moe_experts_tu::exact_grouped_project<std::uint16_t>(WeightKind, const std::uint16_t*, std::uint64_t, std::uint64_t, std::uint32_t,
+    std::uint32_t, const void*, std::uint32_t, std::uint32_t, const std::uint32_t*, const std::uint32_t*, float*, std::uint64_t,
+    std::uint64_t, std::uint32_t, const std::uint32_t*, hipStream_t, const void*, std::uint32_t);
+#endif
+#endif
+#if STRIX_MOE_EXPERTS_OWNS(4) || STRIX_MOE_EXPERTS_OWNS(5)
+template <typename In>
+void moe_experts_tu::exact_grouped_project_tile(WeightKind kind, const In* input, std::uint64_t input_row, std::uint64_t input_slot,
+    std::uint32_t K, std::uint32_t E, const void* w, std::uint32_t width, std::uint32_t outs, const std::uint32_t* offsets,
+    const std::uint32_t* pairs, float* out, std::uint64_t out_row, std::uint64_t out_slot, std::uint32_t out_offset,
+    std::uint32_t out_group, const std::uint32_t* status, hipStream_t stream) {
+    ::strix::exact_grouped_project_tile<In>(kind, ExactAddr<const In>{input, input_row, input_slot}, K, E, w, width, outs,
+        offsets, pairs, ExactAddr<float>{out, out_row, out_slot}, out_offset, out_group, status, stream);
+}
+#if STRIX_MOE_EXPERTS_OWNS(4)
+template void moe_experts_tu::exact_grouped_project_tile<float>(WeightKind, const float*, std::uint64_t, std::uint64_t, std::uint32_t,
+    std::uint32_t, const void*, std::uint32_t, std::uint32_t, const std::uint32_t*, const std::uint32_t*, float*, std::uint64_t,
+    std::uint64_t, std::uint32_t, std::uint32_t, const std::uint32_t*, hipStream_t);
+#else
+template void moe_experts_tu::exact_grouped_project_tile<std::uint16_t>(WeightKind, const std::uint16_t*, std::uint64_t, std::uint64_t, std::uint32_t,
+    std::uint32_t, const void*, std::uint32_t, std::uint32_t, const std::uint32_t*, const std::uint32_t*, float*, std::uint64_t,
+    std::uint64_t, std::uint32_t, std::uint32_t, const std::uint32_t*, hipStream_t);
+#endif
+#endif
+#if STRIX_MOE_EXPERTS_OWNS(6)
+template <typename Storage>
+void moe_experts_tu::enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32_t count, const Storage* inputs,
+    std::uint64_t inputs_row, std::uint64_t inputs_slot, const std::uint32_t* routes, std::uint64_t routes_row,
+    std::uint64_t routes_slot, const float* route_weights, std::uint64_t route_weights_row, std::uint64_t route_weights_slot,
+    Storage* outputs, std::uint64_t outputs_row, std::uint64_t outputs_slot, WeightKind gate_kind, const void* gate,
+    WeightKind up_kind, const void* up, bool fused, WeightKind down_kind, const void* down, void* workspace,
+    std::uint64_t workspace_bytes, hipStream_t stream, bool clear_status, int tile_mode) {
+    ::strix::enqueue_exact_grouped_moe<Storage>(c, count, ExactAddr<const Storage>{inputs, inputs_row, inputs_slot},
+        ExactAddr<const std::uint32_t>{routes, routes_row, routes_slot},
+        ExactAddr<const float>{route_weights, route_weights_row, route_weights_slot},
+        ExactAddr<Storage>{outputs, outputs_row, outputs_slot}, gate_kind, gate, up_kind, up, fused, down_kind, down, workspace,
+        workspace_bytes, stream, clear_status, tile_mode);
+}
+template void moe_experts_tu::enqueue_exact_grouped_moe<std::uint16_t>(const HipMoeExpertsLauncherConfig&, std::uint32_t, const std::uint16_t*, std::uint64_t,
+    std::uint64_t, const std::uint32_t*, std::uint64_t, std::uint64_t, const float*, std::uint64_t, std::uint64_t, std::uint16_t*,
+    std::uint64_t, std::uint64_t, WeightKind, const void*, WeightKind, const void*, bool, WeightKind, const void*, void*,
+    std::uint64_t, hipStream_t, bool, int);
+void moe_experts_tu::launch_exact_grouped_activation_h32(dim3 grid, hipStream_t stream, float* slots, std::uint64_t slots_row,
+    std::uint64_t slots_slot, std::uint32_t top_k, std::uint32_t intermediate_size, const std::uint32_t* status) {
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_grouped_activation_kernel<ExactAddr, true>), grid, dim3(kThreads), 0,
+        stream, ExactAddr<float>{slots, slots_row, slots_slot}, top_k, intermediate_size, status);
+}
+#endif
+
+#if STRIX_MOE_EXPERTS_IN(0)
 
 void register_hip_moe_experts_kernel_variant(
     const ModelContract& model,
@@ -2815,10 +3227,12 @@ void enqueue(Shape shape, const Bindings& bindings, Mode mode, hipStream_t strea
 }
 } // namespace moe_batched_activation_diagnostic
 #endif
+#endif  // part 0
 
 }  // namespace strix
 
 namespace strix {
+#if STRIX_MOE_EXPERTS_IN(6)
 namespace {
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
 // Window unions of 2/4/8 rows; cohort unions of several sessions' windows of 16 or 32 rows take their row
@@ -4873,6 +5287,8 @@ std::array<double, 2> known_moe_commit_combine_selftest(std::uint32_t rows, std:
     throw std::invalid_argument("commit + combine self-test requires built A8 runtime");
 #endif
 }
+#endif  // part 6
+#if STRIX_MOE_EXPERTS_IN(0)
 std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32_t down_ggml_type, std::uint32_t seed,
     std::uint32_t chunk_rows, int tile_mode) {
     // Qwen4-35B-A3B routed geometry; BF16 streams; separate Q4_K gate/up; Q4_K, Q5_K, Q6_K or Q5_1 down (the Q4_K file).
@@ -4992,9 +5408,11 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     for (std::size_t i = 0; i < x.size(); ++i) if (x[i] != y[i]) differing += 1.0;
     return {static_cast<double>(x.size()), differing, static_cast<double>(serial_ms), static_cast<double>(grouped_ms)};
 }
+#endif  // part 0
 } // namespace strix
 
 namespace strix {
+#if STRIX_MOE_EXPERTS_IN(0)
 namespace {
 void mtp_moe_range(MtpDeviceView v,std::uint64_t required,unsigned alignment) {
     if(!v.address || !v.allocation_generation || v.bytes<required || v.address%alignment ||
@@ -5110,7 +5528,9 @@ void enqueue_q4k_a8_serial_tail_for_test(bool fused, const float* rawdots, const
         record, static_cast<hipStream_t>(stream));
 }
 #endif
+#endif  // part 0
 
+#if STRIX_MOE_EXPERTS_IN(6)
 namespace moe_wave_rows_probe {
 namespace {
 struct DeviceBytes {
@@ -5350,9 +5770,14 @@ Result run_typed(const Case& c, Rng& rng) {
     result.gate_up_bytes = slot_bytes;
     result.gate_up_differing_bytes = differing(download(ref_slots, slot_bytes), download(wave_slots, slot_bytes));
     if (gk == WeightKind::q4_k && c.hidden % 256U == 0U && !c.pair) {
+#if STRIX_MOE_EXPERTS_IN(0)
         STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel,
             dim3((c.intermediate + kThreads - 1U) / kThreads, c.top_k), dim3(kThreads), 0, stream,
             static_cast<float*>(wave_slots.p), c.intermediate, st);
+#else  // part 6: the kernel is part 0's
+        moe_experts_tu::launch_batched_routed_activation(dim3((c.intermediate + kThreads - 1U) / kThreads, c.top_k), stream,
+            static_cast<float*>(wave_slots.p), c.intermediate, st);
+#endif
         check_hip(hipGetLastError(), "wave-rows probe separate activation");
         check_hip(hipMemsetAsync(ref_slots.p, 0xFF, slot_bytes, stream), "wave-rows probe poison fused slots");
         launch_wave_rows_gate_up(gk, in, r, c.top_k, bg, bu, c.hidden, c.intermediate, c.experts,
@@ -5378,4 +5803,8 @@ Result run(const Case& c, std::uint64_t seed) {
     return c.bf16_input ? run_typed<std::uint16_t>(c, rng) : run_typed<float>(c, rng);
 }
 }  // namespace moe_wave_rows_probe
+#endif  // part 6
 } // namespace strix
+#if defined(STRIX_MOE_EXPERTS_PART)
+#pragma clang diagnostic pop
+#endif

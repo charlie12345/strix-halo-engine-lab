@@ -9,7 +9,10 @@
 // the process layers.
 // Startup compatibility exports remain visible to the environment and child processes.
 //
-// Header-only, host-only, no device types.
+// Host-only, no device types. Everything here is inline except the registry table: registry() and find() are
+// defined in src/levers_registry.cpp (library strix_levers_registry, cmake/StrixLeversRegistry.cmake), the one
+// translation unit that compiles strix/levers_registry.inc. A target that calls registry(), find() or
+// capture_process() links that library (strix_core carries it); every other use stays header-only.
 
 #include "strix/env_flags.hpp"
 
@@ -35,17 +38,11 @@ struct Desc {
     std::string_view name, type, default_value, tier, doc;
 };
 
-inline constexpr Desc kRegistry[] = {
-#include "strix/levers_registry.inc"
-};
+// The generated rows, sorted by name. Out of line so that adding a switch recompiles one translation unit.
+[[nodiscard]] std::span<const Desc> registry() noexcept;
 
-[[nodiscard]] inline std::span<const Desc> registry() noexcept { return kRegistry; }
-
-[[nodiscard]] inline const Desc* find(std::string_view name) noexcept {
-    const auto it = std::lower_bound(std::begin(kRegistry), std::end(kRegistry), name,
-                                     [](const Desc& d, std::string_view n) { return d.name < n; });
-    return it != std::end(kRegistry) && it->name == name ? &*it : nullptr;
-}
+// The row of one switch, nullptr when the name is not registered.
+[[nodiscard]] const Desc* find(std::string_view name) noexcept;
 
 enum class Source { resolver, adapter, environment };
 

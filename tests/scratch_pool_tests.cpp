@@ -133,6 +133,30 @@ void out_of_room() {
     require(Counting::live_bytes == 0, "trim returns every buffer");
 }
 
+// No room with buffers still parked (below the parked budget, so acquire() went straight to new capacity): the pool
+// drains them and serves the request from them, or frees them for it, before it reports no room.
+void out_of_room_drains_parked() {
+    Counting::reset();
+    TestPool pool;
+    Counting::limit = 2U * kMinBytes;
+    void* a = pool.acquire(kMinBytes);
+    void* b = pool.acquire(kMinBytes);
+    pool.release(a);
+    pool.release(b);
+    require(pool.stats().parked == 2 && Counting::drains == 0, "two parked buffers, under the budget");
+    void* c = pool.acquire(kMinBytes);
+    require((c == a || c == b) && Counting::drains == 1 && Counting::frees == 0 && pool.stats().parked == 0,
+            "no room: the parked buffers drain and one serves the request");
+    pool.release(c);
+    void* big = pool.acquire(2U * kMinBytes);  // no drained buffer holds it: both are freed for it
+    require(big != nullptr && Counting::drains == 2 && Counting::frees == 2 && Counting::live_bytes == 2U * kMinBytes,
+            "no room: drained capacity is freed for a larger request");
+    require(pool.acquire(kMinBytes) == nullptr, "nullptr only when nothing parked or reusable is left to give back");
+    pool.release(big);
+    pool.trim();
+    require(Counting::live_bytes == 0, "trim returns every buffer");
+}
+
 void threads() {
     Counting::reset();
     TestPool pool;
@@ -159,6 +183,7 @@ int main() {
         steady_state_is_amortised();
         byte_budget_and_fit();
         out_of_room();
+        out_of_room_drains_parked();
         threads();
     } catch (const std::exception& e) {
         std::cerr << "scratch pool tests: " << e.what() << '\n';

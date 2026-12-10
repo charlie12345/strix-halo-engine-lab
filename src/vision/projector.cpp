@@ -21,7 +21,9 @@ bool Encoder::project_device() {
     return on;
 }
 
-bool Encoder::project_packed_device() { return EncoderForms::from_env().packed_project; }
+// The packed projector is a form of the device projector: with STRIX_VISION_PROJECT_DEVICE=0 it is off whatever
+// STRIX_VISION_PROJECT_PACKED says, so no adapter reports resident hidden rows to the host projector.
+bool Encoder::project_packed_device() { return project_device() && EncoderForms::from_env().packed_project; }
 
 const char* Encoder::effective_arithmetic(const EncoderOptions& o) {
     // One interned string per option set (32 of them), built once: the pointers stay valid for the process.

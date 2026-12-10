@@ -871,8 +871,11 @@ struct Encoder::Impl {
         }
     }
     // Split operand in one pass (EncoderForms::hilo): a hi and a lo chain per column tile, so a work-group holds at
-    // most four column tiles (eight accumulators stay in registers); a dead tile of the last column block is computed
-    // and never stored. `flags` are the store bits of the finished sum (no kSum: the store gets hi + lo).
+    // most four column tiles (eight accumulators). They do not all stay in registers: the recorded build of the
+    // four-tile form spills 231 VGPRs (480 B of scratch) and the two-tile form 57 (120 B), see
+    // tools/kernel_scratch_allowance.txt; read the generated code before timing this form. A dead tile of the last
+    // column block is computed and never stored. `flags` are the store bits of the finished sum (no kSum: the store
+    // gets hi + lo).
     void launch_hilo(const Panel& p, const float* x, unsigned rows, float* y, unsigned flags = 0U, float* dst = nullptr,
                      unsigned dstride = 0U) const {
         const GemmArgs a{x, p.w.as<const _Float16>(), y, p.inp, rows, p.n16, p.n16 / 16U, 0U, dst, p.b.as<const float>(), failure.as<unsigned>(),

@@ -38,8 +38,8 @@ struct Stats {
 // Device: static void* allocate(std::size_t) (nullptr: no room), static void free(void*), static void synchronize().
 template <class Device> class Pool {
 public:
-    // A device buffer of at least `bytes` (bytes > 0). nullptr when the device has no room (after a drain and a
-    // release of every reusable buffer were tried).
+    // A device buffer of at least `bytes` (bytes > 0). nullptr when the device has no room (after a drain of the
+    // parked buffers and a release of every reusable buffer were tried: see allocate()).
     void* acquire(std::size_t bytes) {
         if (bytes == 0) return nullptr;
         const std::size_t want = size_class(bytes);
@@ -127,7 +127,20 @@ private:
     void* allocate(std::size_t want) {
         void* p = Device::allocate(want);
         if (p == nullptr) {
-            // No room: give the device back what the pool holds reusable, then try once more.
+            // No room. The parked buffers first: the caller holds the mutex, so none is parked during this wait and
+            // one device drain covers them all. One of them may serve the request as it is.
+            if (!parked_.empty()) {
+                Device::synchronize();
+                ++stats_.drains;
+                for (const Buffer& b : parked_) {
+                    reusable_bytes_ += b.bytes;
+                    reusable_.push_back(b);
+                }
+                parked_.clear();
+                parked_bytes_ = 0;
+                if (void* q = take(want)) return q;
+            }
+            // Then give the device back what the pool holds reusable, and try once more.
             for (const Buffer& b : reusable_) Device::free(b.p);
             stats_.frees += reusable_.size();
             reusable_.clear();

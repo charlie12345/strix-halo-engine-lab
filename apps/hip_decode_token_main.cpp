@@ -2111,6 +2111,8 @@ static int run_decode_entry(
             weight_index, admitted_weights, strix::weight::Backend::hip, kernel, *qsa_output_plans);
         if (!weight_status) throw std::runtime_error("Qwen QSA output weight plan: " + weight_status.detail);
     }
+    // --dflash: the arm settles its MTP options before the route is validated (qwen_dflash_binding.hpp).
+    strix::qwen_dflash::resolve(options);
     strix::decode_cli::validate_resolved_mtp_cli(options);
 #if defined(STRIX_MTP_MODEL_QUALIFICATION_RUNNER)
     if(target_input_export)strix::tests::validate_mtp_target_input_export(options,true);
@@ -3982,13 +3984,23 @@ static int run_decode_entry(
     strix::EagerExecutionDispatcher& target_dispatcher = output_dispatcher
         ? static_cast<strix::EagerExecutionDispatcher&>(*output_dispatcher)
         : native_dispatcher;
-    // --dflash DIR: the block drafter's acceptance arm (qwen_dflash_binding.hpp). Without the option nothing is
-    // built and the serial steps keep their dispatcher.
+    // --dflash DIR (qwen_dflash_binding.hpp): the acceptance arm wraps the serial steps' dispatcher; the speculation
+    // arm is bound to the MTP route's parents below. Without the option nothing is built and the serial steps keep
+    // their dispatcher.
     std::unique_ptr<strix::qwen_dflash::Binding> dflash_binding;
+    std::unique_ptr<strix::qwen_dflash::Speculation> dflash_speculation;
     strix::qwen_dflash::validate(options);
-    if (!options.dflash_directory.empty()) {
+    switch (strix::qwen_dflash::arm(options)) {
+    case strix::qwen_dflash::Arm::acceptance:
         dflash_binding = std::make_unique<strix::qwen_dflash::Binding>(options, model, manifest,
             model_residency.binding(), target_dispatcher);
+        break;
+    case strix::qwen_dflash::Arm::speculation:
+        dflash_speculation = std::make_unique<strix::qwen_dflash::Speculation>(options, model, manifest,
+            model_residency.binding(), compiled);
+        break;
+    case strix::qwen_dflash::Arm::none:
+        break;
     }
     strix::EagerExecutionDispatcher& dispatcher = dflash_binding ? dflash_binding->dispatcher() : target_dispatcher;
     std::unique_ptr<strix::HipSerialGraph> graph;
@@ -4841,6 +4853,8 @@ static int run_decode_entry(
         auto parents = std::make_shared<strix::decode_cli::MtpDecodeTargetParents>(
             experiment_owner, launcher_catalog, std::move(owned_ple), ple_history_hash_contract);
         parents->assets = ple_mtp_assets;
+        // --dflash speculation arm: the request's state (HTTP: slot 0) proposes from the block drafter.
+        if (dflash_speculation) dflash_speculation->bind(*parents);
         if (compiled_prefill && !strix::decode_cli::mtp_tiled_prompt(options)) {
             if (!prefill_dispatcher || !prefill_scratch) throw std::logic_error("MTP split prefill lacks its prompt launchers");
             parents->prompt.compiled = &*compiled_prefill;

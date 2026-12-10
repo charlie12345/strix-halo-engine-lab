@@ -1,8 +1,11 @@
 // The block drafter as the proposal source of a greedy verify window, host only:
 //   - spec::dflash::PostMixTapLedger (strix/spec/dflash/post_mix_ledger.hpp): rows ahead of the frontier, prefix
 //     commits, layer-major blocks, rewinds, restarts and the closing rules;
+//   - the windowed plane (commit_through(end, window), serves, base, generation) and the rows a tiled prompt block
+//     taps for it (prefill_tap_rows): prompts of 16 to 1,048,576 rows in blocks of 64 to 16,384 leave the plane serving
+//     the first anchor after them;
 //   - spec::dflash::BlockProposalController (strix/spec/dflash/block_proposal.hpp): synchronisation, declines,
-//     restarts, the learned row acceptance;
+//     restarts, the learned row acceptance, the optional committed_ids / round operations;
 //   - greedy token identity: a host target with a recurrent state and a per-row KV history, verified by a window that
 //     evaluates [pending, proposal...], commits the accepted prefix plus the target's next id and rolls the rest back
 //     (the HipMtpWindowVerifier contract), against target-only greedy decoding. Rejections at row 0, row 1, row k and
@@ -457,11 +460,159 @@ void controller_rules() {
     check(rows.at(3U) > 0.9, "controller: accepted rows raise their estimate");
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Windowed plane
+void ledger_window_rules() {
+    using Capture = PostMixTapLedger::Capture;
+    using strix::spec::dflash::prefill_tap_rows;
+    {
+        // window 0 is the strict commit.
+        PostMixTapLedger l(2U, 64U);
+        (void)l.capture(0U, 0U);
+        check(!l.commit_through(1U, 0U) && !l.closed().empty(), "window: window 0 keeps the closing commit");
+    }
+    {
+        // An untapped committed row raises the base instead of closing; the plane serves once its held rows cover the
+        // drafter's context.
+        PostMixTapLedger l(2U, 256U);
+        const auto generation = l.generation();
+        for (std::uint64_t p = 0U; p < 4U; ++p)
+            for (unsigned t = 0U; t < 2U; ++t) (void)l.capture(t, p);
+        check(l.commit_through(4U, 8U) && l.base() == 0U && l.serves(4U, 8U), "window: tapped rows are held from 0");
+        check(l.generation() == generation, "window: plain commits keep the generation");
+        // Rows 4 .. 9 are committed without taps (a restored prefix), 10 .. 11 with taps.
+        for (std::uint64_t p = 10U; p < 12U; ++p)
+            for (unsigned t = 0U; t < 2U; ++t) (void)l.capture(t, p);
+        check(l.commit_through(12U, 8U) && l.closed().empty() && l.base() == 10U, "window: untapped rows raise the base");
+        check(l.generation() != generation, "window: a raised base changes the generation");
+        check(!l.serves(12U, 8U) && l.serves(12U, 2U), "window: the held rows must cover the context");
+        check(!l.serves(11U, 2U), "window: only the committed frontier is served");
+        for (std::uint64_t p = 12U; p < 18U; ++p) {
+            for (unsigned t = 0U; t < 2U; ++t) (void)l.capture(t, p);
+            check(l.commit_through(p + 1U, 8U), "window: serial rows commit");
+            check(l.serves(p + 1U, 8U) == (p + 1U >= 18U), "window: served from the first anchor the held rows cover");
+        }
+        // A partly tapped row is not held.
+        (void)l.capture(0U, 18U);
+        for (unsigned t = 0U; t < 2U; ++t) (void)l.capture(t, 19U);
+        check(l.commit_through(20U, 8U) && l.base() == 19U, "window: a partly tapped row is not held");
+        // A commit behind the frontier (a restored prefix, no row computed) rewinds and keeps the rows before it.
+        const auto resumed = l.generation();
+        check(l.commit_through(19U, 8U) && l.closed().empty() && l.committed() == 19U && l.base() == 19U &&
+              l.generation() != resumed, "window: a commit behind the frontier rewinds without closing");
+        for (unsigned t = 0U; t < 2U; ++t) (void)l.capture(t, 19U);
+        check(l.commit_through(20U, 8U) && l.base() == 19U, "window: the resumed row is held again");
+        // A rewind below the base lowers it; position 0 restarts.
+        const auto before = l.generation();
+        check(l.capture(0U, 5U) == Capture::store && l.committed() == 5U && l.base() == 5U && l.generation() != before,
+              "window: a rewind below the base holds nothing below the resumed row");
+        check(l.capture(0U, 0U) == Capture::restart && l.base() == 0U && l.committed() == 0U,
+              "window: position 0 starts a new sequence");
+        check(PostMixTapLedger::window_floor(100U, 8U) == 92U && PostMixTapLedger::window_floor(5U, 8U) == 0U &&
+              PostMixTapLedger::window_floor(100U, 0U) == 0U, "window: the floor of an anchor's context");
+    }
+    {
+        const auto all = prefill_tap_rows(0U, 64U, 2048U);
+        check(all.first == 0U && !all.sequence_start, "prefill rows: a block inside the context taps every row");
+        const auto first = prefill_tap_rows(0U, 4096U, 2048U);
+        check(first.first == 2048U && first.sequence_start, "prefill rows: the first block also taps the sequence start");
+        const auto later = prefill_tap_rows(4096U, 4096U, 2048U);
+        check(later.first == 2048U && !later.sequence_start, "prefill rows: a later block taps its last rows");
+        const auto whole = prefill_tap_rows(0U, 16384U, 0U);
+        check(whole.first == 0U && !whole.sequence_start, "prefill rows: keep 0 taps every row");
+    }
+    // A tiled prompt of `prompt` rows in blocks of `block` rows followed by a serial suffix (the rows past the last
+    // whole block), tapped as prefill_tap_rows says, layer-major inside a block: the plane serves the first anchor
+    // after the prompt and every anchor after it, and holds no more than the drafter's context plus one block's rows.
+    const std::uint64_t window = 2048U;
+    for (const std::uint64_t block : {64ULL, 256ULL, 4096ULL, 16384ULL})
+        for (const std::uint64_t prompt : {16ULL, 63ULL, 64ULL, 65ULL, 255ULL, 256ULL, 300ULL, 2047ULL, 2048ULL, 2049ULL,
+                                           4096ULL, 5000ULL, 16384ULL, 32768ULL, 40000ULL, 131072ULL, 1048576ULL}) {
+            PostMixTapLedger l(5U, 1048576U + 64U);
+            std::uint64_t stored = 0U;
+            std::uint64_t at = 0U;
+            for (; at + block <= prompt; at += block) {
+                const auto rows = prefill_tap_rows(at, static_cast<std::uint32_t>(block), window);
+                for (unsigned t = 0U; t < 5U; ++t) {
+                    if (rows.sequence_start) (void)l.capture(t, at), ++stored;
+                    for (std::uint64_t r = rows.first; r < block; ++r) (void)l.capture(t, at + r), ++stored;
+                }
+            }
+            for (; at < prompt; ++at)
+                for (unsigned t = 0U; t < 5U; ++t) (void)l.capture(t, at), ++stored;
+            const bool ok = l.commit_through(prompt, window) && l.closed().empty() && l.serves(prompt, window);
+            if (!ok) std::fprintf(stderr, "  block %llu prompt %llu base %llu\n", static_cast<unsigned long long>(block),
+                                  static_cast<unsigned long long>(prompt), static_cast<unsigned long long>(l.base()));
+            check(ok, "prefill rows: the plane serves the first anchor after a tiled prompt");
+            check(stored <= 5U * (prompt / block + 1U) * (std::min(block, window) + 1U) + 5U * block,
+                  "prefill rows: a block stores at most its last context rows");
+            // Generated rows keep it served.
+            for (std::uint64_t p = prompt; p < prompt + 4U; ++p) {
+                for (unsigned t = 0U; t < 5U; ++t) (void)l.capture(t, p);
+                check(l.commit_through(p + 1U, window) && l.serves(p + 1U, window), "prefill rows: generated rows keep it served");
+            }
+        }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Optional controller operations
+struct HookOps {
+    std::vector<std::uint32_t> fed;        // committed_ids, in order
+    std::vector<std::uint64_t> fed_at;
+    unsigned rounds = 0U;
+    double last_ms = -1.0;
+    std::uint32_t last_verified = 0U;
+    bool fail_ids = false;
+    [[nodiscard]] bool commit_through(std::uint64_t) { return true; }
+    [[nodiscard]] std::string closed() const { return {}; }
+    void restart(std::uint32_t, std::uint64_t) {}
+    void draft(std::uint32_t depth, std::vector<std::uint32_t>& out) { out.assign(depth, 5U); }
+    void accept(std::span<const std::uint32_t>) {}
+    [[nodiscard]] std::uint32_t max_depth() const { return 7U; }
+    void committed_ids(std::uint64_t position, std::span<const std::uint32_t> ids) {
+        if (fail_ids) throw std::runtime_error("feed");
+        fed.insert(fed.end(), ids.begin(), ids.end());
+        fed_at.push_back(position);
+    }
+    void round(const BlockCycle& cycle, double ms) {
+        ++rounds;
+        last_ms = ms;
+        last_verified = cycle.verified;
+    }
+};
+
+void controller_hooks() {
+    BlockProposalController<HookOps> c(HookOps{});
+    BlockProposal out;
+    // A foreign cycle reports its ids and no round.
+    const std::vector<std::uint32_t> foreign{11U, 12U};
+    c.committed(BlockCycle{1U, 8U, foreign, 2U, 1U, false});
+    check(c.ops().fed == foreign && c.ops().fed_at == std::vector<std::uint64_t>{8U} && c.ops().rounds == 0U,
+          "hooks: a foreign cycle feeds its ids and prices no round");
+    // A cycle the controller drafted reports both, the round with a non-negative wall.
+    c.propose(12U, 10U, 3U, out);
+    check(out.tokens.size() == 3U, "hooks: a proposal");
+    const std::vector<std::uint32_t> ours{5U, 5U, 9U};
+    c.committed(BlockCycle{12U, 10U, ours, 3U, 2U, true});
+    check(c.ops().fed.size() == 5U && c.ops().fed_at.back() == 10U, "hooks: its own cycle feeds its ids");
+    check(c.ops().rounds == 1U && c.ops().last_ms >= 0.0 && c.ops().last_verified == 3U && c.stats().rounds == 1U,
+          "hooks: its own cycle prices one round");
+    // A failing operation stops the source; the target's cycle is never thrown into.
+    BlockProposalController<HookOps> f(HookOps{});
+    f.ops().fail_ids = true;
+    f.committed(BlockCycle{1U, 8U, foreign, 2U, 1U, false});
+    check(f.stats().failed && !f.stats().closed.empty(), "hooks: a failing operation stops the source");
+    f.propose(12U, 10U, 3U, out);
+    check(out.tokens.empty(), "hooks: a stopped source proposes nothing");
+}
+
 }  // namespace
 
 int main() {
     ledger_rules();
+    ledger_window_rules();
     controller_rules();
+    controller_hooks();
     identity_rejection_positions();
     identity_full_blocks();
     identity_eos_and_narrow_windows();

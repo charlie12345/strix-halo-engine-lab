@@ -4715,6 +4715,14 @@ static int run_decode_entry(
             known_group_backend = std::make_unique<strix::HipKnownPromptBackend>(known_group_owner, session,
                 known_group_memory->scratch, model.vocab_size, original_work_device);
         }
+        // --dflash acceptance arm: the prompt rows these owners compute outside the serial dispatcher reach the
+        // drafter's tap plane (qwen_dflash_binding.hpp, Binding::observe). Nothing is installed without the arm.
+        if (dflash_binding) {
+            const auto& owner_plan = compiled_prefill ? *compiled_prefill : compiled;
+            if (known_prefix_owner) dflash_binding->observe(*known_prefix_owner, owner_plan);
+            for (const auto& tail : known_tail_owners) dflash_binding->observe(*tail, owner_plan);
+            if (known_group_owner) dflash_binding->observe(*known_group_owner, owner_plan);
+        }
         // Sessions use the registry without legacy prefix lookup/capture in every arm.
         if(!options.cache_activation->automatic_path) {
         const bool rtx_state_registry = session_cache_enabled || (!strix::decode_cli::prefix_state_cache_requested(options) &&

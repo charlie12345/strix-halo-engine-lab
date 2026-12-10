@@ -902,8 +902,18 @@ struct BlockSplitQualification {
 // (strix/spec/target_tap.hpp, e.g. TargetTapPoint::post_mix_stream0 at the model's tap layers); the drafter refuses a
 // contract that does not serve its config's tap layers and row width.
 // Optional shortlist head (HIP, STRIX_DFLASH_SHORTLIST_HEAD): shortlist::Geometry shortlist_geometry() (the static
-// rows and the model's control ranges over vocab_out()) and const std::uint16_t* shortlist_head_table(), BF16
-// [vocab_out()][hidden] head rows with logits = rows . table^T (spec/dflash/shortlist_head_kernel.hpp).
+// rows and the model's control ranges over vocab_out()), shortlist::PressureConfig shortlist_pressure() and one of
+//   plane form     bool shortlist_plane_bind(); void shortlist_plane_update(std::span<const shortlist::TailUpdate>);
+//                  void head_shortlist(const float* rows, unsigned count, float* logits): the adapter scores the
+//                  candidates with its own head into the logit plane [count][vocab_out()] and masks every other id
+//                  (row_ops::shortlist_masked_logit), and the pass ranks the plane with the top-k of a full pass. A
+//                  candidate's logit is the adapter's full-head logit, and no head image is built;
+//   image form     const std::uint16_t* shortlist_head_table(), BF16 [vocab_out()][hidden] head rows with logits =
+//                  rows . table^T through the scalar reference scorer (spec/dflash/shortlist_head_kernel.hpp).
+// Optional embedding in the checkpoint layout: row_ops::TableRows embed_rows() (Q8_0, Q5_1, Q4_K, Q6_K, BF16, FP16,
+// FP32 rows read in place); embed_table() is then unused.
+// Optional width planner policy: std::optional<WidthPlannerConfig> width_planner_policy() (or the unconditional
+// WidthPlannerConfig width_planner_config()).
 // Optional graph binding: graph_context_rows() gives the largest width for
 // which padding rounded dense inputs preserves the live rows' arithmetic.
 // graph_identity() identifies any mutable target bindings captured by head().
@@ -2832,7 +2842,16 @@ private:
     // place when the adapter lends one (embed_q8(): no BF16 copy of the table exists).
     template <class Launch>
     void with_embed_block(std::uint32_t token, float* output, Launch&& launch) {
-        if constexpr (requires(Target& target) { { target.embed_q8() } -> std::convertible_to<device_ops::Q8Rows>; }) {
+        if constexpr (requires(Target& target) {
+                          { target.embed_rows() } -> std::convertible_to<device_ops::TableRows>;
+                      }) {
+            const device_ops::TableRows table = target_.embed_rows();
+            if (!table.valid() || table.width != c_.hidden || table.rows < c_.vocab)
+                throw std::invalid_argument("DFlash resident: the target's embedding table is not [vocab][hidden]");
+            launch(device_ops::TableEmbedBlock{table, token, c_.mask_token, c_.hidden, output});
+        } else if constexpr (requires(Target& target) {
+                                 { target.embed_q8() } -> std::convertible_to<device_ops::Q8Rows>;
+                             }) {
             const device_ops::Q8Rows table = target_.embed_q8();
             if (!table.valid() || table.width != c_.hidden || table.rows < c_.vocab)
                 throw std::invalid_argument("DFlash resident: the target's Q8_0 embedding is not [vocab][hidden]");
@@ -2847,6 +2866,10 @@ private:
     }
     [[nodiscard]] static device_ops::Q8EmbedBlocks lane_blocks(const device_ops::Q8EmbedBlock& block,
                                                                const device_ops::LaneInput* lanes, unsigned rows) {
+        return {block, lanes, rows};
+    }
+    [[nodiscard]] static device_ops::TableEmbedBlocks lane_blocks(const device_ops::TableEmbedBlock& block,
+                                                                  const device_ops::LaneInput* lanes, unsigned rows) {
         return {block, lanes, rows};
     }
 
@@ -2880,8 +2903,8 @@ private:
         bool ranked = false;
 #if defined(__HIPCC__)
         if (shortlist_pass_) {
-            score_shortlist_rows(rows, k);
-            ranked = true;
+            // Plane form: the adapter's own head over the candidates, ranked below like a full pass.
+            ranked = score_shortlist_rows(rows, k);
         } else if (w6_head_.base) {
             const std::array head{device_ops::w6::Projection{w6_head_, logits_.data(), true}};
             project_w6(rows, k, c_.hidden, head);
@@ -3567,6 +3590,18 @@ private:
             config.block = c_.block;
             config.lanes = lane_slots_;
             width_planner_.emplace(config);
+        } else if constexpr (requires(const Target& target) {
+                                 { target.width_planner_policy() } -> std::convertible_to<std::optional<WidthPlannerConfig>>;
+                             }) {
+            if (std::optional<WidthPlannerConfig> config = target_.width_planner_policy()) {
+                // The planner prices at most the rows the policy's route verifies; the drafter's block bounds it.
+                config->block = std::min(config->block == 0U ? c_.block : config->block, c_.block);
+                config->solo_verify_rows = std::min(config->solo_verify_rows == 0U ? config->block
+                                                                                   : config->solo_verify_rows,
+                                                    config->block);
+                config->lanes = lane_slots_;
+                width_planner_.emplace(*config);
+            }
         }
     }
     [[nodiscard]] ResidentWidthPlanner& bound_width_planner() {
@@ -3621,7 +3656,27 @@ private:
 
     void bind_shortlist_head() {
 #if defined(__HIPCC__)
-        if constexpr (requires(Target& target) {
+        if constexpr (requires(Target& target, std::span<const shortlist::TailUpdate> updates, const float* rows,
+                               float* logits) {
+                          { target.shortlist_geometry() } -> std::convertible_to<shortlist::Geometry>;
+                          { target.shortlist_pressure() } -> std::convertible_to<shortlist::PressureConfig>;
+                          { target.shortlist_plane_bind() } -> std::convertible_to<bool>;
+                          target.shortlist_plane_update(updates);
+                          target.head_shortlist(rows, 1U, logits);
+                      }) {
+            const shortlist::Geometry geometry = target_.shortlist_geometry();
+            const shortlist::PressureConfig pressure = target_.shortlist_pressure();
+            if (!geometry.valid() || geometry.vocab != vocab_out_ || !target_.shortlist_plane_bind())
+                throw std::invalid_argument("STRIX_DFLASH_SHORTLIST_HEAD=1: the target's shortlist geometry does not "
+                                            "cover its head vocabulary");
+            shortlist_.emplace(geometry, pressure, lane_slots_, nullptr, c_.hidden, proposal_rows(), plan_.top_k,
+                               stream_);
+            // The control ids are candidates from the first pass on.
+            shortlist_->tail.clear();
+            shortlist::control_updates(geometry, shortlist_->tail);
+            target_.shortlist_plane_update(shortlist_->tail);
+            return;
+        } else if constexpr (requires(Target& target) {
                           { target.shortlist_geometry() } -> std::convertible_to<shortlist::Geometry>;
                           { target.shortlist_pressure() } -> std::convertible_to<shortlist::PressureConfig>;
                           { target.shortlist_head_table() } -> std::convertible_to<const std::uint16_t*>;
@@ -3636,10 +3691,14 @@ private:
             shortlist_.emplace(geometry, pressure, lane_slots_, table, c_.hidden, proposal_rows(), plan_.top_k,
                                stream_);
             return;
+        } else {
+            throw std::invalid_argument("STRIX_DFLASH_SHORTLIST_HEAD=1: the target adapter supplies no shortlist head "
+                                        "(shortlist_geometry, shortlist_pressure and a plane or a head table)");
         }
-#endif
+#else
         throw std::invalid_argument("STRIX_DFLASH_SHORTLIST_HEAD=1: the target adapter supplies no shortlist head "
                                     "(shortlist_geometry, shortlist_pressure, shortlist_head_table; HIP drafter)");
+#endif
     }
 
     // Decide the head of the solo pass anchored at `anchor` (the solo slot's last committed id). True: the pass runs
@@ -3677,12 +3736,37 @@ private:
         state.tail.clear();
         const auto& geometry = state.head.table().geometry();
         for (const auto& update : state.pending) state.tail.push_back(shortlist::tail_update(geometry, update));
+        if (!state.table) {
+            plane_shortlist_update(state.tail);
+            return;
+        }
         state.gather(state.tail, c_.hidden, stream_, "gather DFlash hot-rare head rows");
     }
 
-    // Fused score + top-k of the shortlist candidates into unary_ / cand_ (the layout top_k writes).
-    void score_shortlist_rows(const float* rows, unsigned k) {
+    // The plane form's adapter calls (a no-op for an adapter that supplies the image form).
+    void plane_shortlist_update([[maybe_unused]] std::span<const shortlist::TailUpdate> rows) {
+        if constexpr (requires(Target& target) { target.shortlist_plane_update(rows); })
+            target_.shortlist_plane_update(rows);
+    }
+    [[nodiscard]] bool plane_shortlist_rows([[maybe_unused]] const float* rows, [[maybe_unused]] unsigned k) {
+        if constexpr (requires(Target& target, float* logits) { target.head_shortlist(rows, k, logits); }) {
+            target_.head_shortlist(rows, k, logits_.data());
+            return true;
+        } else {
+            return false;
+        }
+    }
+
+    // The shortlist candidates of `k` proposal rows. Image form: fused score + top-k into unary_ / cand_ (the layout
+    // top_k writes), returns true. Plane form: the adapter's head logits of the candidates in logits_, every other id
+    // masked; returns false (the caller ranks the plane).
+    [[nodiscard]] bool score_shortlist_rows(const float* rows, unsigned k) {
         auto& state = *shortlist_;
+        if (!state.table) {
+            if (!plane_shortlist_rows(rows, k))
+                throw std::logic_error("DFlash resident: a shortlist pass without a head image or a plane");
+            return false;
+        }
         const auto K = plan_.top_k;
         const shortlist::Image image{state.head.table().geometry(), state.table, state.tail_rows.data(),
                                      state.tail_ids.data(), c_.hidden};
@@ -3692,6 +3776,7 @@ private:
         device_ops::check(shortlist::launch_fused_top(K, k, top, stream_), "DFlash shortlist head");
         device_ops::transform<true>(k, top.merge(K, unary_.data(), cand_.data()), stream_,
                                     "DFlash shortlist top-k merge");
+        return true;
     }
 #endif
 
@@ -3906,11 +3991,16 @@ private:
                        const std::uint16_t* head_table, unsigned hidden, std::size_t rows, unsigned top_k,
                        device_ops::gpu::Stream stream)
             : head(geometry, lanes, pressure), table(head_table),
-              tail_rows(std::size_t{geometry.tail_rows()} * hidden), tail_ids(geometry.tail_rows()),
-              updates(geometry.tail_rows()), part_values(rows * segments * top_k), part_ids(part_values.span().size()),
+              // head_table == nullptr: the plane form (the adapter keeps the candidate ids and scores them itself),
+              // so the packed tail image is one unused row.
+              tail_rows(head_table ? std::size_t{geometry.tail_rows()} * hidden : std::size_t{1}),
+              tail_ids(head_table ? std::size_t{geometry.tail_rows()} : std::size_t{1}),
+              updates(head_table ? std::size_t{geometry.tail_rows()} : std::size_t{1}),
+              part_values(head_table ? rows * segments * top_k : std::size_t{1}), part_ids(part_values.span().size()),
               fed(std::max(lanes, 1U), 0U) {
             pending.reserve(geometry.dynamic_rows);
             tail.reserve(geometry.tail_rows());
+            if (!head_table) return;
             // Every dynamic slot starts empty; the control rows are gathered once, here.
             const std::vector<std::uint32_t> empty(geometry.tail_rows(), shortlist::kNoToken);
             device_ops::gpu::copy(tail_ids.data(), empty.data(), empty.size() * sizeof(std::uint32_t),
@@ -3934,7 +4024,7 @@ private:
             device_ops::gpu::synchronize(stream);
         }
         shortlist::Head head;
-        const std::uint16_t* table;  // the target's BF16 head rows
+        const std::uint16_t* table;  // the target's BF16 head rows (nullptr: the plane form)
         device_ops::gpu::Buffer<std::uint16_t> tail_rows;  // packed tail image: control rows, then dynamic slots
         device_ops::gpu::Buffer<std::uint32_t> tail_ids;
         device_ops::gpu::Buffer<shortlist::TailUpdate> updates;

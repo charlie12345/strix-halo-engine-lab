@@ -37,6 +37,15 @@ policy. The adapter supplies them through `shortlist_geometry()`, `shortlist_pre
 nothing is compiled in. The serve layer must also report each lane's prompt and committed ids
 (`observe_prompt_tokens`, `observe_committed_tokens`). Otherwise the lane's pass holds the full head (`unfed`).
 
+An adapter may supply the plane form instead of a head table (`shortlist_plane_bind()`, `shortlist_plane_update()`,
+`head_shortlist()`): it scores the candidates with its own head into the logit plane and masks every other id, and
+the pass ranks the plane with the top-k of a full pass. A candidate's logit is then the adapter's full-head logit of
+that id, and no head image is built. The post-mix adapter (`spec::dflash::PostMixDrafter`) binds this form over the
+head it reads in place or over a head image its binding holds (`spec::dflash::DraftHead`), and feeds the head itself:
+the ids it observes on the acceptance arm, the ids of every committed cycle on the speculation arm. A model's binding
+may turn the lever on when the switch is unset (`PostMixDrafterBinding::shortlist_default`); an explicit `0` keeps the
+full head on every pass.
+
 ## `STRIX_DFLASH_RAGGED_HEAD`
 
 When a cohort pass has lanes with different proposal counts, only their live rows are packed for the head and the

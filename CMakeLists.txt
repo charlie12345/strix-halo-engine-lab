@@ -3214,6 +3214,13 @@ if(BUILD_TESTING)
     target_link_libraries(strix-dflash-post-mix-shadow-tests PRIVATE strix_spec_dflash)
     strix_target_warnings(strix-dflash-post-mix-shadow-tests)
     add_test(NAME strix-dflash-post-mix-shadow-tests COMMAND strix-dflash-post-mix-shadow-tests)
+    # Which target rows of a Qwen request reach the block drafter's tap plane (apps/qwen_dflash_taps.hpp): the tap
+    # step of each tap point (block-input included) on serial, verify-window and tiled prompt block rows. Host only.
+    add_executable(strix-qwen-dflash-taps-tests tests/qwen_dflash_taps_tests.cpp)
+    target_include_directories(strix-qwen-dflash-taps-tests PRIVATE include apps)
+    target_compile_features(strix-qwen-dflash-taps-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-qwen-dflash-taps-tests)
+    add_test(NAME strix-qwen-dflash-taps-tests COMMAND strix-qwen-dflash-taps-tests)
     add_executable(strix-dflash-block-verify-tests tests/dflash_block_verify_tests.cpp)
     target_include_directories(strix-dflash-block-verify-tests PRIVATE include)
     target_compile_features(strix-dflash-block-verify-tests PRIVATE cxx_std_20)
@@ -5656,7 +5663,8 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     set_target_properties(strix-inkling2-mini-hip PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
 
     # Resident block drafter over a post-mix tap target (strix/spec/dflash/post_mix_drafter.hpp): the one HIP
-    # instantiation of the shared drafter for a target that lends Q8_0 tables. An entry point binds it through the host
+    # instantiation of the shared drafter for a target that lends its tables in their checkpoint layout (Q8_0, Q5_1,
+    # Q4_K, Q6_K, BF16, F16, F32 rows read in place). An entry point binds it through the host
     # interface and compiles no drafter kernel itself.
     add_library(strix_spec_dflash_post_mix_hip STATIC src/spec/dflash/post_mix_drafter.hip)
     target_include_directories(strix_spec_dflash_post_mix_hip PUBLIC include PRIVATE src "${STRIX_HIP_INCLUDE_DIR}")

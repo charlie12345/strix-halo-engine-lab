@@ -145,7 +145,8 @@ require_width_identity = true
 served_speculation_floor = true
 # Block-diffusion drafter of this checkpoint (DFlash 2; the shared drafter of src/spec/dflash): a directory with
 # config.json + model.safetensors, 5 layers, taps = one H-wide row of the residual after layers 19, 23, 27, 31, 35
-# (--dflash-tap stream0 | mean | block-input; stream0 by default, the trained row is not yet established on a device),
+# (--dflash-tap stream0 | mean | block-input; block_drafter_tap below is the default: the collapsed row the next layer
+# feeds its first block, the row with the highest acceptance of the three in the acceptance arm's device comparison),
 # causal block rows. Bound by --dflash DIR (apps/qwen_dflash_binding.hpp) as the external block proposal source of
 # the MTP route's greedy verify windows (speculation arm: --dflash-speculate, the default under the fast and turbo
 # profiles), or as the acceptance arm of the serial route (--dflash-score-only). It is not one of `arms`: the MTP
@@ -153,6 +154,7 @@ served_speculation_floor = true
 # engine.
 block_drafter = "dflash2"
 block_drafter_repo = "RadixArk/Qwen4-35B-A3B-Dflash2"
+block_drafter_tap = "block-input"
 
 # Fixed served depth band (serve::FixedServeDepth, CohortConfig::fixed_depth_rows), HIP FAST/TURBO: a batched round
 # whose fixed shape fits these rows offers every live lane its structural depth, with no price or floor (the engine
@@ -206,11 +208,15 @@ shortlist_static_rows = 32768
 shortlist_dynamic_rows = 4096
 shortlist_control = [248044, 248320]
 
-# Shortlist head of the block drafter (STRIX_DFLASH_SHORTLIST_HEAD, off by default): the ids below static_rows, the
-# control range and dynamic_rows hot-rare slots are scored instead of the 248,320-row head; a lane that misses
-# miss_trigger times in miss_window committed ids returns to the full head. Draft values without a device receipt:
-# the control range is declared from the end-of-sequence id up and has not been checked against the tokenizer.
+# Shortlist head of the block drafter (STRIX_DFLASH_SHORTLIST_HEAD): the ids below static_rows, the control range and
+# dynamic_rows hot-rare slots are scored instead of the 248,320-row head; a lane that misses miss_trigger times in
+# miss_window committed ids returns to the full head. default_on: the --dflash binding of this model runs it under
+# the fast and turbo profiles when the switch is unset (STRIX_DFLASH_SHORTLIST_HEAD=0 restores the full head on every
+# pass). Drafts only: the target verifies every emitted id, so the generated ids do not depend on it. Values without
+# a device receipt of the gain: the control range is declared from the end-of-sequence id up and has not been checked
+# against the tokenizer.
 [drafter.policy.block_shortlist]
+default_on = true
 static_rows = 98304
 dynamic_rows = 4096
 control_begin = 248044

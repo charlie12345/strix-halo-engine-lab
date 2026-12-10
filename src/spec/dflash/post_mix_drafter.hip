@@ -1,14 +1,17 @@
 // The one instantiation of the resident block drafter over a post-mix tap target
 // (strix/spec/dflash/post_mix_drafter.hpp). Every kernel here is a shared drafter kernel; the target adapter lends
-// its Q8_0 tables and the committed tap plane. Home: shared (src/spec/dflash).
+// its tables in their checkpoint layout and the committed tap plane. Home: shared (src/spec/dflash).
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/spec/dflash/post_mix_drafter.hpp"
 
 #include "spec/dflash/post_mix_target.hpp"
 
+#include <array>
 #include <chrono>
+#include <cstdio>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace strix::spec::dflash {
@@ -18,6 +21,49 @@ namespace {
 using Stream = device_ops::gpu::Stream;
 
 [[nodiscard]] Stream native(void* stream) noexcept { return static_cast<Stream>(stream); }
+
+// The optional forms of the resident drafter this adapter binds (dflash_resident.hpp selects each by its signature,
+// so a drifted signature would silently bind the incumbent form): the in-place embedding table, the shortlist plane
+// and the width planner policy.
+static_assert(requires(PostMixTarget& target) { { target.embed_rows() } -> std::convertible_to<row_ops::TableRows>; });
+static_assert(requires(PostMixTarget& target, std::span<const shortlist::TailUpdate> updates, const float* rows,
+                       float* logits) {
+    { target.shortlist_geometry() } -> std::convertible_to<shortlist::Geometry>;
+    { target.shortlist_pressure() } -> std::convertible_to<shortlist::PressureConfig>;
+    { target.shortlist_plane_bind() } -> std::convertible_to<bool>;
+    target.shortlist_plane_update(updates);
+    target.head_shortlist(rows, 1U, logits);
+});
+static_assert(requires(const PostMixTarget& target) {
+    { target.width_planner_policy() } -> std::convertible_to<std::optional<WidthPlannerConfig>>;
+});
+
+// A lent table of the binding as the drafter reads it. Throws on a type or a width the drafter does not read.
+[[nodiscard]] row_ops::TableRows table(const std::uint8_t* bytes, std::uint32_t rows, std::uint32_t width,
+                                       std::uint32_t ggml_type, const char* what) {
+    row_ops::TableRows out{bytes, rows, width, row_ops::TableFormat::q8_0};
+    if (!row_ops::table_format_of_ggml(ggml_type, out.format) || !out.valid())
+        throw std::invalid_argument(std::string("post-mix drafter: ") + what + " is not a resident table of a layout "
+                                    "the drafter reads in place (Q8_0, Q5_1, Q4_K, Q6_K, BF16, F16, F32)");
+    return out;
+}
+
+// The switch lookup the resident drafter resolves its levers through: the process environment, with the model's
+// shortlist default supplied while STRIX_DFLASH_SHORTLIST_HEAD is unset.
+[[nodiscard]] profile::Lookup lever_lookup(const PostMixDrafterBinding& b) {
+    const bool tiered = b.tier == profile::Name::fast || b.tier == profile::Name::turbo;
+    auto geometry = b.shortlist;
+    geometry.vocab = b.vocab;
+    const bool by_default = b.shortlist_default && tiered && geometry.valid() && b.pressure.window != 0U &&
+                            b.pressure.window_miss_trigger != 0U;
+    return [by_default](const char* key) -> const char* {
+        const char* value = profile::environment(profile::Lookup{}, key);
+        if (by_default && (value == nullptr || *value == '\0') &&
+            std::string_view(key) == profile::drafter::kShortlistHeadEnv)
+            return "1";
+        return value;
+    };
+}
 
 // The drafter's config against the target it is bound to, before any device memory is taken.
 [[nodiscard]] Config admitted_config(const PostMixDrafterBinding& b) {
@@ -44,15 +90,36 @@ using Stream = device_ops::gpu::Stream;
     facts.tap_layers.assign(config.target_layers.begin(), config.target_layers.end());
     facts.point = b.tap_point;
     facts.max_positions = b.max_positions;
+    // A draft reads the plane rows of the drafter's sliding context (window 0: every committed row).
+    facts.window = config.window;
     facts.shortlist = b.shortlist;
+    facts.shortlist.vocab = b.vocab;
     facts.pressure = b.pressure;
     facts.projector = b.projector;
+    facts.head = b.head;
+    facts.width_planner = b.width_planner;
     auto state = std::make_shared<PostMixState>(std::move(facts), native(b.stream));
-    state->bind_tables({b.embed_q8, b.embed_rows, b.hidden}, {b.head_q8, b.vocab, b.hidden});
+    const auto embed = table(b.embed, b.embed_rows, b.hidden, b.embed_ggml_type, "the token embedding");
+    const auto head = b.head != nullptr && b.head_table == nullptr
+        ? row_ops::TableRows{}
+        : table(b.head_table, b.vocab, b.hidden, b.head_ggml_type, "the output head");
+    state->bind_tables(embed, head);
     return state;
 }
 
 }  // namespace
+
+std::uint64_t post_mix_table_bytes(std::uint32_t ggml_type, std::uint32_t rows, std::uint32_t width) noexcept {
+    row_ops::TableFormat format{};
+    if (!row_ops::table_format_of_ggml(ggml_type, format) || rows == 0U || width == 0U ||
+        width % row_ops::TableRows::block_values(format) != 0U)
+        return 0U;
+    return row_ops::TableRows::byte_size(format, rows, width);
+}
+const char* post_mix_table_name(std::uint32_t ggml_type) noexcept {
+    row_ops::TableFormat format{};
+    return row_ops::table_format_of_ggml(ggml_type, format) ? row_ops::table_format_name(format) : "unsupported";
+}
 
 // The drafter operations of the speculation arm (spec::dflash::BlockProposalController).
 struct SpeculationOps {
@@ -63,18 +130,51 @@ struct SpeculationOps {
     void draft(std::uint32_t depth, std::vector<std::uint32_t>& out);
     void accept(std::span<const std::uint32_t> emitted);
     [[nodiscard]] std::uint32_t max_depth() const;
+    void committed_ids(std::uint64_t position, std::span<const std::uint32_t> ids);
+    void round(const spec::BlockCycle& cycle, double cycle_ms);
+};
+
+// Rounds of the width planner on the speculation arm.
+struct WidthStats {
+    std::uint64_t planned = 0U;       // rounds the planner priced (its cost model held a measured launch)
+    std::uint64_t uncalibrated = 0U;  // rounds before the first measured launch
+    std::uint64_t would_cut = 0U, rows_cut = 0U;  // planned rounds the plan shortens / proposals it removes
+    std::uint64_t applied = 0U;       // rounds the cut was applied (width_cut)
 };
 
 struct PostMixDrafter::Impl {
     explicit Impl(const PostMixDrafterBinding& b)
         : config(admitted_config(b)), state(make_state(b, config)),
-          drafter(PostMixTarget{state}, b.directory, b.tier), shadow(config.block - 1U) {}
+          drafter(PostMixTarget{state}, b.directory, b.tier, {}, 1U, 0U, 0U, lever_lookup(b)),
+          shadow(config.block - 1U), width_cut(b.width_cut),
+          head_name(b.head != nullptr ? std::string(b.head->identity())
+                                      : std::string(post_mix_table_name(b.head_ggml_type)) + "-in-place") {}
+
+    // The plane the drafter projected its context from is the plane it would read now: the sequence was not
+    // restarted or rewound under it, so a new anchor continues the projection instead of rebuilding it.
+    [[nodiscard]] bool context_holds(std::uint64_t position) const noexcept {
+        return started && state->generation() == generation && drafter.projected_tap_frontier() <= position;
+    }
+    void start(std::uint32_t anchor, std::uint64_t position) {
+        if (!context_holds(position)) drafter.restart_sequence();
+        drafter.start(anchor, static_cast<std::uint32_t>(position));
+        generation = state->generation();
+        started = true;
+    }
 
     Config config;
     std::shared_ptr<PostMixState> state;
     Resident<PostMixTarget> drafter;
     PostMixShadow shadow;
     bool started = false;
+    std::uint64_t generation = 0U;   // the plane generation the drafter's context was projected under
+    std::uint64_t unserved_at = 0U;  // the frontier of the last refused commit (SpeculationOps::closed)
+    std::uint64_t fed_end = 0U;      // the frontier the shortlist head's feed has reached
+    bool fed = false;
+    bool width_cut = false;
+    double draft_ms = 0.0;           // wall of the last draft (enqueue + id read), for the planner's cost model
+    WidthStats width;
+    std::string head_name;
     std::vector<std::uint32_t> none;
     std::shared_ptr<BlockProposalController<SpeculationOps>> speculation;
 };
@@ -84,20 +184,61 @@ struct PostMixDrafter::Impl {
 // The plane's capacity (PostMixDrafterBinding::max_positions, 32-bit) bounds every committed position.
 bool SpeculationOps::commit_through(std::uint64_t end) {
     auto& state = *self->state;
+    self->unserved_at = end;
     device_ops::check(hipDeviceSynchronize(), "post-mix drafter: tap completion");
-    return state.commit_through(end) && state.healthy() && state.committed() == end;
+    return state.commit_through(end) && state.healthy() && state.serves(end);
 }
-std::string SpeculationOps::closed() const { return self->state->closed(); }
+std::string SpeculationOps::closed() const { return self->state->unserved(self->unserved_at); }
 void SpeculationOps::restart(std::uint32_t anchor, std::uint64_t position) {
-    self->drafter.restart_sequence();
-    self->drafter.start(anchor, static_cast<std::uint32_t>(position));
-    self->started = true;
+    if (position > UINT32_MAX) throw std::invalid_argument("post-mix drafter: the position exceeds the drafter's range");
+    self->start(anchor, position);
+    // The anchor is the lane's last committed id: report it unless a committed cycle already did.
+    if (!self->fed || self->fed_end != position) {
+        const std::array<std::uint32_t, 1> id{anchor};
+        self->drafter.observe_committed_tokens(0U, id);
+        self->fed = true;
+        self->fed_end = position;
+    }
 }
 void SpeculationOps::draft(std::uint32_t depth, std::vector<std::uint32_t>& out) {
+    const auto begin = std::chrono::steady_clock::now();
     self->drafter.draft(self->none, depth, out);
+    self->draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+    if (!self->drafter.width_planner_bound() || out.empty()) return;
+    // The verify width of this round from the pass's own selector probabilities. The plan is priced only once the
+    // cost model holds a measured verify launch; until then every drafted row is proposed.
+    auto& planner = self->drafter.width_planner();
+    planner.observe_draft_ms(self->draft_ms);
+    if (!planner.optimizer().cost_model().calibrated()) {
+        ++self->width.uncalibrated;
+        return;
+    }
+    const auto plan = self->drafter.solo_width_plan();
+    ++self->width.planned;
+    // At least one proposal: a round without one is left to the owner's drafts and costs the drafter its step.
+    const auto keep = std::max<std::size_t>(1U, std::min<std::size_t>(plan.width.draft_count, out.size()));
+    if (keep >= out.size()) return;
+    ++self->width.would_cut;
+    self->width.rows_cut += out.size() - keep;
+    if (!self->width_cut) return;
+    ++self->width.applied;
+    out.resize(keep);
 }
 void SpeculationOps::accept(std::span<const std::uint32_t> emitted) { self->drafter.accept(emitted); }
 std::uint32_t SpeculationOps::max_depth() const { return self->config.block - 1U; }
+// The shortlist head follows the committed stream: every cycle's ids, this source's or not.
+void SpeculationOps::committed_ids(std::uint64_t position, std::span<const std::uint32_t> ids) {
+    self->drafter.observe_committed_tokens(0U, ids);
+    self->fed = true;
+    self->fed_end = position + ids.size();
+}
+void SpeculationOps::round(const spec::BlockCycle& cycle, double cycle_ms) {
+    if (!self->drafter.width_planner_bound()) return;
+    auto& planner = self->drafter.width_planner();
+    const auto position = static_cast<std::uint32_t>(std::min<std::uint64_t>(cycle.position, UINT32_MAX));
+    planner.observe_verify_ms(1U + cycle.verified, position, cycle_ms);
+    (void)planner.observe_round(0U, static_cast<std::uint32_t>(std::max<std::size_t>(cycle.emitted.size(), 1U)));
+}
 
 PostMixDrafter::PostMixDrafter(const PostMixDrafterBinding& binding) : impl_(std::make_unique<Impl>(binding)) {}
 PostMixDrafter::~PostMixDrafter() = default;
@@ -113,27 +254,50 @@ void PostMixDrafter::capture(std::uint32_t layer, const void* mixed, unsigned el
 
 void PostMixDrafter::commit(std::uint64_t position) { impl_->state->commit(position); }
 
+bool PostMixDrafter::commit_through(std::uint64_t end) {
+    auto& state = *impl_->state;
+    // Forward only: a target that resumed below the frontier taps the resumed row, which rewinds the plane.
+    if (end <= state.committed()) return state.closed().empty();
+    // The rows were written on the target's producer streams: a device-wide completion precedes the drafter's read.
+    device_ops::check(hipDeviceSynchronize(), "post-mix drafter: tap completion");
+    return state.commit_through(end);
+}
+
+std::uint32_t PostMixDrafter::context_rows() const noexcept { return impl_->state->facts().window; }
+
+void PostMixDrafter::context_tokens(std::span<const std::uint32_t> ids) {
+    if (!ids.empty()) impl_->drafter.observe_prompt_tokens(0U, ids);
+}
+
 void PostMixDrafter::observe(std::uint32_t token, std::uint64_t position, bool generated) {
     auto& self = *impl_;
     if (self.speculation) throw std::logic_error("post-mix drafter: the speculation arm owns this drafter");
     auto& stats = self.shadow.stats();
-    if (!stats.closed.empty()) return;
-    // A draft reads the plane of every position below this one: all of them committed with their taps, finite.
+    // The shortlist head follows the token stream: supplied ids are context, generated ids are committed ids.
+    {
+        const std::array<std::uint32_t, 1> id{token};
+        if (generated) self.drafter.observe_committed_tokens(0U, id);
+        else self.drafter.observe_prompt_tokens(0U, id);
+    }
+    // A draft reads the plane rows of its context below this position: committed with their taps, finite. A plane
+    // that does not serve the anchor yet (its held rows do not cover the drafter's context, or it is closed until the
+    // next sequence) drops the open round; the rounds resume at the first anchor it serves.
     const bool round = generated || self.shadow.open();
-    if (round && (!self.state->healthy() || self.state->committed() != position)) {
-        stats.closed = !self.state->closed().empty() ? self.state->closed()
-                                                    : std::string("the committed taps do not reach the anchor");
+    if (round && (!self.state->healthy() || !self.state->serves(position))) {
+        if (!self.state->closed().empty()) {
+            stats.closed = self.state->closed();
+        } else {
+            ++stats.waited;
+            stats.waiting = self.state->unserved(position);
+        }
+        self.shadow.drop();
         return;
     }
     self.shadow.observe(token, position, generated,
         [&](std::uint32_t anchor, std::uint64_t at, std::uint32_t depth, std::vector<std::uint32_t>& out) {
             if (at > UINT32_MAX) throw std::invalid_argument("post-mix drafter: the position exceeds the drafter's range");
             const auto begin = std::chrono::steady_clock::now();
-            if (!self.started || self.shadow.restarted()) {
-                self.drafter.restart_sequence();
-                self.drafter.start(anchor, static_cast<std::uint32_t>(at));
-                self.started = true;
-            }
+            if (!self.started || self.shadow.restarted()) self.start(anchor, at);
             self.drafter.draft(self.none, depth, out);
             stats.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
         },
@@ -155,6 +319,26 @@ std::shared_ptr<spec::BlockProposer> PostMixDrafter::block_proposer() {
 
 BlockProposalStats PostMixDrafter::block_stats() const {
     return impl_->speculation ? impl_->speculation->stats() : BlockProposalStats{};
+}
+
+std::string PostMixDrafter::head_json() const {
+    const auto& self = *impl_;
+    const auto n = [](std::uint64_t value) { return std::to_string(value); };
+    const auto shortlist = self.drafter.shortlist_stats();
+    char rate[32];
+    std::snprintf(rate, sizeof rate, "%.4f", shortlist.shortlist_hit_rate());
+    std::string out = "{\"head\":\"" + self.head_name + "\",\"shortlist\":{\"bound\":" +
+        (self.drafter.shortlist_head_bound() ? "true" : "false") + ",\"shortlist_passes\":" +
+        n(shortlist.shortlist_steps) + ",\"full_passes\":" + n(shortlist.full_steps) + ",\"fallback_anchor\":" +
+        n(shortlist.fallback_anchor) + ",\"fallback_window\":" + n(shortlist.fallback_window) +
+        ",\"fallback_unsynced\":" + n(shortlist.fallback_unsynced) + ",\"fallback_unfed\":" +
+        n(shortlist.fallback_unfed) + ",\"committed\":" + n(shortlist.committed) + ",\"rare_misses\":" +
+        n(shortlist.rare_miss_pressure) + ",\"hit_rate\":" + rate + "},\"width_planner\":{\"bound\":" +
+        (self.drafter.width_planner_bound() ? "true" : "false") + ",\"cut\":" + (self.width_cut ? "true" : "false") +
+        ",\"planned\":" + n(self.width.planned) + ",\"uncalibrated\":" + n(self.width.uncalibrated) +
+        ",\"would_cut\":" + n(self.width.would_cut) + ",\"rows_cut\":" + n(self.width.rows_cut) + ",\"applied\":" +
+        n(self.width.applied) + "}}";
+    return out;
 }
 
 }  // namespace strix::spec::dflash

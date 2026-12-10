@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x71f831775c13699aULL},
+{"CMakeLists.txt", 0x69711145c3c60c0fULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x997404365e785b25ULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -94,7 +94,7 @@
 {"include/strix/session/kv_row_codec.hpp", 0x3d426674d87994d6ULL},
 {"include/strix/session/mark_plan.hpp", 0x63d75c627ff466c0ULL},
 {"include/strix/session/paged_kv_hybrid_pool.hpp", 0xe4368310880fec4cULL},
-{"include/strix/session/paged_kv_mode.hpp", 0x7f2d92c92041114aULL},
+{"include/strix/session/paged_kv_mode.hpp", 0x10662a31f58ca547ULL},
 {"include/strix/session/paged_kv_pool.hpp", 0x759a50cf94c3950bULL},
 {"include/strix/session/paired_disk_quota.hpp", 0xb21adf7b35b54318ULL},
 {"include/strix/session/parallel_job.hpp", 0x5e9c6b068d0d049dULL},
@@ -160,7 +160,7 @@
 {"src/cuda/models/minimax/mm_rtx_weights.cpp", 0x6b3d0433e41315e9ULL},
 {"src/cuda/models/minimax/mm_rtx_weights.hpp", 0x443da877ca24bdecULL},
 {"src/cuda/models/minimax/ptxas.bat", 0x1bed18cc1bcf4a37ULL},
-{"src/dist_communicator.cpp", 0xb550caca58427039ULL},
+{"src/dist_communicator.cpp", 0xfbcc10d7c344fd99ULL},
 {"src/ernie/hip/dspark/ernie_dspark_binding.hpp", 0x961ba34fef657cabULL},
 {"src/ernie/hip/dspark/ernie_dspark_device.hpp", 0x6e0167ea766624d7ULL},
 {"src/hip/weight/trellis_sources.hpp", 0x5b03c79c2e318fb3ULL},
@@ -443,7 +443,7 @@
 {"src/xport/kvshard_channel_hip.hpp", 0xd1fe5b9452612d8fULL},
 {"src/xport/kvshard_oracle.hpp", 0x4d697e20834544d7ULL},
 {"src/xport/kvshard_traits.hpp", 0x839a6f64dd19d5d0ULL},
-{"src/xport/pair_device_link.hpp", 0xb7531f78d0cf434fULL},
+{"src/xport/pair_device_link.hpp", 0xd01889c00133a2ebULL},
 {"src/xport/pair_exchange_adapter.hpp", 0x5ec2585c7df7ccb9ULL},
 {"src/xport/pair_exchange_adapter_hip.hpp", 0xb4942b1ca7bf8e97ULL},
 {"src/xport/row_fold.hpp", 0xd95d23f0a71d3d45ULL},

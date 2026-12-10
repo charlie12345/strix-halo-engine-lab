@@ -129,10 +129,13 @@ public:
         if (pages.bytes == 0U) return 0;
         std::shared_ptr<const FileMap> mapping;
         try { const std::lock_guard lock(mutex_); mapping = mapping_; } catch (...) { return 0; }
-        // A shared read-only file mapping: the pages are found in the file again on the next access.
-        if (mapping && mapping->valid())
+        // FileMap maps from file offset zero. Guard its extent before forming the mapped range.
+        if (mapping && mapping->valid()) {
+            if (pages.offset > mapping->size() || pages.bytes > mapping->size() - pages.offset) return 0;
+            // A shared read-only mapping: the pages are found in the file again on the next access.
             (void)::madvise(const_cast<std::uint8_t*>(mapping->data()) + pages.offset, static_cast<std::size_t>(pages.bytes),
                             MADV_DONTNEED);
+        }
         return ::posix_fadvise(fileno(file_), static_cast<off_t>(pages.offset), static_cast<off_t>(pages.bytes),
                                POSIX_FADV_DONTNEED) == 0 ? pages.bytes : 0;
 #else

@@ -113,8 +113,8 @@ public:
     // V2 header/payload hash, or the V3 declared whole-file digest (verify_identity checks it).
     [[nodiscard]] const Digest256& identity() const { return identity_; }
     [[nodiscard]] const Digest256& checkpoint() const { return checkpoint_; }
-    // Re-read the same opened source after staging to confirm the admitted content. release_cache: the scan leaves
-    // no page cache behind it (Source::release in windows as it advances; the same digest).
+    // Hash the same opened source to confirm the admitted content. release_cache: the scan leaves
+    // drop hints behind it (Source::release in windows as it advances; the same digest, residency unmeasured).
     [[nodiscard]] Status verify_identity(bool release_cache = false) const;
     // Bytes of the opened pack file (0: not opened).
     [[nodiscard]] std::uint64_t file_bytes() const noexcept { return file_ ? file_->size() : 0U; }

@@ -409,11 +409,11 @@ void test_whole_pages() {
 void test_residency_account() {
     using man::ResidencyAccount;
     constexpr std::uint64_t gib = 1ULL << 30U;
-    // The measured shape: a 17.3 GiB pack beside 33 GiB of stored tensors, the pack file released whole.
+    // A hypothetical pack beside stored tensors, with an accepted drop hint covering the whole file.
     constexpr ResidencyAccount served{17U * gib, 17U * gib + 4096U, 17U * gib + 4096U, 33U * gib, 0U};
     static_assert(served.pack_cache_kept_bytes() == 0U && served.host_saved_bytes() == 17U * gib + 4096U);
     static_assert(served.device_visible_bytes() == 50U * gib && served.device_saved_bytes() == 0U);
-    // Release switched off: the whole file may stay cached and nothing is saved.
+    // Release switched off: no drop hints; the whole file may stay cached.
     constexpr ResidencyAccount kept{17U * gib, 17U * gib + 4096U, 0U, 33U * gib, 0U};
     static_assert(kept.pack_cache_kept_bytes() == 17U * gib + 4096U && kept.host_saved_bytes() == 0U);
     // A hint for more than the file never counts more than the file; sums saturate.
@@ -421,13 +421,14 @@ void test_residency_account() {
     static_assert(odd.host_saved_bytes() == 10U && odd.pack_cache_kept_bytes() == 0U && odd.device_visible_bytes() == UINT64_MAX);
     const auto line = man::residency_line(served);
     check(line.find("pack device bytes " + std::to_string(17U * gib)) != std::string::npos &&
-              line.find("page cache released " + std::to_string(17U * gib + 4096U) + ", kept 0") != std::string::npos &&
+              line.find("page cache drop-hinted " + std::to_string(17U * gib + 4096U) +
+                        ", unhinted 0 (residency unmeasured)") != std::string::npos &&
               line.find("stored tensors resident " + std::to_string(33U * gib)) != std::string::npos &&
               line.find("released 0; device-visible " + std::to_string(50U * gib)) != std::string::npos &&
-              line.find("saved host " + std::to_string(17U * gib + 4096U) + ", device 0") != std::string::npos &&
+              line.find("saved device 0") != std::string::npos && line.find("saved host") == std::string::npos &&
               line.find('\n') == std::string::npos,
           "the residency line states every size once, on one line");
-    check(man::residency_line(kept).find("page cache released 0, kept " + std::to_string(17U * gib + 4096U)) != std::string::npos,
+    check(man::residency_line(kept).find("page cache drop-hinted 0, unhinted " + std::to_string(17U * gib + 4096U)) != std::string::npos,
           "the line of a kept cache");
     // Defaults: early upload and page-cache release are on; each has its off switch at the entry point.
     static_assert(man::UploadFacts{}.early_requested && man::UploadOptions{}.release_page_cache);

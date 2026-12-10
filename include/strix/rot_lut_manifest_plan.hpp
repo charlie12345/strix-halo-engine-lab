@@ -153,7 +153,7 @@ struct UploadOptions {
 };
 
 // What a bound pack holds beside its model, in bytes: the device copies, the pack file they were read from and how
-// much of that file's page cache was released after the copies, and the stored tensors the copies stand in for.
+// much of that file's page cache was drop-hinted after the copies, and the stored tensors the copies stand in for.
 // Stored tensors are released only where no site reads them; prompt rows read every bound tensor today, so
 // stored_released_bytes is 0 and the stored tensors stay registered (strix/hip_rot_lut_manifest_binding.hpp).
 struct ResidencyAccount {
@@ -161,7 +161,7 @@ struct ResidencyAccount {
     std::uint64_t pack_file_bytes = 0, pack_cache_released_bytes = 0;
     std::uint64_t stored_resident_bytes = 0, stored_released_bytes = 0;
 
-    // Page cache the pack file may still hold after the upload.
+    // Bytes not covered by an accepted drop hint; this is not measured cache residency.
     [[nodiscard]] constexpr std::uint64_t pack_cache_kept_bytes() const noexcept {
         return pack_file_bytes > pack_cache_released_bytes ? pack_file_bytes - pack_cache_released_bytes : 0U;
     }
@@ -169,7 +169,7 @@ struct ResidencyAccount {
     [[nodiscard]] constexpr std::uint64_t device_visible_bytes() const noexcept {
         return pack_device_bytes > UINT64_MAX - stored_resident_bytes ? UINT64_MAX : pack_device_bytes + stored_resident_bytes;
     }
-    // Host memory the upload gives back (reclaimable page cache), and device-visible memory it gives back.
+    // Historical host accounting name: bytes covered by accepted drop hints, not measured host savings.
     [[nodiscard]] constexpr std::uint64_t host_saved_bytes() const noexcept {
         return pack_cache_released_bytes < pack_file_bytes ? pack_cache_released_bytes : pack_file_bytes;
     }
@@ -179,10 +179,11 @@ struct ResidencyAccount {
 [[nodiscard]] inline std::string residency_line(const ResidencyAccount& a) {
     const auto n = [](std::uint64_t v) { return std::to_string(v); };
     return "rot-lut residency: pack device bytes " + n(a.pack_device_bytes) + "; pack file bytes " + n(a.pack_file_bytes) +
-           ", page cache released " + n(a.host_saved_bytes()) + ", kept " + n(a.pack_cache_kept_bytes()) +
-           "; stored tensors resident " + n(a.stored_resident_bytes) + " (prompt rows and unserved sites read them), released " +
-           n(a.stored_released_bytes) + "; device-visible " + n(a.device_visible_bytes()) + "; saved host " +
-           n(a.host_saved_bytes()) + ", device " + n(a.device_saved_bytes());
+           ", page cache drop-hinted " + n(a.host_saved_bytes()) + ", unhinted " + n(a.pack_cache_kept_bytes()) +
+           " (residency unmeasured); stored tensors resident " + n(a.stored_resident_bytes) +
+           " (prompt rows and unserved sites read them), released " +
+           n(a.stored_released_bytes) + "; device-visible " + n(a.device_visible_bytes()) + "; saved device " +
+           n(a.device_saved_bytes());
 }
 
 }  // namespace strix::rot_lut_manifest

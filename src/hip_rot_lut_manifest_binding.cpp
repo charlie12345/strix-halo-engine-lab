@@ -31,7 +31,8 @@ std::string ManifestResidency::receipt_json() const {
            ",\"resident_bytes\":" + std::to_string(device_bytes) + ",\"stored_resident_bytes\":" +
            std::to_string(stored_bytes) + ",\"stored_released_bytes\":0,\"pack_file_bytes\":" +
            std::to_string(pack_file_bytes) + ",\"page_cache_released_bytes\":" +
-           std::to_string(page_cache_released_bytes) + ",\"upload_order\":\"" + std::string(rot_lut_manifest::upload_order_name(order)) +
+           std::to_string(page_cache_released_bytes) + ",\"page_cache_release_kind\":\"drop_hint\",\"upload_order\":\"" +
+           std::string(rot_lut_manifest::upload_order_name(order)) +
            "\",\"upload_seconds\":" + std::to_string(seconds) + "},\n";
 }
 
@@ -70,8 +71,11 @@ std::shared_ptr<ManifestUpload> describe(const rot_lut_manifest::Plan& plan) {
 void upload_into(ManifestUpload& upload, const rot_lut_manifest::Plan& plan, UploadOptions options) {
     const auto begin = std::chrono::steady_clock::now();
     const auto& matrices = plan.binding.matrices;
-    // One matrix at a time: mapped and checked (payload digest, header, row scales), copied, then released, so the
-    // page cache never holds the pack beside its device copies.
+    // Verify the whole-file digest before uploading, without dropping the pages it warms. Per-entry digests do not
+    // cover the header and alignment gaps. Releasing matrices before a closing whole-file scan forces a cold reread.
+    // This pass may cache the full pack; the upload below hints each matrix away as its device copy grows.
+    if (const auto status = plan.pack->verify_identity(false); !status)
+        throw std::invalid_argument("rot-lut pack changed before upload: " + status.detail);
     const auto target = [&](std::size_t i) {
         const auto& bound = matrices[i];
         BindTarget out;
@@ -87,9 +91,6 @@ void upload_into(ManifestUpload& upload, const rot_lut_manifest::Plan& plan, Upl
         for (const auto& entry : matrices[i].entries) (void)plan.pack->release_tensor(entry);
     };
     upload.residency = Residency::upload(matrices.size(), target, done, plan.summary.tag);
-    // The file read above is the file whose identity the plan quoted.
-    if (const auto status = plan.pack->verify_identity(options.release_page_cache); !status)
-        throw std::invalid_argument("rot-lut pack changed during upload: " + status.detail);
     upload.pack_file_bytes = plan.pack->file_bytes();
     // The header, the alignment gaps and whatever an earlier scan of the file left (profile resolution, admission).
     if (options.release_page_cache) upload.page_cache_released_bytes = plan.pack->release_file();

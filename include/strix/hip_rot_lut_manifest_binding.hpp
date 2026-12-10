@@ -16,9 +16,9 @@
 //
 // Page cache. Reading the pack fills the page cache with the whole file, a second host copy of what the device then
 // holds. With UploadOptions::release_page_cache (the default; STRIX_ROT_LUT_RELEASE_PAGE_CACHE=0 keeps the cache) the
-// upload maps, checks, copies and releases one matrix at a time, the closing identity scan releases behind itself, and
-// the file is released whole at the end: the cache the pack leaves is gone before the model is registered (early
-// order) or before the engine's next reservations (late order). Hints only: no stored byte, copy or check changes.
+// whole-file identity check warms the cache before upload, then the upload maps, checks, copies and drop-hints one
+// matrix at a time, with a whole-file hint at the end. Verification may temporarily cache the full pack; no closing
+// hash rereads pages after the upload hints them away. Accepted hints do not establish actual cache residency.
 // The stored model tensors are not released: they are the model's registered backing and prompt rows read them.
 // Home: shared (HIP backend binding).
 #include "strix/hip_rot_lut_binding.hpp"
@@ -42,7 +42,7 @@ public:
     std::uint64_t stored_bytes = 0;
     rot_lut_manifest::UploadOrder order = rot_lut_manifest::UploadOrder::after_model;
     double seconds = 0.0;
-    // The pack file read for the copies, and the bytes of it whose page cache was released after them.
+    // The pack file read for the copies, and the bytes covered by accepted page-cache drop hints after them.
     std::uint64_t pack_file_bytes = 0, page_cache_released_bytes = 0;
 
     // The byte accounting of this binding (rot_lut_manifest::residency_line prints it).
@@ -53,7 +53,7 @@ public:
     [[nodiscard]] UmaOwnerInventory owner_inventory(std::shared_ptr<const ManifestResidency> owner) const;
     // `  "rot_lut_pack":{...},\n`: the plan receipt plus the resident matrices, their device bytes, the bytes of the
     // stored tensors that stay resident beside them (and of those released: none), the pack file bytes and the bytes
-    // of its page cache released, the upload order and the upload time.
+    // covered by page-cache drop hints (the historical released_bytes key), the upload order and the upload time.
     [[nodiscard]] std::string receipt_json() const;
 };
 

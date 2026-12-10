@@ -337,6 +337,7 @@
 {"src/moe_core/kquant_block_reads.hpp", 0xdc932a462990fae4ULL},
 {"src/moe_core/kquant_code_operand.hpp", 0xcddb5dd6848c6762ULL},
 {"src/moe_core/kquant_header_scales.hpp", 0x636905c3e618ba3aULL},
+{"src/moe_core/lane_routes_kernel.inc", 0x8f1b28bf0e041211ULL},
 {"src/moe_core/latent_experts_reference.hpp", 0x737fbf851cb58f91ULL},
 {"src/moe_core/microscaled_expert_batch_decode.hpp", 0xcaf8d36c8de7dfa2ULL},
 {"src/moe_core/microscaled_r1.hpp", 0x1538ad2041702326ULL},

@@ -9085,6 +9085,13 @@ if(BUILD_TESTING)
     target_compile_features(strix-deepseek41-batch-rows-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-deepseek41-batch-rows-tests)
     add_test(NAME strix-deepseek41-batch-rows-tests COMMAND strix-deepseek41-batch-rows-tests)
+    # Head-row placement of the hybrid rot-lut overlay head and the trellis HEADOUT head: one rule for the rank
+    # command line and the HTTP batch forward (strix/ds41_head_rows.hpp).
+    add_executable(strix-deepseek41-head-rows-tests tests/deepseek41_head_rows_tests.cpp)
+    target_include_directories(strix-deepseek41-head-rows-tests PRIVATE include)
+    target_compile_features(strix-deepseek41-head-rows-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-deepseek41-head-rows-tests)
+    add_test(NAME strix-deepseek41-head-rows-tests COMMAND strix-deepseek41-head-rows-tests)
     add_executable(strix-deepseek41-prefill-lease-tests tests/deepseek41_prefill_lease_tests.cpp)
     target_include_directories(strix-deepseek41-prefill-lease-tests PRIVATE include)
     target_compile_features(strix-deepseek41-prefill-lease-tests PRIVATE cxx_std_20)

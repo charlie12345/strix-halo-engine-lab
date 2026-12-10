@@ -689,12 +689,34 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         }
     }
     if (strix::weight::hybrid_rot_lut::process_request().on()) {
+        // The same binding as DeviceForward (the rank command line): the overlay's head as row windows of this
+        // process's vocabulary slices. Every refusal is a strix-decline/v1 record of the shared contract; the
+        // incumbent head then serves every lane.
         namespace hy = strix::weight::hybrid_rot_lut;
-        (void)strix::profile::record_decline(hy::decline_of(hy::process_request().pack, strix::profile::DeclineOrigin::backend,
-            strix::profile::decline_regime("load", 0U, 0U, {}, options.rank),
-            "the deepseek41 batch forward has no hybrid head launch site: the model's head serves every lane"), std::cerr);
+        const std::string regime = strix::profile::decline_regime("load", 0U, 0U, {}, options.rank);
+        m.hybrid = strix::hip_rot_lut::HybridDevice::open(ds41::hybrid_rot_lut::kFamily, hy::process_request(), regime,
+                                                          static_cast<unsigned>(W), std::cerr);
+        for (std::uint32_t r = 0; r < 2U && m.hybrid.on(); ++r) {
+            if (m.distributed() && r != options.rank) continue;
+            const auto sl = ds41::vocab_slice(c.vocab_size, 2U, r);
+            const auto window = m.hybrid.head_window(c.vocab_size, H, sl.first, sl.count, std::cerr);
+            if (!window) {  // nothing is half bound
+                m.hybrid_head.clear();
+                break;
+            }
+            m.hybrid_head.emplace_back(sl, window);
+        }
+        if (!m.hybrid_head.empty()) {
+            for (auto& s : m.plan.steps)
+                if (s.op == Op::head) s.identity = "hybrid:" + m.hybrid.tag() + ":head";
+            std::fprintf(stderr, "deepseek41 batch forward: hybrid rot-lut head on (%s, %zu vocabulary slice(s), +%.3f GiB "
+                                 "resident next to the model's head; routed experts unchanged)\n",
+                         m.hybrid.tag().c_str(), m.hybrid_head.size(), static_cast<double>(m.hybrid.device_bytes()) / 1073741824.0);
+        }
     }
-    if (m.headout) {
+    if (!m.hybrid_head.empty()) {
+        m.head_rows = Dev<float>(m.hybrid_head.size() * W * m.hybrid_head.front().first.count);
+    } else if (m.headout) {
         m.head_rows = Dev<float>(m.trellis_head.size() * W * m.trellis_head.front().first.count);
         m.trellis_device += std::uint64_t{m.head_rows.n} * sizeof(float);
     }

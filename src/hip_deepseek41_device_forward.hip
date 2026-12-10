@@ -20,6 +20,7 @@
 #include "strix/ds41_trellis.hpp"
 #include "strix/ds41_trellis_group.hpp"
 #include "strix/ds41_weight_overlay.hpp"
+#include "strix/ds41_head_rows.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/ds41_engram_tp.hpp"
@@ -1068,10 +1069,10 @@ DeviceForward::~DeviceForward() {
 
 const float* DeviceForward::device_logits() const noexcept { return impl_->logits.p; }
 std::pair<const float*, std::size_t> DeviceForward::Impl::logits_rows(std::uint32_t slice_first, std::uint32_t vocab) const {
-    if (head_rows_valid)
-        for (std::size_t k = 0; k < head_row_slices(); ++k)
-            if (const auto& sl = head_row_slice(k); sl.first == slice_first) return {head_rows.p + k * max_window_rows * sl.count, sl.count};
-    return {logits.p + slice_first, vocab};
+    // strix/ds41_head_rows.hpp: the one placement rule of both forwards.
+    const auto at = ds41::head_rows_at(head_row_slices(), [this](std::size_t k) { return head_row_slice(k); },
+                                       head_rows_valid, slice_first, vocab, max_window_rows);
+    return {(at.in_head_rows ? head_rows.p : logits.p) + at.offset, at.pitch};
 }
 DeviceForward::LogitsRows DeviceForward::device_logits_rows(std::uint32_t first) const {
     const auto [p, stride] = impl_->logits_rows(first, impl_->model.config.vocab_size);
@@ -2982,10 +2983,11 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 ds41::enqueue_quantize_a8(m.h.p, H, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
             }
             if (!m.hybrid_head.empty()) {  // the overlay's head: integer evaluation of the final-normed FP32 rows
-                m.head_rows_valid = R > 1U;
+                m.head_rows_valid = ds41::head_rows_form(true, false, R);
                 for (std::size_t k = 0; k < m.hybrid_head.size(); ++k) {
                     const auto& [sl, slice_head] = m.hybrid_head[k];
-                    float* y = m.head_rows_valid ? m.head_rows.p + k * max_window_rows * sl.count : m.logits.p + sl.first;
+                    float* y = m.head_rows_valid ? m.head_rows.p + ds41::head_rows_offset(k, max_window_rows, sl.count)
+                                                 : m.logits.p + sl.first;
                     if (!m.hybrid.launch(slice_head.view, slice_head.role, strix::weight::hybrid_rot_lut::Pass::decode, m.h.p, R, y, st))
                         throw std::logic_error("deepseek41 device forward: the bound hybrid head declined a target pass");
                 }

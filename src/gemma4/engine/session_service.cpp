@@ -13,6 +13,8 @@
 #include <iostream>
 #include <ostream>
 #include <cstdio>
+#include <string>
+#include <vector>
 
 namespace strix::gemma4::engine {
 namespace {
@@ -228,9 +230,20 @@ void install_session_service(strix::serve::ServiceFactories& factories,SessionAs
             p->value.output += "strix-serve: --serve-route coordinator|cohort (default coordinator)\n"
                 "  cohort accepts --dflash on|auto with fixed decode attention, or --dflash off for plain completions\n"
                 "  --prompt-u32 FILE runs one greedy request with --serve-route cohort --dflash off\n";
-        if (p->cohort && !p->value.options.help &&
-            p->value.options.decode_bands)
-            throw std::invalid_argument("Gemma4 cohort requires fixed decode attention");
+        if (p->cohort && !p->value.options.help && p->value.options.decode_bands) {
+            // The cohort pass binds every lane with one fixed decode attention; the per-request band rows (TURBO on the
+            // device backend) are a coordinator-route resolution. Decline them here and keep the startup value, so
+            // --serve-route cohort --profile turbo starts instead of refusing.
+            auto& v = p->value;
+            v.options.decode_bands = {};
+            const std::string per_request = "; global decode mirror resolved per request";
+            if (const auto at = v.options.kv.note.find(per_request); at != std::string::npos)
+                v.options.kv.note.erase(at, per_request.size());
+            std::erase_if(v.notices, [](const std::string& line) { return line.rfind("g4-dattn-f2: resolved per request", 0) == 0; });
+            std::string line = "cohort declines decode_bands; using fixed decode attention";
+            std::cerr << line << '\n';
+            v.notices.push_back(std::move(line));
+        }
         if (!p->prompt_u32.empty() && (!p->cohort || p->value.options.request.dflash != DraftMode::off))
             throw std::invalid_argument("--prompt-u32 requires --serve-route cohort --dflash off");
 #endif

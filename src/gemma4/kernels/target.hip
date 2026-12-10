@@ -222,6 +222,20 @@ struct DeviceTarget::Impl {
     std::vector<Candidate> selected;
     hipEvent_t start = nullptr, stop = nullptr;
     hipStream_t queue = nullptr;
+    // Single-flight invariant: forward_rows and head_logits share the activation buffers (x, logits, failure, the
+    // a8 slots) and this queue, and neither takes a lock. One pass at a time per target; a second entry while one
+    // is in flight is a caller defect and is refused instead of overwriting the other pass's rows.
+    std::atomic<bool> in_flight{false};
+    struct Flight {
+        std::atomic<bool>& flag;
+        explicit Flight(std::atomic<bool>& f) : flag(f) {
+            if (flag.exchange(true, std::memory_order_acquire))
+                throw std::logic_error("Gemma4 device target: a pass is already in flight on the shared activation buffers");
+        }
+        ~Flight() { flag.store(false, std::memory_order_release); }
+        Flight(const Flight&) = delete;
+        Flight& operator=(const Flight&) = delete;
+    };
     struct Graph {
         ::strix::serve::ForwardGraph executable;
         std::size_t traffic = 0;
@@ -635,6 +649,10 @@ void DeviceTarget::head_logits(std::span<const float> hidden, std::vector<float>
     auto& b = *impl_;
     if (hidden.size() != b.w.config.hidden)
         throw std::invalid_argument("Gemma4 head hidden width");
+    // b.x, b.logits, b.failure and the queue are the forward pass's own: hold the single-flight guard and drain
+    // anything a finished pass left queued before the row is overwritten.
+    const Impl::Flight flight(b.in_flight);
+    hip_checked(hipStreamSynchronize(b.queue));
     b.x.upload(hidden.data(), hidden.size_bytes());
     b.a8_source[0] = b.a8_source[1] = nullptr;
     b.failure.zero();
@@ -711,6 +729,7 @@ const std::vector<Candidate>& DeviceTarget::selected() const {
 }
 ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
     auto& b = *impl_;
+    const Impl::Flight flight(b.in_flight);
     const auto& w = b.w;
     const auto& c = w.config;
     std::vector<const RowPlan*> rows;

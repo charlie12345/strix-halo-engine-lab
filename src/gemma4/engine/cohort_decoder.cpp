@@ -180,9 +180,13 @@ void Gemma4CohortDecoder::set_prefix_policy(const PrefixPolicy& policy) {
 void Gemma4CohortDecoder::evict_prefixes() {
     std::uint64_t bytes = 0;
     std::size_t keep = 0;
-    for (; keep < retained_.size() && keep < prefix_.max_entries; ++keep) {
-        if (retained_[keep].bytes > prefix_.max_bytes - bytes) break;
-        bytes += retained_[keep].bytes;
+    // Most recently used first. An entry that does not fit the remaining bytes is dropped alone: the walk goes on, so
+    // a smaller entry behind it is still kept (in its recency order) while the entry and byte budgets admit it.
+    for (std::size_t i = 0; i < retained_.size() && keep < prefix_.max_entries; ++i) {
+        if (retained_[i].bytes > prefix_.max_bytes - bytes) continue;
+        bytes += retained_[i].bytes;
+        if (keep != i) retained_[keep] = std::move(retained_[i]);
+        ++keep;
     }
     prefix_stats_.evicted += retained_.size() - keep;
     retained_.resize(keep);
@@ -192,7 +196,12 @@ void Gemma4CohortDecoder::evict_prefixes() {
 
 std::uint64_t Gemma4CohortDecoder::restore_slot(std::uint32_t index, std::span<const std::uint32_t> prompt) {
     auto& s = slot(index);
-    if (!prefix_.enabled || !s.bound || !backend_.prefill_matches_decode()) return 0U;
+    if (!prefix_.enabled || !s.bound) return 0U;
+    if (!backend_.prefill_matches_decode()) {
+        // Nothing is retained on this backend (capture skips): the lookup is a miss, so the stats show why no hit.
+        ++prefix_stats_.missed;
+        return 0U;
+    }
     contract(std::equal(prompt.begin(), prompt.end(), s.prompt.begin(), s.prompt.end()),
              "Gemma4 cohort: a restore of another prompt than the slot's request");
     // The longest retained prefix that leaves the last prompt row to a prefill or decode call.

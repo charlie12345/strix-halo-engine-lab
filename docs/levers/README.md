@@ -7,7 +7,13 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
+<<<<<<< HEAD
 Switches: 2025. Undocumented: 948. Unreferenced candidates: 202.
+||||||| parent of 0c081451bc (paged levers: STRIX_PAGED_KV_MODE, sink / recent pages and STRIX_PAGED_TRIGRAM_LOOKUP, opt-in and tier gated)
+Switches: 1979. Undocumented: 954. Unreferenced candidates: 203.
+=======
+Switches: 1983. Undocumented: 954. Unreferenced candidates: 203.
+>>>>>>> 0c081451bc (paged levers: STRIX_PAGED_KV_MODE, sink / recent pages and STRIX_PAGED_TRIGRAM_LOOKUP, opt-in and tier gated)
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1554,6 +1560,10 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_WINDOW_COST` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_PAGED_ATTN_METADATA` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PAGED_KV_FUSED_STORE` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_PAGED_KV_MODE` | choice | site | exact | `docs/engine/paged-kv-binding.md` |
+| `STRIX_PAGED_KV_RECENT_PAGES` | number | site | fast | `docs/engine/paged-kv-binding.md` |
+| `STRIX_PAGED_KV_SINK_PAGES` | number | site | fast | `docs/engine/paged-kv-binding.md` |
+| `STRIX_PAGED_TRIGRAM_LOOKUP` | flag | off | fast | `docs/engine/paged-kv-binding.md` |
 | `STRIX_PAIR_DECODE_RELAY` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_PAIR_FAILURE_NOTICE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PAIR_LANE_OVERLAP` | flag | on | unclassified | `docs/models/ernie-5.5-flash-preview/device-pair.md` |

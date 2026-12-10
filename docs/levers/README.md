@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2033. Undocumented: 947. Unreferenced candidates: 201.
+Switches: 2034. Undocumented: 948. Unreferenced candidates: 198.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -78,7 +78,6 @@ Removal candidates, not proven dead.
 - `STRIX_GLM_SP4_PACK`
 - `STRIX_GPU_PROFILE_DIR`
 - `STRIX_H3_W4A8_LUT`
-- `STRIX_HC_WIDE_PROJECTION_WAVES`
 - `STRIX_HIP_BF16_FEW_ROWS`
 - `STRIX_HIP_MOE_BATCH_ROWS`
 - `STRIX_HIP_MOE_NVFP4_WIDTH_TILE`
@@ -147,7 +146,6 @@ Removal candidates, not proven dead.
 - `STRIX_PAIR_SEAM_RECHECK`
 - `STRIX_PREFILL_INTERMEDIATE_FALLBACK`
 - `STRIX_PREFILL_LONGEST_FIRST`
-- `STRIX_PREFILL_MOE_BF16_CODE_TILE`
 - `STRIX_PREFILL_PLE_FUSED_HISTORY`
 - `STRIX_PREFILL_POST_CONV_RESIDUAL`
 - `STRIX_PROBE_DIAG`
@@ -159,7 +157,6 @@ Removal candidates, not proven dead.
 - `STRIX_QPF2K_GDN_CORE16_FORM`
 - `STRIX_QPF2K_GDN_CORE16_MIN_ROWS`
 - `STRIX_QPF2K_GDN_CORE16_RASTER`
-- `STRIX_QPF2K_MOE_SKEW128`
 - `STRIX_QRTX_DENSE_CARVEOUT`
 - `STRIX_QRTX_DENSE_T2_NS`
 - `STRIX_QRTX_GDN_REPLAY`
@@ -1782,6 +1779,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_MOE_DEFAULTED` | text | site | unclassified | `docs/reference/qwen-yarn-host-table.md` |
 | `STRIX_QPF2K_MOE_DIRECT_B` | flag | off | profile | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_DOWN_LDS_EPI` | text | site | profile | `docs/engine/optimization-table.md` |
+| `STRIX_QPF2K_MOE_FUSED_INJECT` | flag | off | exact | **UNDOCUMENTED** |
 | `STRIX_QPF2K_MOE_HDR` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_LAG` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_MOE_MC` | text | site | unclassified | `docs/engine/optimization-table.md` |

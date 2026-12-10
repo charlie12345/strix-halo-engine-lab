@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/moe_routed_merge.hpp"
 #include "strix/execution_binding.hpp"
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
@@ -191,12 +192,26 @@ void hyper_mix_known_prefill_rows_launch(std::span<const ExecutionDispatchContex
 // injection. The diagnostic (STRIX_QPF2K_HC_CHECK=1) materializes and compares every output. Returns false, with nothing enqueued,
 // when the views are not uniformly strided, do not chain or conflict. A capability owner supplies private scratch
 // when the arena's normalized workspace overlaps an input. An unavailable workspace declines the fold.
+// PF-2 (STRIX_QPF2K_MOE_FUSED_INJECT=1, strix/moe_routed_merge.hpp): with routed_merge the combine's routed rows were
+// left unwritten by the MoE pass and the fold forms them in its prologue (qpf2k_launch_inject_merge_norm: routed top-k
+// merge + shared add + HC inject + inverse RMS in one launch, the bits of the standalone merge followed by the fold).
+// Then true means the prologue ran the merge; false means nothing was enqueued (the fold does not run, or the
+// descriptor is not the combine's routed view) and the caller launches the standalone merge before anything else. The
+// diagnostic calls `standalone` first, so its reference launches read the incumbent routed rows.
+struct HcRoutedMergeHandoff {
+    moe_merge::DeferredMerge merge;
+    std::function<void()> standalone;
+};
 bool hyper_mix_prefill_fold_enabled(bool combine);
 bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatchContext> combine_rows,
     std::span<const ExecutionDispatchContext> inject_rows, std::span<const ExecutionDispatchContext> rows,
     const HipHyperMixLauncherConfig& config, const HipElementwiseLauncherConfig& elementwise,
-    const std::function<float*(std::uint64_t)>& reserve_workspace = {}, bool private_combined_row = false);
+    const std::function<float*(std::uint64_t)>& reserve_workspace = {}, bool private_combined_row = false,
+    const HcRoutedMergeHandoff* routed_merge = nullptr);
 std::uint64_t hip_hyper_mix_testing_prefill_folds();
+// Why this thread's last hyper_mix_known_prefill_rows_launch_folded call returned false (static text; nullptr after a
+// call that launched, or before any call). The PF-2 owner states it when the fold does not take a routed merge.
+[[nodiscard]] const char* hyper_mix_prefill_fold_decline_reason() noexcept;
 
 class HipHyperMixLauncherBundle {
 public:

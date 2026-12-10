@@ -4994,6 +4994,8 @@ void moe_experts_known_prefill_exact_rows_preflight(std::span<const ExecutionDis
 void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial) {
     const auto count = static_cast<std::uint32_t>(rows.size());
+    // PF-2: a merge still pending here was not taken by its HC step; it runs before this step reuses the pass scratch.
+    (void)moe_experts_known_prefill_deferred_merge_flush();
     const auto x = prepare_exact_known_rows(rows, config, window, serial, true);
     // A step the envelope does not run keeps its serial arithmetic: the exact chain, or the A8 row launcher for an A8
     // envelope union step.
@@ -5035,10 +5037,63 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     exact_rows_plan<false>(summary_rows, exact_rows_from(x.routes, summary_first), exact_rows_from(x.weights, summary_first), K, E,
         summary_rows, summary_rows, x.arena, x.layout, stream, "prompt MoE WMMA union clear", "prompt MoE WMMA summary");
     p.status_or = status;
+    p.defer_merge = config.prompt_defer_routed_merge;
     moe_q4k_a8::known_rows::enqueue_kquant_prompt(p, stream);
+    // PF-2: a deferred merge ORs the row statuses into the status word later; its owner publishes then.
+    if (moe_q4k_a8::known_rows::kquant_prompt_deferred_merge()) return;
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
 #else
     declined();
+#endif
+}
+const moe_merge::DeferredMerge* moe_experts_known_prefill_deferred_merge() noexcept {
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    return moe_q4k_a8::known_rows::kquant_prompt_deferred_merge();
+#else
+    return nullptr;
+#endif
+}
+void moe_experts_known_prefill_deferred_merge_fused() {
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    const auto* merge = moe_q4k_a8::known_rows::kquant_prompt_deferred_merge();
+    if (!merge) return;
+    const auto* status = merge->status_or;
+    (void)moe_q4k_a8::known_rows::kquant_prompt_deferred_merge_fused();
+    if (status) enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
+#endif
+}
+bool moe_experts_known_prefill_deferred_merge_flush() {
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    const auto* merge = moe_q4k_a8::known_rows::kquant_prompt_deferred_merge();
+    if (!merge) return false;
+    const auto* status = merge->status_or;
+    (void)moe_q4k_a8::known_rows::kquant_prompt_flush_deferred_merge();
+    if (status) enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
+    return true;
+#else
+    return false;
+#endif
+}
+const char* moe_experts_known_prefill_deferred_merge_combine(const void* shared, std::uint64_t shared_stride,
+    const void* routed, std::uint64_t routed_stride, void* combined, std::uint64_t combined_stride, std::uint32_t rows) {
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    const auto* merge = moe_q4k_a8::known_rows::kquant_prompt_deferred_merge();
+    if (!merge) return "no merge is pending";
+    const auto* status = merge->status_or;
+    if (const char* why = moe_q4k_a8::known_rows::kquant_prompt_combine_deferred_merge(shared, shared_stride, routed,
+            routed_stride, combined, combined_stride, rows))
+        return why;
+    // Publishes the step status after the fused combine's merge, as the standalone merge's owner does.
+    if (status) enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
+    return nullptr;
+#else
+    (void)shared; (void)shared_stride; (void)routed; (void)routed_stride; (void)combined; (void)combined_stride; (void)rows;
+    return "the K-quant prompt runtime is not built";
+#endif
+}
+void moe_experts_known_prefill_deferred_merge_drop() noexcept {
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    (void)moe_q4k_a8::known_rows::kquant_prompt_drop_deferred_merge();
 #endif
 }
 bool moe_experts_known_window_wmma_q51_cohort(const HipMoeExpertsLauncherConfig& config, std::size_t rows) {

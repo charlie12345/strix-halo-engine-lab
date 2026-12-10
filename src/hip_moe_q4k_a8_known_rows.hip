@@ -50,6 +50,7 @@
 #include "moe_core/kquant_header_scales.hpp"
 #include "core/lowprec_hip/q8_wmma_operand.hpp"
 #include "strix/moe_route_bf16.hpp"
+#include "strix/numeric/bf16_bits.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
 #include "strix/moe/routed_window_batch.hpp"
 #include "moe_core/hip_h32.hpp"
@@ -3990,6 +3991,46 @@ __global__ __launch_bounds__(256) void kquant_prompt_merge(const Dot* rawdots,co
     }
     *out=kquant_prompt_bf16(a)|(kquant_prompt_bf16(b)<<16U);
 }
+// PF-2 (strix/moe_routed_merge.hpp): the pending deferred merge of the pass scratch, its stream, and the pass-owned
+// copy of its route weights (the caller's weight rows are dead after the routed step; the HC step reads them later).
+struct KQuantPromptDeferred {
+    moe_merge::DeferredMergeSlot slot;
+    hipStream_t stream=nullptr;
+    float* weights=nullptr;
+    std::size_t weight_bytes=0;
+};
+KQuantPromptDeferred& kquant_prompt_deferred(){static KQuantPromptDeferred d;return d;}
+// The standalone merge of n rows (the launch enqueue_kquant_prompt makes, and the flush of a deferred one).
+void kquant_prompt_merge_launch(const moe_merge::DeferredMerge& m,hipStream_t stream) {
+    const auto merge=[&]<bool H32,class Dot>() {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(kquant_prompt_merge<H32,Dot>),
+            dim3((m.hidden/2U+255U)/256U,m.rows),dim3(256),0,stream,
+            static_cast<const Dot*>(m.rawdots),m.weights,m.weight_stride,
+            static_cast<unsigned char*>(m.routed),m.routed_stride,m.hidden,m.top_k,
+            m.status,m.status_or,m.csr_status);
+    };
+    if(m.h32){if(m.bf16_slots)merge.template operator()<true,std::uint16_t>();else merge.template operator()<true,float>();}
+    else if(m.bf16_slots)merge.template operator()<false,std::uint16_t>();
+    else merge.template operator()<false,float>();
+    hip_check(hipGetLastError(),"K-quant prompt rows merge");
+}
+#include "moe_core/routed_merge_combine.inc"
+// PF-2 fused combine: the pending merge and the combine's shared add in one launch (same grid as the standalone merge).
+void kquant_prompt_merge_combine_launch(const moe_merge::DeferredMerge& m,const void* shared,std::uint64_t shared_stride,
+    void* combined,std::uint64_t combined_stride,hipStream_t stream) {
+    const auto merge=[&]<bool Zeroing,class Dot>() {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(moe_routed_merge_combine_kernel<Zeroing,Dot>),
+            dim3((m.hidden/2U+255U)/256U,m.rows),dim3(256),0,stream,
+            static_cast<const Dot*>(m.rawdots),m.weights,m.weight_stride,
+            static_cast<const unsigned char*>(shared),shared_stride,static_cast<unsigned char*>(combined),combined_stride,
+            m.hidden,m.top_k,m.status,m.status_or,m.csr_status);
+    };
+    // BF16 route slots are a zeroing form with or without H32 experts (strix::moe_merge::zeroing_form).
+    if(m.bf16_slots)merge.template operator()<true,std::uint16_t>();
+    else if(m.h32)merge.template operator()<true,float>();
+    else merge.template operator()<false,float>();
+    hip_check(hipGetLastError(),"K-quant prompt rows merge + combine");
+}
 template<class T> StridedRows<T> kquant_prompt_offset(StridedRows<T> v,unsigned r0) {
     using Byte=std::conditional_t<std::is_const_v<T>,const unsigned char,unsigned char>;
     return {reinterpret_cast<T*>(reinterpret_cast<Byte*>(v.base)+static_cast<std::uint64_t>(r0)*v.stride),v.stride};
@@ -4097,6 +4138,9 @@ void reserve_kquant_prompt(unsigned rows,unsigned hidden,unsigned intermediate,u
 void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
     if(!kquant_prompt_ready(p))
         throw std::invalid_argument("K-quant prompt rows: not admitted or not reserved for this geometry (reserve_kquant_prompt)");
+    // The passes below overwrite the scratch a pending deferred merge still reads (its owner flushes or drops it first).
+    if(kquant_prompt_deferred().slot.pending())
+        throw std::logic_error("K-quant prompt rows: a deferred merge is still pending");
     auto& s=kquant_prompt_scratch();
     const bool h32=moe_core::h32::paired(p.gate_type,p.up_type,p.down_type);
     const bool code_operand=!h32&&!p.w4a4&&p.operand==KQuantPromptOperand::Bf16CodeScale;   // H32 and the W4A4 body keep their own arithmetic
@@ -4177,19 +4221,77 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
         prefill_tap_plain()=false;
         if(tap)kquant_prompt_tap(p,v,n,stream);
         const auto out=kquant_prompt_offset(p.output,r0);
-        const auto merge=[&]<bool H32,class Dot>() {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(kquant_prompt_merge<H32,Dot>),
-                dim3((p.hidden/2U+255U)/256U,n),dim3(256),0,stream,
-                reinterpret_cast<const Dot*>(v.rawdots.base),v.route_weights.base,v.route_weights.stride,
-                static_cast<unsigned char*>(out.base),out.stride,p.hidden,p.top_k,
-                static_cast<const unsigned*>(v.status.base),p.status_or,v.csr.summary);
-        };
-        if(h32){if(v.route_bf16)merge.template operator()<true,std::uint16_t>();else merge.template operator()<true,float>();}
-        else if(v.route_bf16)merge.template operator()<false,std::uint16_t>();
-        else merge.template operator()<false,float>();
-        hip_check(hipGetLastError(),"K-quant prompt rows merge");
+        moe_merge::DeferredMerge m;
+        m.rawdots=v.rawdots.base;m.weights=v.route_weights.base;m.weight_stride=v.route_weights.stride;
+        m.status=static_cast<const unsigned*>(v.status.base);m.csr_status=v.csr.summary;m.status_or=p.status_or;
+        m.routed=out.base;m.routed_stride=out.stride;m.rows=n;m.top_k=p.top_k;m.hidden=p.hidden;
+        m.bf16_slots=v.route_bf16;m.h32=h32;
+        // PF-2: an armed one-pass step leaves the merge to the folded HC inject + norm step (same slots, weights,
+        // statuses and arithmetic; strix/moe_routed_merge.hpp). The weights move to a pass-owned copy first.
+        if(moe_merge::defer_admitted(kquant_prompt_fused_inject_enabled(),p.defer_merge,n,p.rows,p.top_k,p.hidden)) {
+            auto& d=kquant_prompt_deferred();
+            const std::size_t pitch=std::size_t{p.top_k}*sizeof(float),bytes=pitch*n;
+            if(d.weight_bytes<bytes) {
+                if(d.weights) {
+                    hip_check(hipStreamSynchronize(d.stream),"drain K-quant deferred merge weights");
+                    hip_check(hipFree(d.weights),"K-quant deferred merge weights free");
+                }
+                d.weights=nullptr;d.weight_bytes=0;
+                hip_check(hipMalloc(reinterpret_cast<void**>(&d.weights),bytes),"K-quant deferred merge weights");
+                d.weight_bytes=bytes;
+            }
+            hip_check(hipMemcpy2DAsync(d.weights,pitch,v.route_weights.base,v.route_weights.stride,pitch,n,
+                hipMemcpyDeviceToDevice,stream),"K-quant deferred merge weights copy");
+            m.weights=d.weights;m.weight_stride=pitch;
+            if(!d.slot.defer(m))throw std::logic_error("K-quant prompt rows: a deferred merge is still pending");
+            d.stream=stream;
+            return;
+        }
+        kquant_prompt_merge_launch(m,stream);
         r0+=n;
     }
+}
+bool kquant_prompt_fused_inject_enabled() {
+    static const bool on=strix::envcfg::flag("STRIX_QPF2K_MOE_FUSED_INJECT",false,strix::EnvFlagMatch::exact);
+    return on;
+}
+const moe_merge::DeferredMerge* kquant_prompt_deferred_merge() noexcept {return kquant_prompt_deferred().slot.pending();}
+bool kquant_prompt_deferred_merge_fused() noexcept {return kquant_prompt_deferred().slot.fused();}
+bool kquant_prompt_drop_deferred_merge() noexcept {return kquant_prompt_deferred().slot.drop();}
+const char* kquant_prompt_combine_deferred_merge(const void* shared,std::uint64_t shared_stride,const void* routed,
+    std::uint64_t routed_stride,void* combined,std::uint64_t combined_stride,unsigned rows) {
+    auto& d=kquant_prompt_deferred();
+    const auto* m=d.slot.pending();
+    if(!m)return "no merge is pending";
+    if(!shared||!combined)return "combine views missing";
+    if(!moe_merge::combine_matches(*m,routed,routed_stride,rows,m->hidden))return "the combine does not read the deferred routed view";
+    const auto at=[](const void* x){return reinterpret_cast<std::uintptr_t>(x);};
+    // The kernel reads and writes BF16 pairs as 32-bit words.
+    if(at(shared)%4U||shared_stride%4U||at(combined)%4U||combined_stride%4U)return "combine rows are not 4-byte aligned";
+    const std::uint64_t row=std::uint64_t{m->hidden}*2U,last=rows-1U;
+    if(shared_stride<row||combined_stride<row)return "combine row stride is below the row";
+    struct Extent{std::uintptr_t low,high;};
+    const auto extent=[&](const void* base,std::uint64_t stride,std::uint64_t bytes){return Extent{at(base),at(base)+last*stride+bytes};};
+    const auto overlap=[](Extent x,Extent y){return x.low<y.high&&y.low<x.high;};
+    const Extent out=extent(combined,combined_stride,row),in=extent(shared,shared_stride,row);
+    // The combined row may replace its own shared row exactly (each pair is loaded before its store); the routed row is
+    // not an operand any more, so a combined row over it is free. The merge operands are pass-owned allocations.
+    if(overlap(out,in)&&!(at(combined)==at(shared)&&combined_stride==shared_stride))return "combined rows alias the shared rows";
+    const std::uint64_t slot_row=std::uint64_t{m->top_k}*m->hidden*(m->bf16_slots?2U:4U);
+    if(overlap(out,extent(m->rawdots,slot_row,slot_row))||
+       overlap(out,extent(m->weights,m->weight_stride,std::uint64_t{m->top_k}*sizeof(float)))||
+       overlap(out,extent(m->status,moe_merge::status_words_per_row*sizeof(unsigned),sizeof(unsigned))))
+        return "combined rows alias the merge operands";
+    kquant_prompt_merge_combine_launch(*m,shared,shared_stride,combined,combined_stride,d.stream);
+    (void)d.slot.combined();
+    return nullptr;
+}
+bool kquant_prompt_flush_deferred_merge() {
+    auto& d=kquant_prompt_deferred();
+    const auto* m=d.slot.flush();
+    if(!m)return false;
+    kquant_prompt_merge_launch(*m,d.stream);
+    return true;
 }
 #endif
 } // namespace strix::moe_q4k_a8::known_rows

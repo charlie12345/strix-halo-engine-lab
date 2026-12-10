@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/moe_routed_merge.hpp"
 #include "strix/execution_binding.hpp"
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
@@ -50,6 +51,11 @@ struct HipMoeExpertsLauncherConfig {
     // kFastPrefillMoeKQuant (FAST opt-in, unqualified): the full-T exact prefill rows step runs the K-quant FP16 WMMA
     // envelope (known_rows::enqueue_kquant_prompt) on the same rows, admission and status publication.
     bool prompt_kquant_wmma = false;
+    // PF-2 (STRIX_QPF2K_MOE_FUSED_INJECT=1, EXACT schedule): the prefill owner armed this K-quant prompt step, whose
+    // one-pass call may leave its routed merge to the folded HC inject + norm step
+    // (moe_experts_known_prefill_deferred_merge). Set per step by the owner only; a step the envelope does not run, a
+    // multi-pass step or an unadmitted geometry keeps its own merge launch.
+    bool prompt_defer_routed_merge = false;
     // The known prefill plan's A8 envelope step scope (CompiledKnownPrefixPrefill::a8_envelope_min_rows, 0 = every
     // step): an A8 envelope union step of fewer rows runs the serial A8 launcher. The launcher refuses a value that
     // differs from the process scope (q51_known_rows::a8_envelope_min_rows_requested).
@@ -156,6 +162,21 @@ void moe_experts_known_prefill_exact_rows_preflight(std::span<const ExecutionDis
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial);
 void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial);
+// PF-2 routed merge handoff (strix/moe_routed_merge.hpp). After moe_experts_known_prefill_exact_rows_launch with
+// prompt_defer_routed_merge, the step's merge may be pending: its routed rows are unwritten and its status unpublished.
+// The owner ends it before anything reads those rows: _fused after qpf2k's folded HC prologue ran it (publishes the
+// step status), _combine after the fused MoE combine ran it (below), _flush to launch the standalone merge and publish
+// (the incumbent order), _drop when the run failed.
+[[nodiscard]] const moe_merge::DeferredMerge* moe_experts_known_prefill_deferred_merge() noexcept;
+void moe_experts_known_prefill_deferred_merge_fused();
+bool moe_experts_known_prefill_deferred_merge_flush();
+// The combine step takes the pending merge: one launch of routed top-k merge + shared add writes the combined rows
+// (the bits of the standalone merge followed by the combine launch; src/moe_core/routed_merge_combine.inc) and the
+// step status is published. The views are the combine's own (shared, routed, output; row r at base + r * stride).
+// Returns nullptr when launched; otherwise the reason (static text), with nothing enqueued and the merge still pending.
+[[nodiscard]] const char* moe_experts_known_prefill_deferred_merge_combine(const void* shared, std::uint64_t shared_stride,
+    const void* routed, std::uint64_t routed_stride, void* combined, std::uint64_t combined_stride, std::uint32_t rows);
+void moe_experts_known_prefill_deferred_merge_drop() noexcept;
 // The routed rows step with the MoE-combine rows step that follows it folded into the commit
 // (STRIX_WINDOW_COMMIT_COMBINE=1): `combine_*` are the combine step's admitted views (shared, routed, output),
 // `before_commit` runs on the host just before the commit is enqueued (the window joins the shared-expert

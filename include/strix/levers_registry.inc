@@ -1553,6 +1553,7 @@
 {"STRIX_QPF2K_MOE_DEFAULTED", "text", "site", "unclassified", "docs/reference/qwen-yarn-host-table.md"},
 {"STRIX_QPF2K_MOE_DIRECT_B", "flag", "off", "profile", "docs/engine/optimization-table.md"},
 {"STRIX_QPF2K_MOE_DOWN_LDS_EPI", "text", "site", "profile", "docs/engine/optimization-table.md"},
+{"STRIX_QPF2K_MOE_FUSED_INJECT", "flag", "off", "exact", ""},
 {"STRIX_QPF2K_MOE_HDR", "flag", "off", "unclassified", "docs/engine/optimization-table.md"},
 {"STRIX_QPF2K_MOE_LAG", "text", "site", "unclassified", ""},
 {"STRIX_QPF2K_MOE_MC", "text", "site", "unclassified", "docs/engine/optimization-table.md"},

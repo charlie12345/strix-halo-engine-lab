@@ -118,6 +118,7 @@ SITE_TIERS = {
     # docs/engine/scheduling/multi-request-cohort.md: opt-in cohort forms. The singleton batch and the one-pass head
     # keep every operand, expression and order; the A8 head and the WMMA HC step change bits.
     "STRIX_MOE_WINDOW_SINGLETON": "exact",
+    "STRIX_QPF2K_MOE_FUSED_INJECT": "exact",
     "STRIX_LM_HEAD_COHORT_ONE_PASS": "exact",
     "STRIX_LM_HEAD_COHORT_A8_WMMA": "fast",
     "STRIX_HC_COHORT_WMMA": "fast",

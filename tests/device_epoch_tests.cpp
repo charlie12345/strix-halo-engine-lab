@@ -329,6 +329,17 @@ void test_completion() {
     bad = done;
     bad.gdn_bank_parity = 1U;
     expect_error(device_epoch_completion_error(packet, bad), "other bank", "bank did not flip");
+    // A row-less epoch (no carry for it) is a zero-row commit: no row, no continuation, and the state it read
+    // stored into the other bank like every epoch. Reporting the bank it read is not a completion.
+    auto rowless = done;
+    rowless.accepted_rows = 0U;
+    rowless.output_ring_seq = 900U;
+    rowless.stop_rows = 0U;
+    rowless.next_active_rows = 0U;
+    rowless.next_width = 0U;
+    expect(device_epoch_completion_error(packet, rowless) == nullptr, "zero-row commit into the other bank");
+    rowless.gdn_bank_parity = packet.header.gdn_bank_parity;
+    expect_error(device_epoch_completion_error(packet, rowless), "other bank", "row-less epoch kept the bank it read");
     bad = done;
     bad.next_width = 16U;
     expect_error(device_epoch_completion_error(packet, bad), "continuation width", "continuation bucket");

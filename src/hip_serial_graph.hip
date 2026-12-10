@@ -151,18 +151,27 @@ struct HipSerialGraph::Impl {
         return true;
     }
     // End a capture that failed part-way. An unjoined device PLE fork makes hipStreamEndCapture return
-    // hipErrorStreamCaptureUnjoined, and an invalidated capture returns hipErrorStreamCaptureInvalidated: in
-    // both the capture is over and only its graph is unusable. What decides is the stream itself, so its
-    // status is queried instead of inferred from the result: `capturing` stays set only when the stream
-    // really is still inside a capture (or cannot be asked), which is the one case where the handles must
-    // not be destroyed.
-    void end_failed_capture() noexcept {
+    // hipErrorStreamCaptureUnjoined, and an invalidated capture returns hipErrorStreamCaptureInvalidated.
+    // Whether such a refused end also ended the capture is the runtime's choice and is not assumed: after
+    // every end call the stream itself is asked (hipStreamIsCapturing). If it is still inside the capture
+    // and a device PLE owner forked from it, the fork is joined (HipPleDeviceGather::join_failed_capture)
+    // and the capture is ended once more, now as a joined one, and the stream is asked again. `capturing`
+    // stays set only when the stream really is still inside a capture (or cannot be asked), which is the
+    // one case where the handles must not be destroyed.
+    void end_failed_capture(HipPleDeviceGather* ple) noexcept {
         if (!capturing) return;
-        hipGraph_t invalid = nullptr;
-        (void)hipStreamEndCapture(stream, &invalid);
-        if (invalid && invalid != graph && hipGraphDestroy(invalid) != hipSuccess) abandoned_graph = invalid;
-        hipStreamCaptureStatus stream_capture{};
-        capturing = hipStreamIsCapturing(stream, &stream_capture) != hipSuccess || stream_capture != hipStreamCaptureStatusNone;
+        const auto end = [this]() noexcept {
+            hipGraph_t discarded = nullptr;
+            (void)hipStreamEndCapture(stream, &discarded);
+            // A graph that cannot be destroyed now is kept for destroy(); a second one would be leaked.
+            if (discarded && discarded != graph && hipGraphDestroy(discarded) != hipSuccess && !abandoned_graph)
+                abandoned_graph = discarded;
+            hipStreamCaptureStatus stream_capture{};
+            return hipStreamIsCapturing(stream, &stream_capture) != hipSuccess ||
+                   stream_capture != hipStreamCaptureStatusNone;
+        };
+        capturing = end();
+        if (capturing && ple && ple->join_failed_capture(stream)) capturing = end();
     }
     ~Impl() { (void)destroy(); }
     void replay(std::uint32_t token, std::uint64_t position) {
@@ -333,10 +342,11 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
         hip_check(::strix::device::native::instantiate_segment_graph(&p.executable, p.graph, nullptr, nullptr, std::size_t{0}), "serial graph instantiate");
     } catch (...) {
         p.failed = true;
-        // Order matters: end the capture first, so the auxiliary stream of an unjoined fork has left it, then
-        // let the shared owner forget the fork and verify that. The owner is left either clean (usable by the
+        // Order matters: end the capture first (joining an unjoined fork if the runtime kept the capture
+        // open for it), so the auxiliary stream has left it, then let the shared owner forget the fork and
+        // verify that. The owner is left either clean (usable by the
         // next graph of this catalog) or quarantined (it refuses until its stream is out of the capture).
-        p.end_failed_capture();
+        p.end_failed_capture(ple_device_owner);
         if (ple_device_owner) (void)ple_device_owner->reset();
         if (p.capturing || !p.drain() || !p.destroy()) (void)impl_.release();
         throw;

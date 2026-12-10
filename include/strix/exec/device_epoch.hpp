@@ -25,7 +25,17 @@
 // host's placeholder write of slot (t + 1) & 1 and the device's carry write of slot t & 1 are unordered and
 // both survive, whichever lands first. A carry is overwritten only by epoch t + 2, which the stream orders
 // after epoch t + 1. An epoch with device inputs that finds no carry for it (device_epoch_carry_error: the
-// epoch before it stopped or prepared nothing) executes no row and accepts nothing.
+// epoch before it stopped or prepared nothing) is a row-less epoch: it executes no row and accepts nothing.
+//
+// Recurrent bank. Every epoch that completes with status 0 reads bank header.gdn_bank_parity and leaves the
+// committed recurrent state in the OTHER bank; its completion reports gdn_bank_parity == header ^ 1. There is
+// no exception for an epoch that keeps nothing: a row-less epoch, and an epoch whose rows were all rejected,
+// is a zero-row commit that stores the state it read, unchanged, into the other bank (and stores its record
+// and its carry header like any epoch). The host therefore flips the parity once per launched epoch whatever
+// the epoch kept, and the bank an epoch read is never written by that epoch: it still holds the state before
+// it, until the next epoch overwrites it. A program that left the other bank untouched on a row-less epoch
+// would hand the next epoch the state of two epochs earlier with a completion that still passes
+// device_epoch_completion_error, so the copy is part of the contract, not an optimisation to drop.
 //
 // Completion visibility. The record's fields are stored by the epoch's accept; `sequence` is stored alone by
 // the epoch's terminal dispatch, which the stream orders after the dispatch that stored the other fields, so
@@ -90,11 +100,13 @@ struct DeviceEpochCompletion {
     std::uint64_t output_ring_seq;  // output ring cursor after this epoch
     std::uint64_t stop_rows;        // bit r: the r-th row this epoch committed (ring entry cursor + r) is a stop id
     std::uint32_t status;           // 0 = valid; otherwise the program's device status bits
-    std::uint32_t active_rows;      // rows this epoch executed
+    std::uint32_t active_rows;      // header.active_rows of this epoch, also when it executed none (row-less)
     std::uint32_t accepted_rows;    // rows kept (committed) over all lanes
     std::uint32_t next_active_rows; // rows this epoch resolved in its carry; 0 = no continuation
     std::uint32_t next_width;       // bucket of next_active_rows; 0 with no continuation
-    std::uint32_t gdn_bank_parity;  // recurrent bank that holds the committed state after this epoch
+    // Recurrent bank that holds the committed state after this epoch: always header.gdn_bank_parity ^ 1,
+    // also for a zero-row commit (see "Recurrent bank" in the file comment).
+    std::uint32_t gdn_bank_parity;
     std::uint64_t reserved[2];
 };
 
@@ -115,7 +127,7 @@ struct DeviceEpochHeader {
     std::uint32_t abi;              // kDeviceEpochAbi
     std::uint32_t active_rows;      // 1..width
     std::uint32_t width;            // a member of kDeviceEpochWidths
-    std::uint32_t gdn_bank_parity;  // recurrent bank this epoch reads (0 or 1); it commits into the other
+    std::uint32_t gdn_bank_parity;  // recurrent bank this epoch reads (0 or 1); it always commits into the other
     std::uint32_t shortlist_mode;   // head policy id; kDeviceEpochFullVocabulary = full head
     std::uint32_t flags;            // DeviceEpochFlag
     std::uint64_t epoch;            // epoch number; epoch & 1 is this slot
@@ -458,7 +470,8 @@ struct DeviceEpochLimits {
 }
 
 // nullptr when `carry` holds the device inputs of the epoch `h` describes; otherwise why that epoch must
-// execute no row (it then completes with accepted_rows == 0 and no continuation).
+// execute no row (it then completes with accepted_rows == 0, no continuation and, like every epoch, the
+// state it read committed unchanged into the other bank).
 [[nodiscard]] constexpr const char* device_epoch_carry_error(const DeviceEpochHeader& h,
                                                              const DeviceEpochCarry& carry) noexcept {
     if ((h.flags & device_epoch_device_inputs) == 0U) return "device epoch takes no device inputs";
@@ -549,6 +562,7 @@ namespace device_epoch_detail {
     // A stop bit names a committed row: a stop id predicted by a rejected draft row never ends a lane.
     if (record.accepted_rows < 64U && (record.stop_rows >> record.accepted_rows) != 0U)
         return "device epoch stop row is not a committed row";
+    // Every epoch, a zero-row commit included: there is no "state stayed where it was" completion.
     if (record.gdn_bank_parity != (h.gdn_bank_parity ^ 1U)) return "device epoch did not commit into the other bank";
     if (record.next_active_rows == 0U ? record.next_width != 0U
                                       : record.next_width != device_epoch_width(record.next_active_rows))

@@ -245,6 +245,12 @@ void check(const Scenario& s, unsigned count) {
 // synchronous path would have run. Targets and drafts are functions of the position, so the host and the
 // device agree without sharing state.
 //
+// Recurrent state: one digest per bank (a function of the committed end the state belongs to). An epoch reads
+// the bank its header names and stores the digest after its commit into the other bank, also when it kept no
+// row (the zero-row commit of exec/device_epoch.hpp). A read that finds another state than the committed one
+// counts in stale_reads, so a stale bank fails the test although every completion record is consistent.
+// `zero_row_commit = false` models the program that skips the store on a row-less epoch.
+//
 // `deferred` chooses when an epoch executes: at launch (so epoch t completes, carry included, BEFORE the host
 // writes the placeholders of epoch t + 1), or only when the host reads it (so the host's write lands first,
 // and the next epoch's inputs are written while this one has not run). Both orders must give the same ids.
@@ -261,10 +267,17 @@ std::uint32_t epoch_draft(std::uint32_t seed, std::uint64_t position) {
     const auto target = epoch_target(seed, position);
     return epoch_target(seed ^ 0x55U, position) % 3U == 0U ? (target + 1U) % kEpochVocabulary : target;
 }
+constexpr std::uint64_t kNoState = 0x5a5a5a5a5a5a5a5aULL;
+constexpr std::uint64_t state_digest(std::uint64_t committed_end) {
+    return (committed_end + 1U) * 0x9e3779b97f4a7c15ULL;
+}
 struct EpochDevice {
     std::uint32_t seed = 0, stop_id = kEpochVocabulary;
     std::uint64_t committed_end = 0;
     std::uint32_t parity = 0;
+    std::uint64_t bank_state[2]{state_digest(0U), kNoState};
+    std::uint64_t stale_reads = 0;
+    bool zero_row_commit = true;
     bool deferred = false;
     // The device prepares no continuation once its committed end reaches this (a budget end without a stop).
     std::uint64_t carry_limit = kNoCarryLimit;
@@ -283,16 +296,23 @@ struct EpochDevice {
             queued.pop_front();
         }
     }
-    // The owner restored the lane to `rows` committed rows earlier, with its state in `bank`.
+    // The owner truncated the lane by `rows` committed rows and names `bank`, the preserved one, as the bank
+    // of the next epoch. Nothing is stored: that bank must still hold the state at the truncated end.
     void roll_back(std::uint64_t rows, std::uint32_t bank) {
         committed_end -= rows;
         parity = bank;
+    }
+    // The owner restored its checkpoint `rows` committed rows earlier into `bank`.
+    void restore(std::uint64_t rows, std::uint32_t bank) {
+        roll_back(rows, bank);
+        bank_state[bank] = state_digest(committed_end);
     }
     void run(strix::exec::DeviceEpochPair& pair, std::uint64_t epoch) {
         using namespace strix::exec;
         auto& packet = pair.slot[device_epoch_slot(epoch)];
         const auto& h = packet.header;
         expect(h.epoch == epoch && h.gdn_bank_parity == parity, "device epoch reads its own slot and bank", seed);
+        if (bank_state[h.gdn_bank_parity] != state_digest(committed_end)) ++stale_reads;
         const bool device_inputs = (h.flags & device_epoch_device_inputs) != 0U;
         const auto& carry = device_epoch_carry_source(pair, epoch);
         // A continuation epoch without a carry for it (the epoch before stopped or prepared nothing) runs no row.
@@ -324,6 +344,8 @@ struct EpochDevice {
             if (stop) break;
         }
         committed_end += keep;
+        // Commit into the other bank; the bank this epoch read keeps the state before it.
+        if (keep != 0U || zero_row_commit) bank_state[h.gdn_bank_parity ^ 1U] = state_digest(committed_end);
         parity ^= 1U;
         const bool continues = fed && !stop && committed_end < carry_limit;
         // Accept: the next epoch's resolved rows go into THIS slot's carry.
@@ -432,6 +454,7 @@ EpochRun run_lane_epochs(std::uint32_t seed, bool lagged, std::uint32_t rows, st
            "host committed view equals the device state", seed);
     expect(device.executed == run.epochs && device.queued.empty(), "every launched epoch executed once", seed);
     expect(device.unfed == run.cancelled, "exactly the overruns found no carry", seed);
+    expect(device.stale_reads == 0U, "every epoch read the bank that holds the committed state", seed);
     return run;
 }
 
@@ -512,12 +535,36 @@ void lane_epoch_device_budget_end() {
                    overrun.ring_begin == overrun.ring_end && !overrun.continues && !t.lane.rollback().required,
                "device-known overrun keeps nothing and needs no rollback", seed);
         expect(!t.lane.cancelling() && t.device.unfed == 1U, "the overrun found no carry", seed);
-        // The lane goes on synchronously from the same state.
+        // The lane goes on synchronously from the same state. The row-less overrun was a zero-row commit: the
+        // state is in the bank after one more flip, and only that bank may be read.
         t.device.carry_limit = kNoCarryLimit;
+        expect(t.host_parity == 0U && t.device.bank_state[0] == state_digest(t.host_end),
+               "the row-less overrun committed the state it read into the other bank", seed);
+        expect(refused(t.prepare(false, t.host_parity ^ 1U), "committed into"),
+               "the epoch after a row-less overrun may not read the bank that overrun read", seed);
         t.launch(false);
         const auto next = t.read();
         expect(next.error == nullptr && !next.cancelled && next.keep >= 1U && t.committed_is_synchronous() &&
                    t.host_end == t.device.committed_end, "the lane continues with the synchronous ids", seed);
+        expect(t.device.stale_reads == 0U, "the epoch after a row-less overrun read the committed state", seed);
+    }
+    // The bank model sees what the completion record cannot: a program that executes no row and also skips
+    // the zero-row commit reports a consistent completion (the parity flipped, the state did not), and the
+    // next synchronous epoch reads the state of two epochs earlier.
+    for (std::uint32_t seed = 1U; seed <= 40U; ++seed) {
+        ScriptedLane t(seed, 1U + seed % 6U);
+        t.device.carry_limit = 0U;
+        t.device.zero_row_commit = false;
+        t.launch(false);
+        t.launch(true);
+        const auto first = t.read(), overrun = t.read();
+        expect(first.error == nullptr && overrun.error == nullptr && overrun.cancelled && overrun.overrun_rows == 0U,
+               "a skipped zero-row commit still reports a consistent completion", seed);
+        expect(t.device.stale_reads == 0U && t.device.bank_state[t.host_parity] != state_digest(t.host_end),
+               "the bank the next epoch reads is stale", seed);
+        t.device.carry_limit = kNoCarryLimit;
+        t.launch(false);
+        expect(t.read().error == nullptr && t.device.stale_reads == 1U, "the bank model counts the stale read", seed);
     }
 }
 
@@ -584,6 +631,7 @@ void lane_epoch_host_cancel() {
             expect(t.committed_is_synchronous() && t.host_end == t.device.committed_end &&
                        t.device.ring.size() == t.committed.size() + done.rows,
                    "committed ids are the synchronous ones; only the overrun entries are dead", seed);
+            expect(t.device.stale_reads == 0U, "the preserved bank held the state before the overrun", seed);
         }
         // (b) Two epochs in flight (a client cancel before either was read): both are overruns, and the second
         // committed into the bank the first one read, so the bank cannot serve the rollback.
@@ -605,7 +653,9 @@ void lane_epoch_host_cancel() {
             expect(throws_logic_error([&] { (void)t.lane.resume_after_rollback(); }), "no resume from an overwritten bank", seed);
             expect(refused(t.prepare(false), "rollback is pending"), "still pending", seed);
             // Recovery: the owner restores its checkpoint (here: the start of the lane), drains, resyncs.
-            t.device.roll_back(pending.rows, 0U);
+            expect(t.device.bank_state[0] != state_digest(0U) && t.device.bank_state[1] != state_digest(0U),
+                   "neither bank holds the state before the overruns", seed);
+            t.device.restore(pending.rows, 0U);
             t.host_parity = 0U;
             t.lane.resync(t.device.ring.size());
             expect(!t.lane.rollback().required && !t.lane.cancelling() && t.lane.unread() == 0U && t.lane.next_epoch() == 2U,
@@ -615,6 +665,7 @@ void lane_epoch_host_cancel() {
             const auto after_first = t.read(), after_second = t.read();
             expect(after_first.error == nullptr && after_second.error == nullptr, "lane runs after the resync", seed);
             expect(t.committed_is_synchronous() && t.host_end == t.device.committed_end, "resynced lane commits the synchronous ids", seed);
+            expect(t.device.stale_reads == 0U, "the restored bank is the one the resynced lane reads", seed);
         }
         // (c) Synchronous epochs. Already read: the cancel is a no-op. Still in flight: it is the overrun.
         {
@@ -633,8 +684,8 @@ void lane_epoch_host_cancel() {
             t.device.roll_back(done.rows, done.bank);
             t.host_parity = done.bank;
             t.launch(false);
-            expect(t.read().error == nullptr && t.committed_is_synchronous() && t.host_end == t.device.committed_end,
-                   "the lane resumes from the preserved bank", seed);
+            expect(t.read().error == nullptr && t.committed_is_synchronous() && t.host_end == t.device.committed_end &&
+                       t.device.stale_reads == 0U, "the lane resumes from the preserved bank", seed);
             expect(throws_logic_error([&] { (void)t.lane.resume_after_rollback(); }), "no rollback to resume twice", seed);
         }
     }
@@ -664,15 +715,18 @@ void lane_epoch_faults() {
     LaneEpochContinuation lane(true);
     expect(refused(lane.prepare(pair, window, {}, limits, false), "not initialised"), "epoch 0 needs an initialised pair", 0U);
     init_device_epoch_pair(pair);
-    expect(lane.prepare(pair, window, {}, limits, false) == nullptr, "initialised pair", 0U);
+    const DeviceEpochSelectors bank0{0U, 0U, 0U, 0U}, bank1{1U, 0U, 0U, 0U};
+    expect(lane.prepare(pair, window, bank0, limits, false) == nullptr, "initialised pair", 0U);
     (void)lane.launched(pair);
-    expect(lane.prepare(pair, window, {}, limits, true) == nullptr, "continuation", 0U);
+    expect(refused(lane.prepare(pair, window, bank0, limits, true), "committed into"),
+           "a continuation may not read the bank the epoch in flight reads", 0U);
+    expect(lane.prepare(pair, window, bank1, limits, true) == nullptr, "continuation", 0U);
     (void)lane.launched(pair);
     complete(pair, 0U, 1U, 1U, 0U, 1U);  // epoch 0 keeps one row and prepares nothing
     const auto first = lane.consume(pair, true);
     expect(first.error == nullptr && first.keep == 1U && !first.continues && lane.cancelling(), "epoch 0 does not continue", 0U);
     // Epoch 1 had no carry, yet the device reports a committed row: a contract violation, not a rollback.
-    complete(pair, 1U, 2U, 1U, 0U, 1U);
+    complete(pair, 1U, 2U, 1U, 0U, 0U);
     const auto overrun = lane.consume(pair, true);
     expect(refused(overrun.error, "overrun committed rows") && lane.faulted() && !lane.rollback().required,
            "a device-known overrun that commits rows is an error", 0U);
@@ -694,7 +748,7 @@ void lane_epoch_faults() {
     lane.resync(3U);
     expect(lane.prepare(pair, window, {}, limits, false) == nullptr, "prepare after the third resync", 0U);
     (void)lane.launched(pair);
-    expect(lane.prepare(pair, window, {}, limits, true) == nullptr, "continuation behind epoch 4", 0U);
+    expect(lane.prepare(pair, window, bank1, limits, true) == nullptr, "continuation behind epoch 4", 0U);
     (void)lane.launched(pair);
     complete(pair, 4U, 3U, 0U, 0U, 1U);
     pair.slot[0].completion.status = 32U;
@@ -743,12 +797,12 @@ void lane_epoch_cases() {
         (void)lane.launched(pair);
         expect(!lane.ready(pair), "an epoch without its sequence is not complete", 0U);
         expect(lane.prepare(pair, window, {}, limits, false) != nullptr, "synchronous epoch behind an unread one", 0U);
-        expect(lane.prepare(pair, window, {}, limits, true) == nullptr, "continuation prepare", 0U);
+        expect(lane.prepare(pair, window, {1U, 0U, 0U, 0U}, limits, true) == nullptr, "continuation prepare", 0U);
         expect(pair.slot[1].header.flags == device_epoch_device_inputs && pair.slot[1].positions[0] == 12U &&
                    pair.slot[1].input_tokens[1] == kLagPlaceholderId && pair.slot[1].parent_row[1] == 0U,
                "continuation packet states placeholders at the position bound", 0U);
         (void)lane.launched(pair);
-        expect(lane.prepare(pair, window, {}, limits, true) != nullptr, "both slots unread: no third epoch", 0U);
+        expect(refused(lane.prepare(pair, window, {}, limits, true), "unread epoch"), "both slots unread: no third epoch", 0U);
         // A completion of another epoch in the slot is an error, not a result.
         pair.slot[0].completion.sequence = 7U;
         expect(lane.consume(pair, true).error != nullptr, "foreign completion is refused", 0U);

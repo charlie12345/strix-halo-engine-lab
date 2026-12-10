@@ -199,9 +199,12 @@ private:
 //
 //   - Device-known (the epoch before it committed a stop id, or prepared no continuation): that epoch left no
 //     carry, so the overrun resolves no input, executes no row and keeps nothing. Its result is `cancelled`
-//     with keep == 0 and overrun_rows == 0; a completion that reports rows is an error. No state moved, the
-//     caller continues or ends the lane as it would have synchronously. prepare() refuses a continuation
-//     behind such an epoch: there is nothing to continue from.
+//     with keep == 0 and overrun_rows == 0; a completion that reports rows is an error. Position, KV and the
+//     output ring did not move and the recurrent state is the same state, but it changed bank: the row-less
+//     epoch is a zero-row commit into the other bank like every epoch (exec/device_epoch.hpp, "Recurrent
+//     bank"). The caller continues or ends the lane as it would have synchronously, and its next epoch reads
+//     the bank after one more flip. prepare() refuses a continuation behind such an epoch: there is nothing
+//     to continue from.
 //
 //   - Host-cancelled (cancel_in_flight(): a stop string or a client cancel the device cannot see): the device
 //     had a carry and ran the epoch, so it may have committed rows: the output ring advanced, KV rows were
@@ -283,9 +286,11 @@ public:
 
     // Write the inputs of the next epoch into its slot. `continuation` is the caller's decide() == none with one
     // epoch unread; a synchronous epoch requires none unread. `selectors.flags` and `output_ring_seq` are set
-    // here; the bank parity alternates per epoch and is the caller's to state. The pair must have been zeroed
-    // by exec::init_device_epoch_pair before this lane's epoch 0. Returns the refusal or the packet error
-    // (nothing may be launched) or nullptr.
+    // here. The bank parity is the caller's to state and alternates per launched epoch, kept rows or not: an
+    // epoch must read the bank the epoch launched before it committed into, which is checked here (after a
+    // rollback: the preserved bank; after resync() or before the first epoch: the caller's choice). The pair
+    // must have been zeroed by exec::init_device_epoch_pair before this lane's epoch 0. Returns the refusal
+    // or the packet error (nothing may be launched) or nullptr.
     [[nodiscard]] const char* prepare(exec::DeviceEpochPair& pair, const LaneEpochWindow& window,
                                       exec::DeviceEpochSelectors selectors, const exec::DeviceEpochLimits& limits,
                                       bool continuation) noexcept {
@@ -300,6 +305,8 @@ public:
         if (rollback_.required) return "lane epoch rollback is pending";
         if (resume_bank_required_ && selectors.gdn_bank_parity != resume_bank_)
             return "lane epoch after a rollback must read the preserved bank";
+        if (!resume_bank_required_ && state_bank_known_ && selectors.gdn_bank_parity != state_bank_)
+            return "lane epoch must read the bank the epoch before it committed into";
         if (window.rows == 0U || window.rows > exec::kDeviceEpochMaxRows) return "lane epoch window rows are invalid";
         if (!continuation && window.tokens.size() != window.rows) return "lane epoch window ids differ from its rows";
         if (epoch_ == 0U)
@@ -340,6 +347,9 @@ public:
         prepared_ = false;
         resume_bank_required_ = false;
         const auto& packet = pair.slot[slot];
+        // Every epoch commits into the other bank (a zero-row commit too): the next one reads that bank.
+        state_bank_ = packet.header.gdn_bank_parity ^ 1U;
+        state_bank_known_ = true;
         LaneEpochLaunch launch{epoch_, slot, packet.header.width, continuation_,
                                exec::device_epoch_graph_key(identity_, packet)};
         ++epoch_;
@@ -401,7 +411,7 @@ public:
                 rollback_.rows += record.accepted_rows;
                 rollback_.ring_end = result.ring_end;
             } else if (rollback_.required) {
-                // Even a row-less epoch commits into the other bank, which is the preserved one.
+                // A zero-row commit still stores the state into the other bank, which is the preserved one.
                 rollback_.bank_valid = false;
             }
         } else {
@@ -449,6 +459,7 @@ public:
         host_cancel_ = false;
         faulted_ = false;
         resume_bank_required_ = false;
+        state_bank_known_ = false;  // the owner restored the state: it names the bank of the next epoch
         rollback_ = {};
         ring_ = ring;
     }
@@ -458,8 +469,8 @@ private:
     std::uint64_t identity_;
     std::uint64_t epoch_ = 0U, ring_ = 0U;
     bool prepared_ = false, continuation_ = false, cancel_next_ = false, host_cancel_ = false, faulted_ = false;
-    bool resume_bank_required_ = false;
-    std::uint32_t resume_bank_ = 0U;
+    bool resume_bank_required_ = false, state_bank_known_ = false;
+    std::uint32_t resume_bank_ = 0U, state_bank_ = 0U;
     LaneEpochRollback rollback_;
 };
 

@@ -75,6 +75,11 @@ public:
     // Forget an unjoined fork after a failed capture; call after that capture was ended. Returns usable():
     // false when the auxiliary stream is still inside a capture (the owner is then quarantined).
     bool reset() noexcept;
+    // A failed capture on `stream` (a hipStream_t) that its end call left open because the auxiliary stream
+    // is still an unjoined part of it: record the join edge (auxiliary event, wait on `stream`) so that the
+    // next end call is a joined one. The graph is discarded by the caller and nothing executes. No-op (true)
+    // when the auxiliary stream is in no capture; false when an edge could not be recorded.
+    bool join_failed_capture(void* stream) noexcept;
     [[nodiscard]] bool usable() const noexcept;
     // The graphs recorded on `stream` (a hipStream_t) are destroyed: another stream may bind. No-op for a
     // stream this owner is not bound to.

@@ -1657,7 +1657,7 @@ struct DevicePleHotCache {
     std::uint32_t* stats;
     std::uint32_t shift;
 };
-// Resident table format of the device gather (a trait of the one kernel body; admission in
+// Resident table format of the device gather (a trait of each kernel below; admission in
 // ple_resident_row_bytes). Q5_1 decodes with weight::ggml_exact::q5_1_value and Q8_0 with the device
 // Q8_0 element decoder (hip_ggml::q8_0_value). The host lookup decodes rows through ggml_dequant
 // (llama.cpp's expressions kept verbatim), a separate decoder: the two routes are bit-equal by test
@@ -1665,16 +1665,58 @@ struct DevicePleHotCache {
 // the BF16 RNE epilogue of the host lookup; a non-finite block scale or
 // minimum is refused through the graph status (the host lookup throws for it), so both routes give
 // the same gathered bits or no output.
-// HotCache is the second trait: the probe is read only (the fill is device_ple_cache_fill_kernel,
-// after this kernel on the same stream), and a hit reads the BF16 row a previous gather stored for
-// the same table row, the bits the decode below would produce. The probe leaves each head's fill
-// word (row id and hit bit) for the fill.
 inline constexpr std::uint32_t kGraphPleTableScaleStatus = 64U;
+// The incumbent captured gather (no cache). Its body stays in the kernel itself: the BF16 and Q8_0
+// instantiations are then the machine code of the kernel before Q5_1 was admitted (compared per kernel in
+// the generated gfx1151 assembly; forwarding to a force-inlined body changed their register allocation).
+// Q5_1 is one more arm of the table trait. Keep the hash walk in step with device_ple_cached_hash_gather.
+template <std::uint32_t TableType>
+__global__ void graph_ple_gather_kernel(DevicePleHistoryHash h, const void* table,
+    const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous,
+    std::uint16_t* gathered, std::uint32_t vocabulary, std::uint64_t context,
+    std::uint32_t* status) {
+    if (atomicAdd(status, 0U)) return;
+    if (*token >= vocabulary || *position >= context) { atomicOr(status, 16U); return; }
+    std::uint64_t values[8]; values[0] = *token;
+    bool cut = false;
+    for (std::uint32_t shift = 1; shift < h.ngram; ++shift) {
+        const auto value = *position == 0 ? h.eos : previous[h.ngram - 1U - shift];
+        if (value >= vocabulary) { atomicOr(status, 16U); return; }
+        cut = cut || value == h.eos; values[shift] = cut ? h.eos : value;
+    }
+    const auto element = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (element >= h.heads * h.width) return;
+    const auto head = element / h.width;
+    const auto ngram = head / h.heads_per_ngram + 2U;
+    auto mixed = values[0] * h.multipliers[0];
+    for (std::uint32_t shift = 1; shift < ngram; ++shift) mixed ^= values[shift] * h.multipliers[shift];
+    const auto row = mixed % h.vocabularies[head] + h.offsets[head];
+    const auto feature = element % h.width;
+    if constexpr (TableType == 30U) {
+        gathered[element] = static_cast<const std::uint16_t*>(table)[row * h.width + feature];
+    } else if constexpr (TableType == 7U) {
+        const auto* block = static_cast<const std::uint8_t*>(table) + (row * (h.width / 32U) + feature / 32U) * 24U;
+        if (!weight::ggml_exact::q5_1_finite(block)) { atomicOr(status, kGraphPleTableScaleStatus); return; }
+        gathered[element] = float_to_bf16(weight::ggml_exact::q5_1_value(block, feature % 32U));
+    } else {
+        static_assert(TableType == 8U, "resident PLE gather admits BF16, Q8_0 and Q5_1 tables");
+        const auto* blocks = static_cast<const hip_ggml::Q8Block*>(table);
+        const auto scale = __half_as_ushort(blocks[row * (h.width / 32U) + feature / 32U].scale);
+        if ((scale & 0x7c00U) == 0x7c00U) { atomicOr(status, kGraphPleTableScaleStatus); return; }
+        gathered[element] = float_to_bf16(hip_ggml::q8_0_value(table, h.width, row, feature));
+    }
+}
+// Body of the device PLE hash + gather through the hot row cache (HotCache = true is its only
+// instantiation): the hash walk and table trait of the kernel above plus a read-only probe (the fill is
+// device_ple_cache_fill_kernel, after this kernel on the same stream). A hit reads the BF16 row a previous
+// gather stored for the same table row, the bits the decode below would produce. The probe leaves each
+// head's fill word (row id and hit bit) for the fill.
 template <std::uint32_t TableType, bool HotCache>
-__device__ __forceinline__ void device_ple_hash_gather(const DevicePleHistoryHash& h, const void* table,
+__device__ __forceinline__ void device_ple_cached_hash_gather(const DevicePleHistoryHash& h, const void* table,
     const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous,
     std::uint16_t* gathered, std::uint32_t vocabulary, std::uint64_t context,
     std::uint32_t* status, const DevicePleHotCache* cache) {
+    static_assert(HotCache, "the gather without the cache is graph_ple_gather_kernel");
     if (atomicAdd(status, 0U)) return;
     if (*token >= vocabulary || *position >= context) { atomicOr(status, 16U); return; }
     std::uint64_t values[8]; values[0] = *token;
@@ -1715,22 +1757,13 @@ __device__ __forceinline__ void device_ple_hash_gather(const DevicePleHistoryHas
         gathered[element] = float_to_bf16(hip_ggml::q8_0_value(table, h.width, row, feature));
     }
 }
-// The incumbent captured gather (no cache): its operands and, for BF16 and Q8_0, its body are unchanged.
-template <std::uint32_t TableType>
-__global__ void graph_ple_gather_kernel(DevicePleHistoryHash h, const void* table,
-    const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous,
-    std::uint16_t* gathered, std::uint32_t vocabulary, std::uint64_t context,
-    std::uint32_t* status) {
-    device_ple_hash_gather<TableType, false>(h, table, token, position, previous, gathered, vocabulary, context,
-        status, nullptr);
-}
 // Device PLE hash + gather through the hot row cache.
 template <std::uint32_t TableType>
 __global__ void device_ple_hash_gather_kernel(DevicePleHistoryHash h, const void* table,
     const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous,
     std::uint16_t* gathered, std::uint32_t vocabulary, std::uint64_t context,
     std::uint32_t* status, DevicePleHotCache cache) {
-    device_ple_hash_gather<TableType, true>(h, table, token, position, previous, gathered, vocabulary, context,
+    device_ple_cached_hash_gather<TableType, true>(h, table, token, position, previous, gathered, vocabulary, context,
         status, &cache);
 }
 // Fill of the hot row cache from the rows the gather just produced. Runs after the gather on the same
@@ -2445,6 +2478,15 @@ bool HipPleDeviceGather::reset() noexcept {
     // still there (the capture was not ended, or the runtime kept it), the owner refuses prepare() and fork().
     p.quarantined = !p.aux_outside_capture();
     return !p.quarantined;
+}
+bool HipPleDeviceGather::join_failed_capture(void* stream) noexcept {
+    auto& p = *impl_;
+    if (!stream || !p.aux) return stream != nullptr;
+    hipStreamCaptureStatus aux_capture{};
+    if (hipStreamIsCapturing(p.aux, &aux_capture) != hipSuccess) return false;
+    if (aux_capture == hipStreamCaptureStatusNone) return true;
+    return hipEventRecord(p.join_event, p.aux) == hipSuccess &&
+           hipStreamWaitEvent(static_cast<hipStream_t>(stream), p.join_event, 0) == hipSuccess;
 }
 void HipPleDeviceGather::release_stream(void* stream) noexcept {
     auto& p = *impl_;

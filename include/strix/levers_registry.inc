@@ -1829,6 +1829,7 @@
 {"STRIX_SCREENED_HEAD_BITS", "choice", "site", "unclassified", ""},
 {"STRIX_SCREENED_HEAD_PICK_FOLD", "flag", "on", "unclassified", "docs/optimizations.md"},
 {"STRIX_SELECT_SHORT_SKIP", "text", "site", "unclassified", ""},
+{"STRIX_SERIAL_GRAPH_HOST_PREFIX", "flag", "off", "unclassified", "docs/getting-started/engine-reference.md"},
 {"STRIX_SERIAL_LOGITS_DIGEST", "flag", "off", "unclassified", ""},
 {"STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH", "flag", "off", "unclassified", ""},
 {"STRIX_SERVE_ADAPTIVE_PREFILL", "flag", "on", "unclassified", ""},

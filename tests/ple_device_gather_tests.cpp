@@ -427,6 +427,45 @@ void test_graph_mode() {
     orphan.host_contract = true;
     expect(decide(orphan) == GraphMode::refused, "a contract without its backend is refused");
     expect(std::string_view(graph_mode(orphan).reason).find("lookup backend") != std::string_view::npos, "reason names the cause");
+
+    // Host-prefix mode: only where the owner allowed it and the device mode has no gather for the table.
+    GraphModeInput split;
+    split.host_prefix_allowed = true;
+    expect(decide(split) == GraphMode::omitted, "allowing the prefix does not invent a host lookup");
+    split.host_lookup = true;
+    split.table_resident = true;
+    split.table_type = 20U;
+    split.head_dim = 64U;
+    expect(decide(split) == GraphMode::host_prefix, "no launcher device path: the eager host prefix");
+    split.launcher_device_path = true;
+    expect(decide(split) == GraphMode::host_prefix, "IQ4_NL has no device gather: the eager host prefix");
+    split.table_resident = false;
+    expect(decide(split) == GraphMode::host_prefix, "a table the device cannot read stays with the host lookup");
+    split.table_resident = true;
+    split.table_type = kQ5_1;
+    expect(decide(split) == GraphMode::device, "a device format keeps the device mode");
+    split.prefetch_active = true;
+    expect(decide(split) == GraphMode::refused, "the device mode still refuses a lookup in flight");
+    split.table_type = 20U;
+    expect(decide(split) == GraphMode::host_prefix, "the eager PLE step consumes a lookup in flight itself");
+    split.prefetch_active = false;
+    split.host_contract = true;
+    split.host_contract_identity = 5U;
+    split.model_contract_identity = 6U;
+    expect(decide(split) == GraphMode::refused, "a foreign hash contract is refused in every mode");
+    split.host_contract_identity = 0U;
+    split.model_contract_identity = 0U;
+    expect(decide(split) == GraphMode::refused, "an unset contract identity is refused in every mode");
+    split.host_contract_identity = split.model_contract_identity = 6U;
+    expect(decide(split) == GraphMode::host_prefix, "the model's contract is admitted");
+    split.host_prefix_allowed = false;
+    expect(decide(split) == GraphMode::refused, "without the owner's admission the refusal is unchanged");
+    expect(std::string_view(graph_mode(split).reason).find("no device gather") != std::string_view::npos,
+           "the unchanged refusal keeps its reason");
+    GraphModeInput split_orphan;
+    split_orphan.host_prefix_allowed = true;
+    split_orphan.host_prefetch = true;
+    expect(decide(split_orphan) == GraphMode::refused, "a prefetch state without its backend is refused");
 }
 
 }  // namespace

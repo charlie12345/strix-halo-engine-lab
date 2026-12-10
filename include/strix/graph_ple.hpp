@@ -20,8 +20,9 @@ void validate_graph_ple_bindings(const PleHistoryHashContract&, std::uint32_t vo
 // PLE mode of a captured graph over an owner's resources (ple_device::graph_mode). `launcher_device_path`
 // states that the bound PLE launcher captures the device gather; `model_contract` is the hash contract that
 // launcher derives from the model. The table facts are read from the resources' one n-gram table.
+// `host_prefix_allowed` admits ple_device::GraphMode::host_prefix where the device gather is absent.
 [[nodiscard]] ple_device::GraphModeDecision assess_graph_ple_mode(const ExecutionRuntimeResources& resources,
-    const PleHistoryHashContract& model_contract, bool launcher_device_path);
+    const PleHistoryHashContract& model_contract, bool launcher_device_path, bool host_prefix_allowed = false);
 
 // The resources as a captured graph in device PLE mode consumes them: the same bindings without the host
 // lookup members, which the captured step never reads. Graph capture and replay eligibility are assessed

@@ -336,6 +336,11 @@ Off switches:
   off; same bytes as the host lookup. `STRIX_PLE_DEVICE_CACHE_MB` sizes its hot row cache (default 64, `0` = none).
 - `STRIX_PLE_L0_OVERLAP=1`: with `STRIX_PLE_DEVICE=1`, run that lookup on a second stream joined by an event
   before its first consumer, so it overlaps the first layer's work. Default off; never changes bytes.
+- `STRIX_SERIAL_GRAPH_HOST_PREFIX=1`: with `--execution-mode graph`, admit a PLE table that has no device gather
+  (any other format, or `STRIX_PLE_DEVICE` off) instead of refusing the capture. The steps up to and including
+  the PLE step run eagerly at every token with the host lookup, and the steps after it are captured once and
+  replayed. A plan with an attention layer ahead of its PLE step is refused. Default off (the refusal is
+  unchanged); the eager steps and the captured steps are the launchers the two modes already use.
 - `--known-prefix-window=0`: disable automatic tiling. The full-rows, expert-union, router-rows and prefill-rows
   route flags also accept `=0`.
 

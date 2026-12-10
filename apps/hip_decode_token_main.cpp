@@ -149,6 +149,7 @@
 #include "runtime_owner_inventory_receipt.hpp"
 #include "strix/serial_decode_reference.hpp"
 #include "strix/serial_decode_replay.hpp"
+#include "strix/serial_graph_split.hpp"
 #include "strix/serial_prefix_cache.hpp"
 #include "strix/serial_request.hpp"
 #include "strix/serial_session.hpp"
@@ -3903,6 +3904,14 @@ static int run_decode_entry(
 
     auto experiment_owner = std::make_shared<HipDecodeExperimentResources>(
         mapped_owner, model_owner, allocator_owner, memory_owner, manifest, tensor_access, state_layout);
+    // STRIX_SERIAL_GRAPH_HOST_PREFIX=1: the graph owner also carries the host PLE lookup, so a PLE table without
+    // a device gather runs as the eager prefix of the graph (strix/serial_graph_split.hpp) instead of refusing
+    // the capture. Off: the graph owner carries no host lookup, as before.
+    if (graph_mode && strix::serial_graph::host_prefix_enabled()) {
+        experiment_owner->resources.ple_embedding_lookup = ple_embedding_lookup;
+        experiment_owner->resources.ple_history_hash_contract = &ple_history_hash_contract;
+        experiment_owner->resources.ple_prefetch = &ple_prefetch;
+    }
     if (graph_mode) resources = experiment_owner->resources;
     if(wave_router_admission) {
         resources.model_manifest = &wave_router_admission->manifest();

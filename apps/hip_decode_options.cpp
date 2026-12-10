@@ -362,6 +362,12 @@ Options parse_options(
             options.image_rows.emplace_back(argv[++index]);
             continue;
         }
+        if (argument == "--block-drafter-file") {
+            if (!options.mtp.block_drafter.empty() || index + 1 >= argc || std::string_view(argv[index + 1]).empty())
+                throw std::invalid_argument("duplicate or missing --block-drafter-file value");
+            options.mtp.block_drafter = argv[++index];
+            continue;
+        }
         if (argument == "--vision") {
             if (!options.vision_projector.empty() || index + 1 >= argc || std::string_view(argv[index + 1]).empty())
                 throw std::invalid_argument("duplicate or missing --vision value");
@@ -2071,7 +2077,14 @@ Options parse_options(
     // contract whose rows families qualify (capability_prompt_candidate); the qualified Flash Next content never enters.
     if (const char* history = strix::envcfg::lookup_unrecorded("STRIX_MTP_HISTORY_COPY"))
         options.mtp.history_copy = lookup::parse_history_copy_mode(history);
-    if (options.mtp.history_copy==lookup::HistoryCopyMode::gpu) {
+    options.mtp.paged_lookup = paged_levers::lookup_mode();
+    options.mtp.paged_lookup_oracle = strix::envcfg::flag("STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE", false);
+    options.mtp.burst_depth = strix::envcfg::flag("STRIX_MTP_BURST_DEPTH", false);
+    if (options.mtp.block_drafter.empty())
+        if (const char* file = strix::envcfg::text("STRIX_BLOCK_DRAFTER_FILE"); file != nullptr && file[0] != 0)
+            options.mtp.block_drafter = file;
+    if (options.mtp.history_copy==lookup::HistoryCopyMode::gpu || options.mtp.paged_lookup==lookup::PagedLookupMode::on ||
+        options.mtp.burst_depth) {
         const char* controller=strix::envcfg::lookup_unrecorded("STRIX_MTP_CONTROLLER");
         options.mtp.history_copy_ordinary_controller=(!controller || std::string_view(controller)!="survival") &&
             !strix::envcfg::flag("STRIX_MTP_DIAG_FULL_CHAIN",false);

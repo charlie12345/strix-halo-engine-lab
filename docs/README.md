@@ -143,6 +143,7 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [Observed prompt lookup depth](engine/speculative/prompt-lookup-adaptive.md): --prompt-lookup-adaptive: bounded depth policy (0-2) for prompt lookup by observed cost.
 - [Prompt lookup](engine/speculative/prompt-lookup.md): Explicit occupied-KV snapshot format for the lookup route.
 - [Paged KV and paged lookup binding](engine/paged-kv-binding.md): Opt-in switches, tier gates and identities of the paged KV pool and the paged trigram lookup, and the engine binding layers.
+- [Burst depth, paged lookup decode binding and the block drafter contract](engine/speculative/burst-depth-and-block-drafter-contract.md): Opt-in draft sources and schedules of the greedy decode route, their model declarations and tier gates.
 - [Multi-row verify window: design and status](engine/speculative/verify-window-plan.md): Multi-row verify window design and status: profiling motivation, design, result, kernel work packages.
 
 ## Engine: scheduling

@@ -3365,6 +3365,11 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     }
     // Default on: the record states the requested mode, admission and reason, including an explicit off.
     out << "\"mtp_history_copy\":" << mtp_history_copy_policy(o).dump() << ',';
+    // Opt-in draft sources: reported when requested, so a configuration without them prints the same text as before.
+    if (o.mtp.paged_lookup == lookup::PagedLookupMode::on)
+        out << "\"mtp_paged_lookup\":" << mtp_paged_lookup_policy(o).dump() << ',';
+    if (o.mtp.burst_depth) out << "\"mtp_burst_depth\":" << mtp_burst_depth_policy(o).dump() << ',';
+    if (!o.mtp.block_drafter.empty()) out << "\"block_drafter_file\":" << mtp_block_drafter_policy(o).dump() << ',';
     out << "\"measurement\":{\"logits_capture\":"
         << (config.environment.contains("STRIX_BITCALC_LOGITS_OUT") ? "true" : "false")
         << ",\"forced_tokens\":"

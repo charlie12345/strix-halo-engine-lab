@@ -58,6 +58,8 @@ inline void append_mtp_pool_receipt(serve::GenerationStats& stats, const MtpServ
     if (result.history_copy) {
         stats.engine_extra.emplace_back("mtp_history_copy",mtp_history_copy_receipt(&*result.history_copy));
     }
+    if (!result.paged_lookup.empty()) stats.engine_extra.emplace_back("mtp_paged_lookup",result.paged_lookup);
+    if (!result.burst_depth.empty()) stats.engine_extra.emplace_back("mtp_burst_depth",result.burst_depth);
     if (result.qsa_mtp_pool_active || result.history_copy || serve::cycle_receipt_enabled())
         stats.engine_extra.emplace_back("mtp_paid_drafts",std::to_string(result.paid_drafts));
     if (!result.qsa_mtp_pool_active) return;
@@ -518,6 +520,9 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         config.capabilities_extra = [modes=session_modes_json(options), policy=cache_activation_json(options), &options](serve::Json& out) {
             out.set("profile", serve::parse_json(options.product_profile.json()));
             out.set("mtp_history_copy",mtp_history_copy_policy(options));
+            out.set("mtp_paged_lookup",mtp_paged_lookup_policy(options));
+            out.set("mtp_burst_depth",mtp_burst_depth_policy(options));
+            out.set("block_drafter_file",mtp_block_drafter_policy(options));
             out.set("kv", serve::parse_json(options.kv.json()));
             qwen_rotary_capabilities(out);
             out.set("cache_policy",policy);

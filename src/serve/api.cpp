@@ -2575,7 +2575,9 @@ struct ApiService::Impl {
             finish_entry(entry, outcome);
             return;
         }
-        if (config.timed_completion_envelope && !outcome.error.empty()) {
+        // An engine failure is an error event on every envelope, as on chat: without it the terminal chunk reads as a
+        // normal completion (an "error" finish is public "length").
+        if (!outcome.error.empty()) {
             Json detail=Json::object(); detail.set("message",Json(outcome.error)); detail.set("type",Json("server_error"));
             Json error=Json::object(); error.set("error",std::move(detail));
             if (config.session_error_envelope && named_session(body)) { const auto failure=session_failure(outcome.error); error=session_error(failure.code,outcome.error); }

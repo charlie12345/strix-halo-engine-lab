@@ -1806,6 +1806,7 @@
 {"STRIX_ROT_LUT_PACK", "text", "site", "fast", "docs/engine/family-multipliers.md"},
 {"STRIX_ROT_LUT_RELEASE_PAGE_CACHE", "flag", "on", "unclassified", "docs/engine/rot-lut-pack-binding.md"},
 {"STRIX_ROT_LUT_ROWS_FUSED", "flag", "on", "unclassified", "docs/engine/rot-lut-pack-binding.md"},
+{"STRIX_ROT_LUT_VALU_AHEAD", "flag", "on", "unclassified", "docs/engine/rot-lut-pack-binding.md"},
 {"STRIX_ROT_LUT_SOURCE", "text", "site", "unclassified", "docs/engine/rot-lut-pack-binding.md"},
 {"STRIX_ROT_LUT_UPLOAD_EARLY", "flag", "on", "unclassified", "docs/engine/rot-lut-pack-binding.md"},
 {"STRIX_ROUTER_CHUNK256", "flag", "off", "unclassified", ""},

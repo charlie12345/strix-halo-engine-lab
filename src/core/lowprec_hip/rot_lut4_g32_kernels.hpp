@@ -145,8 +145,43 @@ __global__ __launch_bounds__(32) void pack_f16(PackF16Args p) {
     for (unsigned j = 0; j < 8U; ++j) p.output[at + j] = __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(x[j]));
 }
 
-// M = 1 .. 4: grid = outputs, one wave each.
-template <unsigned Bits, unsigned M>
+// Load-ahead helpers for the lane schedule (rows_valu): pre-load tile storage words so the memory subsystem
+// pipelines them while the wave decodes and applies the previous group.  Same technique as the grouped kernels
+// (moe_core/hip_moe_rot_lut_rows.inc).  Ahead = 2 is the default; Ahead = 1 restores the original schedule.
+inline constexpr unsigned kRowsValuAhead = 2U;
+template <unsigned Bits>
+struct ValuTileCache {
+    std::uint32_t low;    // the lane's eight low nibbles
+    std::uint32_t high;   // lut6: the lane-pair high-plane word (0 at 4 bits)
+    std::uint32_t tiers;
+};
+template <unsigned Bits>
+__device__ __forceinline__ ValuTileCache<Bits> valu_load_tile(const std::uint8_t* tile, unsigned lane) {
+    ValuTileCache<Bits> c{load_word(tile + 4U * lane), 0U, load_word(tile + fmt::Storage<Bits>::tier_offset)};
+    if constexpr (Bits == 6U) c.high = load_word(tile + fmt::Lut6Storage::low_bytes + 4U * (lane / 2U));
+    return c;
+}
+template <unsigned Bits>
+__device__ __forceinline__ fmt::LevelWords valu_decode_cache(const ValuTileCache<Bits>& c, unsigned lane,
+                                                             const fmt::DeviceTable<Bits>& table) {
+    if constexpr (Bits == 6U) return fmt::decode8(c.low, (c.high >> (16U * (lane % 2U))) & 0xffffU, table);
+    else return fmt::decode8(c.low, table);
+}
+template <unsigned Count, class F, unsigned C = 0U>
+__device__ __forceinline__ void valu_each(const F& f) {
+    if constexpr (C < Count) { f(C); valu_each<Count, F, C + 1U>(f); }
+}
+template <class T, unsigned Ahead>
+__device__ __forceinline__ void valu_next(T (&group)[Ahead]) {
+    static_assert(Ahead != 0U && Ahead <= 4U);
+    if constexpr (Ahead > 1U) group[0] = group[1];
+    if constexpr (Ahead > 2U) group[1] = group[2];
+    if constexpr (Ahead > 3U) group[2] = group[3];
+}
+
+// M = 1 .. 4: grid = outputs, one wave each.  Ahead > 1 issues that many tile loads before decoding the first;
+// the memory subsystem pipelines them while the wave applies the previous group (same bits, same fold order).
+template <unsigned Bits, unsigned M, unsigned Ahead = kRowsValuAhead>
 __global__ __launch_bounds__(32) void rows_valu(IntegerArgs<Bits> p) {
     static_assert(M >= 1U && M <= kMaxRowsValu);
     using S = fmt::Storage<Bits>;
@@ -155,28 +190,72 @@ __global__ __launch_bounds__(32) void rows_valu(IntegerArgs<Bits> p) {
     const std::uint8_t* row = p.tiles + static_cast<std::size_t>(output) * S::row_bytes(p.width);
     const float row_scale = p.row_scale[output];
     float acc[M];
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
     for (unsigned m = 0; m < M; ++m) acc[m] = 0.0F;
-    for (unsigned block = 0; block < blocks; ++block) {
-        const std::uint8_t* tile = row + static_cast<std::size_t>(block) * S::tile_bytes;
-        const fmt::LevelWords levels = fmt::decode_tile_word(tile, lane, p.table, LoadWord{});
-        const std::uint32_t tiers = load_word(tile + S::tier_offset);
+    if constexpr (Ahead <= 1U) {
+        for (unsigned block = 0; block < blocks; ++block) {
+            const std::uint8_t* tile = row + static_cast<std::size_t>(block) * S::tile_bytes;
+            const fmt::LevelWords levels = fmt::decode_tile_word(tile, lane, p.table, LoadWord{});
+            const std::uint32_t tiers = load_word(tile + S::tier_offset);
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
-        for (unsigned m = 0; m < M; ++m) {
-            const auto a = p.codes[static_cast<std::size_t>(m) * (p.width / 8U) + block * 32U + lane];
-            int dot = STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels.even), true, __builtin_bit_cast(int, a.even), 0, false);
-            dot = STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels.odd), true, __builtin_bit_cast(int, a.odd), dot, false);
-            dot += __shfl_xor(dot, 1, 32);
-            dot += __shfl_xor(dot, 2, 32);  // every lane now holds the sum of its K32 group
-            float tile_sum = 0.0F;
+#endif
+            for (unsigned m = 0; m < M; ++m) {
+                const auto a = p.codes[static_cast<std::size_t>(m) * (p.width / 8U) + block * 32U + lane];
+                int dot = STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels.even), true, __builtin_bit_cast(int, a.even), 0, false);
+                dot = STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels.odd), true, __builtin_bit_cast(int, a.odd), dot, false);
+                dot += __shfl_xor(dot, 1, 32);
+                dot += __shfl_xor(dot, 2, 32);
+                float tile_sum = 0.0F;
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
-            for (unsigned g = 0; g < fmt::kGroups; ++g)
-                tile_sum = fmt::fold_group((tiers >> (4U * g)) & 15U, __shfl(dot, static_cast<int>(4U * g), 32), tile_sum);
-            acc[m] = fmt::fold_tile(tile_sum, row_scale, p.scales[static_cast<std::size_t>(m) * blocks + block], acc[m]);
+#endif
+                for (unsigned g = 0; g < fmt::kGroups; ++g)
+                    tile_sum = fmt::fold_group((tiers >> (4U * g)) & 15U, __shfl(dot, static_cast<int>(4U * g), 32), tile_sum);
+                acc[m] = fmt::fold_tile(tile_sum, row_scale, p.scales[static_cast<std::size_t>(m) * blocks + block], acc[m]);
+            }
+        }
+    } else {
+        for (unsigned block = 0; block < blocks; block += Ahead) {
+            ValuTileCache<Bits> cached[Ahead];
+            valu_each<Ahead>([&](unsigned c) __attribute__((always_inline)) {
+                const std::size_t b = block + c < blocks ? block + c : blocks - 1U;
+                cached[c] = valu_load_tile<Bits>(row + b * S::tile_bytes, lane);
+            });
+            __builtin_amdgcn_sched_barrier(0);
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
+#pragma nounroll
+#endif
+            for (unsigned c = 0; c < Ahead && block + c < blocks; ++c) {
+                const fmt::LevelWords levels = valu_decode_cache(cached[0], lane, p.table);
+                const std::uint32_t tiers = cached[0].tiers;
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+                for (unsigned m = 0; m < M; ++m) {
+                    const auto a = p.codes[static_cast<std::size_t>(m) * (p.width / 8U) + (block + c) * 32U + lane];
+                    int dot = STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels.even), true, __builtin_bit_cast(int, a.even), 0, false);
+                    dot = STRIX_HIP_SUDOT4(true, __builtin_bit_cast(int, levels.odd), true, __builtin_bit_cast(int, a.odd), dot, false);
+                    dot += __shfl_xor(dot, 1, 32);
+                    dot += __shfl_xor(dot, 2, 32);
+                    float tile_sum = 0.0F;
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+#endif
+                    for (unsigned g = 0; g < fmt::kGroups; ++g)
+                        tile_sum = fmt::fold_group((tiers >> (4U * g)) & 15U, __shfl(dot, static_cast<int>(4U * g), 32), tile_sum);
+                    acc[m] = fmt::fold_tile(tile_sum, row_scale, p.scales[static_cast<std::size_t>(m) * blocks + (block + c)], acc[m]);
+                }
+                valu_next(cached);
+            }
         }
     }
     if (lane == 0U) {
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
         for (unsigned m = 0; m < M; ++m) p.out[static_cast<std::size_t>(m) * p.outputs + output] = acc[m];
     }
 }
@@ -404,15 +483,15 @@ inline hipError_t launch_pack_f16(const PackF16Args& p, hipStream_t stream) {
     STRIX_HIP_LAUNCH_GGL(Wave32, pack_f16, dim3(p.width / fmt::kTile, p.rows), dim3(32U), 0U, stream, p);
     return hipGetLastError();
 }
-// The lane schedule for exactly p.inputs = 1 .. 4 rows.
-template <unsigned Bits>
+// The lane schedule for exactly p.inputs = 1 .. 4 rows. Ahead selects the tile load-ahead depth (2 = default).
+template <unsigned Bits, unsigned Ahead = kRowsValuAhead>
 inline hipError_t launch_rows_valu(const IntegerArgs<Bits>& p, hipStream_t stream) {
     if (!shape_admitted(p.outputs, p.inputs, p.width) || p.inputs > kMaxRowsValu) return hipErrorInvalidValue;
     switch (p.inputs) {
-    case 1U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 1U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
-    case 2U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 2U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
-    case 3U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 3U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
-    default: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 4U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
+    case 1U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 1U, Ahead>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
+    case 2U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 2U, Ahead>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
+    case 3U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 3U, Ahead>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
+    default: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 4U, Ahead>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
     }
     return hipGetLastError();
 }

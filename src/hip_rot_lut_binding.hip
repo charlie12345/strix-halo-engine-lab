@@ -3,6 +3,7 @@
 // upload of a binding plan. The matrix evaluations themselves are the launches of src/hip_rot_lut_launcher.hip; the
 // operand kernels a bound family needs around them are core/lowprec_hip/rot_lut_bound_kernels.hpp.
 #include "core/lowprec_hip/rot_lut_bound_kernels.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/hip_rot_lut_binding.hpp"
 #include "strix/profile/decline.hpp"
@@ -81,16 +82,31 @@ bool matrix_admitted(const BoundMatrix& m) noexcept {
            m.expert_rows != 0U && m.view.rows == m.experts * m.expert_rows;
 }
 
-hipError_t launch_routed(const BoundMatrix& bank, const std::uint32_t* routes, unsigned slots, const std::uint32_t* codes,
-                         unsigned code_stride, const float* scales, unsigned scale_stride, float* out, std::size_t out_stride,
-                         hipStream_t stream) {
+// STRIX_ROT_LUT_VALU_AHEAD: on (default) enables 2-tile load-ahead in the per-token lane schedule (routed_valu,
+// routed_glu_valu, rows_valu); off restores the original tile-at-a-time schedule (same bits, A/B ablation).
+bool valu_ahead_enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_ROT_LUT_VALU_AHEAD", true);
+    return on;
+}
+
+template <unsigned Ahead>
+hipError_t launch_routed_ahead(const BoundMatrix& bank, const std::uint32_t* routes, unsigned slots, const std::uint32_t* codes,
+                               unsigned code_stride, const float* scales, unsigned scale_stride, float* out, std::size_t out_stride,
+                               hipStream_t stream) {
     const kb::RoutedArgs args{bank.view.tiles, bank.view.row_scale, bank.tables, routes,
                           reinterpret_cast<const ActivationWords*>(codes), scales, out, out_stride,
                           bank.expert_rows, bank.experts, bank.view.columns, code_stride, scale_stride};
     const dim3 grid(bank.expert_rows, slots);
-    if (bank.view.bits == 4U) STRIX_HIP_LAUNCH_GGL(Wave32, kb::routed_valu<4U>, grid, dim3(32U), 0U, stream, args);
-    else STRIX_HIP_LAUNCH_GGL(Wave32, kb::routed_valu<6U>, grid, dim3(32U), 0U, stream, args);
+    if (bank.view.bits == 4U) STRIX_HIP_LAUNCH_GGL(Wave32, (kb::routed_valu<4U, Ahead>), grid, dim3(32U), 0U, stream, args);
+    else STRIX_HIP_LAUNCH_GGL(Wave32, (kb::routed_valu<6U, Ahead>), grid, dim3(32U), 0U, stream, args);
     return hipGetLastError();
+}
+hipError_t launch_routed(const BoundMatrix& bank, const std::uint32_t* routes, unsigned slots, const std::uint32_t* codes,
+                         unsigned code_stride, const float* scales, unsigned scale_stride, float* out, std::size_t out_stride,
+                         hipStream_t stream) {
+    return valu_ahead_enabled()
+        ? launch_routed_ahead<kb::kValuAhead>(bank, routes, slots, codes, code_stride, scales, scale_stride, out, out_stride, stream)
+        : launch_routed_ahead<1U>(bank, routes, slots, codes, code_stride, scales, scale_stride, out, out_stride, stream);
 }
 
 // The level table of a pack entry as launch words.
@@ -290,8 +306,13 @@ hipError_t routed_gate_up_activation(const BoundMatrix& gate, const BoundMatrix&
                                  routes, reinterpret_cast<const ActivationWords*>(ws.codes), ws.scales, status, slot_base,
                                  slot_stride, gate.expert_rows, gate.experts, width};
     const dim3 grid(gate.expert_rows, slots);
-    if (gate.view.bits == 4U) STRIX_HIP_LAUNCH_GGL(Wave32, kb::routed_glu_valu<4U>, grid, dim3(32U), 0U, stream, args);
-    else STRIX_HIP_LAUNCH_GGL(Wave32, kb::routed_glu_valu<6U>, grid, dim3(32U), 0U, stream, args);
+    if (valu_ahead_enabled()) {
+        if (gate.view.bits == 4U) STRIX_HIP_LAUNCH_GGL(Wave32, (kb::routed_glu_valu<4U, kb::kValuAhead>), grid, dim3(32U), 0U, stream, args);
+        else STRIX_HIP_LAUNCH_GGL(Wave32, (kb::routed_glu_valu<6U, kb::kValuAhead>), grid, dim3(32U), 0U, stream, args);
+    } else {
+        if (gate.view.bits == 4U) STRIX_HIP_LAUNCH_GGL(Wave32, (kb::routed_glu_valu<4U, 1U>), grid, dim3(32U), 0U, stream, args);
+        else STRIX_HIP_LAUNCH_GGL(Wave32, (kb::routed_glu_valu<6U, 1U>), grid, dim3(32U), 0U, stream, args);
+    }
     return hipGetLastError();
 }
 

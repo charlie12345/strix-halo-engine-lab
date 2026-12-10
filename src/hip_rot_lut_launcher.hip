@@ -2,6 +2,7 @@
 // the shared bodies of core/lowprec_hip/rot_lut4_g32_kernels.hpp, instantiated here for both bit widths; this unit
 // adds the pack-entry upload and the argument checks of a caller that only holds device pointers.
 #include "core/lowprec_hip/rot_lut4_g32_kernels.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/hip_rot_lut_launcher.hpp"
 
@@ -132,11 +133,20 @@ hipError_t pack_f16(const float* input, unsigned rows, unsigned width, std::uint
     return kr::launch_pack_f16({input, output, rows, width}, stream);
 }
 
+bool valu_ahead_on() {
+    static const bool on = strix::envcfg::flag("STRIX_ROT_LUT_VALU_AHEAD", true);
+    return on;
+}
+
 hipError_t rows_valu(const MatrixView& m, const std::uint32_t* codes, const float* scales, unsigned inputs, float* out,
                      hipStream_t stream) {
     if (!integer_admitted(m, codes, scales, inputs, out, kMaxRowsValu)) return hipErrorInvalidValue;
-    return m.bits == 4U ? kr::launch_rows_valu(integer_args<4>(m, codes, scales, inputs, out), stream)
-                        : kr::launch_rows_valu(integer_args<6>(m, codes, scales, inputs, out), stream);
+    if (valu_ahead_on()) {
+        return m.bits == 4U ? kr::launch_rows_valu<4U, kr::kRowsValuAhead>(integer_args<4>(m, codes, scales, inputs, out), stream)
+                            : kr::launch_rows_valu<6U, kr::kRowsValuAhead>(integer_args<6>(m, codes, scales, inputs, out), stream);
+    }
+    return m.bits == 4U ? kr::launch_rows_valu<4U, 1U>(integer_args<4>(m, codes, scales, inputs, out), stream)
+                        : kr::launch_rows_valu<6U, 1U>(integer_args<6>(m, codes, scales, inputs, out), stream);
 }
 
 hipError_t tile_iu8(const MatrixView& m, const std::uint32_t* codes, const float* scales, unsigned inputs, float* out,

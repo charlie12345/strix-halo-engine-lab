@@ -16,13 +16,17 @@ read and what "exact" covers: [methodology](../../methodology.md). Build instruc
 | Tier | HIP USB4 pair |
 |---|---|
 | EXACT | R1b decode identity, R1 prompt prefill and bundled MTP for eligible greedy decode |
-| FAST (model preset) | Keeps the decode and MTP defaults. Adds the WMMA prefill bundle for eligible fresh prompts of 1,024–8,192 tokens |
+| FAST (model preset) | Keeps the decode and MTP defaults. Adds the BF16 prefill wire for the layer exchanges, and the WMMA prefill bundle for eligible fresh prompts of 1,024–8,192 tokens |
 | TURBO | Inherits FAST and admits the WMMA set at the matching 31,258-token CLI execution |
 
 The FAST band requires the measured Radeon 8060S pair and host-stream layout, one lane,
 a matching EXL3 route and admitted prefill capacity. Cached, interleaved or out-of-band
 requests use the fallback. `STRIX_GLM_PF_WMMA=0` disables the bundle and `--mtp 0` disables
-MTP. Sampled MTP is explicit. The CUDA preset projects TURBO onto FAST. Its pending pair
+MTP. The BF16 prefill wire (`STRIX_GLM_PF_WIRE_BF16`, identity `glm-pf-wire-bf16-v1`) is a
+startup decision of FAST and TURBO on the two-rank pair with the sequence-parallel `gemv`
+prefill; `=0` on both ranks or `--baseline` restore the FP32 messages, and EXACT never
+selects it ([design and qualification](../../engine/prefill/glm-wire-bf16.md)).
+Sampled MTP is explicit. The CUDA preset projects TURBO onto FAST. Its pending pair
 arithmetic does not become a CUDA default. The RTX producer defaults to
 `--hc-projection packed` in every tier. Prefill, decode and verification use the
 same packed identity. Use `--hc-projection serial` to select the earlier serial
@@ -151,6 +155,16 @@ The KV-sharded DSA state, `--mtp 0`, the reference prefill, the decode drafter a
 A non-finite value that only the skipped stages would see no longer raises the drafter flag (no consumed value
 depends on it). The route receipt records `glm.pf_mtp_trim` with the effective value and its reason, and the pair
 hello pairs on it. Design and host contract: [glm_mtp_trim.hpp](../../../src/glm/engine/glm_mtp_trim.hpp).
+
+BF16 prefill wire (default on under FAST and TURBO, class FAST; `STRIX_GLM_PF_WIRE_BF16=0` on both ranks restores
+FP32, and so do `--profile exact` and `--baseline`): the per-layer all-gather and reduce-scatter of the
+sequence-parallel prefill travel as BF16 images, half the FP32 bytes, with every row sum `rne(rank 0) + rne(rank 1)`
+on both ranks. The final hidden gathers (LM head, MTP prompt cache, drafter seed) stay FP32. FAST gate v2 on the pair
+passes with absolute bars (10 held-out windows, 2,295 scored rows, route replay and free-running: pooled KL 0.00421,
+top-1 0.9795, dNLL -0.00166 with se 0.00215; both prompt-length classes pass). FAST, pair, 32.5K-token prompt, wire
+on against off: prefill 1.44 s shorter, 935.9 tok/s on the EXL3 pack. One rank, the reference prefill,
+`STRIX_GLM_PF_SEQPAR=0` and the KV shard keep FP32. The effective configuration prints `prefill-wire`, and the pair
+identity vote carries it. Design and qualification: [glm-wire-bf16.md](../../engine/prefill/glm-wire-bf16.md).
 
 <a id="glm-image"></a>
 

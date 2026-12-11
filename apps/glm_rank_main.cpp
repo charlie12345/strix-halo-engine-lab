@@ -308,7 +308,7 @@ int main(int argc, char** argv) {
         }
         if (mtp_prefill != "ref" && mtp_prefill != "chunked")
             throw std::invalid_argument("--mtp-prefill must be ref or chunked");
-        const auto request = rd::scan(launch_args);
+        const auto request = rd::with_bound_device(rd::scan(launch_args));
         auto eff = rd::resolve(request, rd::process_env(), rd::probe_model_mtp(argv[1]));
         const auto tier = eff.product ? eff.product->profile : strix::profile::Name::standard;
         kvp::emit_receipt(kvp::resolve(tier, kv_request, rd::kKvCaps));
@@ -1271,7 +1271,7 @@ int main(int argc, char** argv) {
                             opt.rank, eng.model_fast_i4() ? "glm-fast-i4 FAST (routed W4A4 g64)" :
                             wd + wmo ? (turbo && request.product.profile == strix::profile::Name::turbo ? "glm-pf-wmma-x TURBO" : wq ? "glm-pf-wmma-x+iu4 FAST" : "glm-pf-wmma-x FAST") :
                             whc ? rd::kHcWmmaIdentity.data() : prefill_mode == "wmma" ? "prefill-wmma route" : "exact",
-                            eff.wire_bf16_on ? " + glm-pf-wire-bf16-v1 FAST (unqualified layer AG/RS wire)" : "",
+                            eff.wire_bf16_on ? " + glm-pf-wire-bf16-v1 FAST (BF16 layer AG/RS wire)" : "",
                             wm ? wm : "unset", prefill_mode.c_str(), static_cast<unsigned long long>(wd), static_cast<unsigned long long>(wmo));
                 if (wq) std::printf(" iu4 moe %llu", static_cast<unsigned long long>(wq));  // STRIX_GLM_PF_IU4=1 only
                 if (whc) std::printf(" mHC WMMA calls %llu", static_cast<unsigned long long>(whc));

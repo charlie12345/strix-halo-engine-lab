@@ -34,6 +34,13 @@ inline std::string_view prefill_link(const auto& streams, bool direct) {
     return kMeasuredPrefillLayouts[0];
 }
 
+// The architecture this process bound names the startup scope of the pair rows (pf_wire_bf16, Request::startup_device).
+// Without a binding the request is left as scanned and resolves for the measured pair device.
+inline Request with_bound_device(Request request) {
+    if (const auto* bound = strix::device::hip_bound()) request.startup_device = bound->visible.arch;
+    return request;
+}
+
 inline bool measured_prefill_pair(const auto& streams, bool direct) {
     const auto* bound = strix::device::hip_bound();
     return bound && measured_prefill_pair(bound->visible, streams, direct);

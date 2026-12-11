@@ -5357,6 +5357,27 @@ unchanged.
 - **Measured gain:** Pair 32.5K prompt + 128 decode, exact: prefill 37.27 -> 36.10 s (+3.2 %, 872 -> 900 tok/s)
 - **Implementation / evidence:** [resolver](../src/glm/load/glm_rank_defaults.hpp), [host contract](../src/glm/engine/glm_mtp_trim.hpp)
 
+<a id="glm-pf-wire-bf16"></a>
+
+### BF16 prefill wire for the sequence-parallel exchanges (glm-pf-wire-bf16-v1)
+
+**Engine:** `glm`. **Control:** `STRIX_GLM_PF_WIRE_BF16`. **Default:** on under `--profile fast` and `--profile turbo`
+on the two-rank HIP pair (gfx1151); off under `--profile exact` and `--baseline`.
+
+The per-layer all-gather and reduce-scatter of the TP2 sequence-parallel prefill travel as BF16 images, rounded to
+nearest even by the shared xport codec. Every row sum is `rne(rank 0) + rne(rank 1)` whichever rank owns it. The final
+hidden gathers (LM head, MTP prompt cache, drafter seed) stay FP32. Each AG/RS payload is half its FP32 bytes.
+
+- **Preconditions:** two ranks, unsharded sequence-parallel `gemv` prefill, the same value on both ranks (the wire
+  plan refuses an FP32 peer).
+- **Automatic selection:** a startup-scope ladder row (backend `hip`, device `gfx1151`; TURBO nests the FAST cell); one rank, the reference
+  prefill, `STRIX_GLM_PF_SEQPAR=0` and the KV shard decline to FP32 (`effective prefill-wire` reports it).
+- **Fallback notice:** None.
+- **Exactness evidence:** FAST identity (BF16 rounding of the layer exchanges). FAST gate v2 PASS on two gfx1151 ranks, absolute bars, no null floor: 10 held-out windows, 2,295 scored rows, MoE route replay and free-running; pooled KL 0.00421, top-1 0.9795, dNLL -0.00166 (se 0.00215); class prompt <= 4K (1,275 rows) PASS; class prompt <= 16K (1,020 rows) KL 0.00379, top-1 0.9814, dNLL +0.00093, PASS. OFF and EXACT keep the FP32 messages.
+- **Off switch:** STRIX_GLM_PF_WIRE_BF16=0, --profile exact, or --baseline
+- **Measured gain:** FAST, pair, 32.5K-token prompt, wire on vs off: EXL3 prefill -1.44 s, 935.9 tok/s (x1.04); stored fast_i4 pack 952.5 tok/s; MTP acceptance 97 % at depth 1, 88 % at depth 2
+- **Implementation / evidence:** [design and qualification](engine/prefill/glm-wire-bf16.md), [profile row](../include/strix/glm_pair_profile_table.hpp), [resolver](../src/glm/load/glm_rank_defaults.hpp)
+
 <a id="glm-pf-wmma-x"></a>
 
 ### FAST WMMA prefill bundle (glm-pf-wmma-x)

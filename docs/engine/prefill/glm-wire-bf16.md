@@ -1,7 +1,10 @@
 # GLM prefill BF16 wire
 
-`STRIX_GLM_PF_WIRE_BF16=1` is an explicit-only FAST/TURBO opt-in. It is default OFF in every tier and has no native
-qualification or timing claim yet. EXACT refuses it through the shared profile resolver.
+`STRIX_GLM_PF_WIRE_BF16` is ON by default under `--profile fast` and `--profile turbo` on the two-rank HIP pair
+(gfx1151), and FAST is the model preset, so a launch with no tier word runs it. `--profile exact` never selects it and
+refuses an explicit `1` through the shared profile resolver: EXACT keeps the FP32 messages bit for bit.
+`STRIX_GLM_PF_WIRE_BF16=0` on both ranks or `--baseline` (flag or environment form) restore the FP32 messages in any
+tier.
 
 ## What changes
 
@@ -33,19 +36,59 @@ the sequence-parallel workspace. The rings keep FP32 capacity because the final 
 payload is half its FP32 bytes; for 2,048 rows of width 4,096 that is 16 MiB rather than 32 MiB. This is a byte-count
 calculation, not measured bandwidth or throughput.
 
-## Identity and qualification
+## Identity and selection
 
-The policy has the versioned identity `glm-pf-wire-bf16-v1`, no automatic tier value and no ladder row. It is an
-additive profile row: at its builtin value it is left out of the pair fingerprint and of ladder keys, so recorded
-keys and fingerprints are unchanged while it is off. The rank's prefill identity line composes it with the
-arithmetic identity (for example `glm-pf-wmma-x FAST + glm-pf-wire-bf16-v1`).
+The policy has the versioned identity `glm-pf-wire-bf16-v1`. It is an additive profile row (`pf_wire_bf16`): at its
+builtin value it is left out of the pair fingerprint and of ladder keys, so EXACT fingerprints and every recorded
+`pf_wmma` key keep their bytes. With the wire on, the FAST and TURBO pair fingerprints carry it, and the rank's
+prefill identity line composes it with the arithmetic identity (for example
+`glm-pf-wmma-x FAST + glm-pf-wire-bf16-v1 FAST`).
 
-Before promotion it needs compiler, native execution, FAST gate v2 with MoE route replay and held-out content classes,
-MTP acceptance counts on at least 20 prompts of distinct classes, and complete-workload ABAB evidence (prefill plus
-at least 256 MTP decode tokens). Until then it is not a default in any regime.
+The wire format is fixed when the exchange is built, so the tier default is decided once per process by
+a startup-scope ladder row (backend `hip`, device `gfx1151`, two ranks), never per request. The rank names the
+architecture it bound; inspection without a device resolves for the measured device. The resolver then checks the
+route: the unsharded TP2 sequence-parallel `gemv` prefill. Outside it the tier default declines to FP32 and the
+effective configuration says so:
 
-Set the switch to `0` (or leave it unset) and restart both ranks to restore the incumbent FP32 messages and
-codec-free consumer.
+| Launch | Wire |
+|---|---|
+| `--profile fast` / `turbo` (or no tier word), two ranks, sequence-parallel gemv prefill | BF16, `effective prefill-wire=glm-pf-wire-bf16-v1 ... (profile)` |
+| `--profile exact` / `quality` | FP32; an explicit `1` is refused |
+| `--baseline` (flag or environment form) | FP32 |
+| `STRIX_GLM_PF_WIRE_BF16=0` | FP32 |
+| one rank, reference prefill, `STRIX_GLM_PF_SEQPAR=0`, `STRIX_GLM_KV_SHARD=1` | FP32 (tier default declines; an explicit `1` is refused) |
+| `STRIX_GLM_KV_SHARD=auto` | FP32 (tier default declines; an explicit `1` runs it) |
+| two ranks on a device other than gfx1151 | FP32 (no startup receipt: the tier cell stays unmeasured; an explicit `1` runs it) |
+
+Both ranks must resolve the same value: the wire plan refuses an FP32 peer, and the pair identity vote carries the
+`prefill-wire` line. The switch is read at startup; restart both ranks to change it. The per-prompt selection of the
+WMMA prefill bundle is unchanged by it. The bundle's timing receipts (the FAST bands and the recorded TURBO execution)
+were captured with FP32 messages; the resolver keeps their execution keys as recorded, without a wire entry, and
+decides the wire beside them from its own startup rows. A bundle timing with the wire on in both arms is not part of
+those receipts.
+
+## Qualification
+
+FAST gate v2 (`tools/strix-gate/gate_v2.py qual`), two gfx1151 ranks, class FAST against the EXACT path of the same
+engine, absolute bars (the null-floor policy was not needed): 10 held-out windows (w0..w9), 2,295 scored rows, 256
+head rows, MoE route replay and free-running.
+
+| Scope | Rows | KL | top-1 | dNLL | Verdict |
+|---|---:|---:|---:|---:|---|
+| pooled | 2,295 | 0.00421 | 0.9795 | -0.00166 (se 0.00215) | PASS |
+| class prompt <= 4K | 1,275 | | | | PASS |
+| class prompt <= 16K | 1,020 | 0.00379 | 0.9814 | +0.00093 | PASS |
+
+Route replay and the free-running arm both pass. Both content classes are final (at least 800 scored rows each).
+
+Timing, FAST, two Radeon 8060S (gfx1151) over USB4, one 32.5K-token prompt, wire on against the same route with it off
+(prompt MTP trim on in both arms): EXL3 prefill 1.44 s shorter, 935.9 tok/s (x1.04); stored `fast_i4` pack 952.5
+tok/s. MTP acceptance with the wire on: 97 % at depth 1 and 88 % at depth 2.
+
+TURBO nests the FAST cell, so the FAST receipt is the one receipt of both tiers; the FAST bars lie inside the TURBO
+bars.
+
+Set the switch to `0` and restart both ranks to restore the incumbent FP32 messages and codec-free consumer.
 
 The former `kda_state16` declaration was removed because it never had an execution consumer; no state precision was
 changed. Its off value is registered as a retired execution-key entry, so the recorded GLM TURBO key keeps its

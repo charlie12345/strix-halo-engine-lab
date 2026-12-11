@@ -397,7 +397,8 @@ inline std::string yarn_environment_refusal(const Environment& environment, unsi
 }
 // Environment values that are classified per variable but only safe off the MTP route.
 inline std::string yarn_mtp_environment_refusal(const Options& o, const Environment& environment) {
-    // The deferred levers default OFF under YaRN (spec::mtp_deferred_default_on); only an explicit =1 is refused.
+    // The deferred levers and the resident verify window default OFF under YaRN (spec::mtp_deferred_default_on,
+    // spec::mtp_resident_window_default_on); only an explicit =1 is refused.
     if (o.mtp.enabled && env_is(environment, "STRIX_MTP_DEVICE_HANDOFF", "1"))
         return "YaRN MTP with STRIX_MTP_DEVICE_HANDOFF=1 is not audited (the rotary reader ticket must outlive the deferred completion); set it to 0";
     if (o.mtp.enabled && env_is(environment, "STRIX_MTP_CONTINUATION", "1"))

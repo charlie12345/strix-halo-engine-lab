@@ -2595,6 +2595,9 @@ inline void validate_mtp_cli(const Options& o,bool resolved=false) {
     // cycles can be greedy; a sampled CLI run keeps the adaptive chain, so its diagnostics stay admitted.
     if(o.http_serve || !mtp_sampling(o.mtp)) spec::validate_configured_mtp_depth_policy();
     else (void)spec::configured_mtp_depth_policy();
+    // The resident-window default is OFF under YaRN and under the baseline resolution: publish both before it latches.
+    spec::MtpRotaryInput::publish(o.rotary.mode()==RotaryMode::yarn);
+    spec::MtpBaselineInput::publish(o.baseline);
     (void)spec::mtp_resident_window_enabled();
     (void)spec::mtp_window_graph_enabled();
     if(o.execution.mode!=DecodeExecutionMode::eager || o.execution.integer_head!=DecodeIntegerHead::none ||

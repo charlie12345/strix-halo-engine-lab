@@ -1120,6 +1120,7 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
                 resident->collect=[&]() -> std::span<const std::uint32_t> {
                     i.candidates=i.mtp->propose_chain_finish_joined();
                     i.ds.open=false;
+                    finish_draft_proposal(i.draft);
                     return i.candidates;
                 };
             } catch(...) { fail_cycle();throw; }

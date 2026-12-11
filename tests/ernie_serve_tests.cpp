@@ -182,7 +182,7 @@ void shell_tests(const std::filesystem::path& root) {
             check(contains(e::rot_lut_status(bench, "head.pack", &bound).dump(), "\"status\":\"refused\""),
                   "a 4-bit pack is refused under FAST");
             bound.summary.first_gate = "fast";
-            bound.bound[static_cast<std::size_t>(family::Stage::head)] = 0U;
+            bound.bound[static_cast<std::size_t>(rot_family::Stage::head)] = 0U;
             check(contains(e::rot_lut_status(bench, "dense.pack", &bound).dump(), "\"status\":\"declined\""),
                   "a pack without a consumed head never reports a bound head");
             check(contains(e::rot_lut_status(bench, (root / "missing.pack").string()).dump(), "\"status\":\"refused\"") &&

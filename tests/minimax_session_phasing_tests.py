@@ -51,7 +51,8 @@ def bash_path(value):
     return subprocess.check_output([cygpath, '-u', str(value)], text=True).strip()
 with tempfile.TemporaryDirectory(prefix='mm-hash-runner-', dir=scratch) as directory:
     root = pathlib.Path(directory)
-    fake = root / 'hash-engine'
+    # Keep the basename 'echo' so multi-call coreutils/busybox binaries dispatch to echo.
+    fake = root / 'echo'
     shutil.copyfile(staged, fake)
     fake.chmod(0o755)
     result = subprocess.run([bash, '-c', runner, 'gate', bash_path(fake), '/model', '/draft', '0', bash_path(staged)],

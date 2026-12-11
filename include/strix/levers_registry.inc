@@ -150,7 +150,7 @@
 {"STRIX_DFLASH_SPLIT_HALF", "text", "site", "profile", "docs/engine/speculative/block-drafter-levers.md"},
 {"STRIX_DFLASH_SPLIT_KV", "flag", "on", "unclassified", "docs/engine/speculative/block-drafter-levers.md"},
 {"STRIX_DFLASH_STAGED_LANE_GRAPH", "flag", "on", "unclassified", ""},
-{"STRIX_DFLASH_TAP_DEVICE_SYNC", "flag", "off", "unclassified", "docs/engine/speculative/block-drafter-levers.md"},
+{"STRIX_DFLASH_TAP_DEVICE_SYNC", "flag", "off", "exact", "docs/engine/speculative/block-drafter-levers.md"},
 {"STRIX_DFLASH_TOPK_ONEPASS", "flag", "on", "unclassified", ""},
 {"STRIX_DFLASH_WIDTH_ADAPT", "flag", "on", "exact", "docs/engine/speculative/burst-depth-and-block-drafter-contract.md"},
 {"STRIX_DISPATCH_FUSE", "flag", "off", "unclassified", "docs/engine/optimization-table.md"},

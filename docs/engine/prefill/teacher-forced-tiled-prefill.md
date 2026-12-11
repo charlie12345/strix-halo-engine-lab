@@ -205,7 +205,104 @@ Hy4 (known-rows plan, top-16), DS41 (IQ2_XXS / Q2_K, A8 input rows),
 ERNIE (MXFP4, every A4 layer of the policy), GLM and MiniMax (EXL3:
 `moe_core/exl3_rot_source.hpp` rebuilds the plain-basis weight block from
 the trellis, the input and output scales and the 128-point transforms).
-All of them stream the codes per pass at resident steps.
+All of them stream the codes at resident steps.
+
+A rank that holds part of the expert bank (expert parallel) calls
+`routed_iu4a4::enqueue_owned` with its `expert_rows::OwnerRange`: the
+image holds only that rank's experts, routes to the other rank's experts
+are left out of the plan (their slot rows are not written), and an id
+past the bank fails the plan (the planner's bank policy,
+`expert_rows::BankOwnedPolicy`, on the padded plan table). DS41 on two
+ranks (expert parallel, not expert TP) binds it: each rank's step table
+and code scratch cover its 192 experts, and `PrefillMoe::half_from_slots`
+sums the rank's slot rows in the half-sum order, so
+`y = (shared + low) + high` keeps its canonical form and only the
+products change.
+
+DS41 searches a layer's resident step table on the device
+(`enqueue_stream_gguf_steps`) on the layer's first pass, and encodes the
+layer's codes once per prompt on its first pass (the encoder is a pure
+function of the stored experts and the steps, so the bits equal an encode
+per pass); a layer with no rows on a rank builds and encodes nothing. It reads the W4A4
+status of every layer once, after the prompt and before the run's
+sequence state is published (a failed plan leaves the sequence abandoned).
+
+A layer takes W4A4 only when its total prompt rows reach
+`STRIX_DS41_W4A4_MIN_ROWS` (default 8192; `0` admits every layer with
+rows). The count is the layer's rows in the run's row plan, so both ranks
+see the same number. Below the threshold the layer keeps the A8 route and
+gets no step table and no encode: an encode of the held bank costs the
+same at any row count, while the GEMM saving grows with the rows. With
+the cone, the decoder layers run only a short tail of the prompt, so a
+long prompt runs W4A4 on the encoder layers and A8 on the decoder layers.
+The layer set therefore depends on the prompt length, and a quality gate
+of this route is scored per prompt-length band. Each run prints one line,
+`ds41 w4a4 summary: layers_w4a4=.. layers_a8=.. encodes=.. encode_ms=..
+steps_ms=.. min_rows=.. mc=.. rows=.. cached_layers=.. cache_hits=..`,
+with the device time of the encodes and step searches and the widest
+pass window.
+
+`STRIX_DS41_W4A4_CACHE_LAYERS` (default `auto`; `N`, or `0` to encode
+every prompt) keeps the codes of the first W4A4 layers of a run resident
+between prompts. It acts only while W4A4 is active
+(`STRIX_MOE_EXPERT_GEMM=w4a4`, still opt-in); otherwise it allocates
+nothing. Each
+such layer gets a code buffer of its own, the size of the layer scratch;
+the remaining layers share the scratch as before. The first prompt
+encodes a cached layer into its buffer with the same encoder, and later
+prompts skip that encode while the layer's key (layer and expert tensor
+pointers) and its step table stand. Only the buffer the passes read
+changes, so outputs are bitwise those of `0`: on gfx1151 the complete
+logits digest of `auto` (2 cached layers, 2 hits) equals that of `0`.
+`N` caches at most N layers and `auto` every W4A4 layer, in both cases
+only as many as fit: a new buffer must fit the free device memory,
+clamped to the host's MemAvailable, after the step tables, the scratch,
+the plan and workspace, the MoE scratch of the widest window and a
+reserve of the largest of 6 GiB, one sixteenth of the device total and
+the shared host memory floor. A count that does not fit is lowered; it
+never narrows a MoE window. A later prompt whose W4A4 admission is short
+of memory frees every code buffer first (after a stream wait; the step
+tables stay) and checks again, so the cache never declines W4A4. A
+buffer's key counts for later prompts only after its prompt settled; a
+failed or aborted prompt leaves no key, and the next prompt encodes that
+layer again. Two ranks send their
+counts with the W4A4 vote and both cache the smaller one, so they hold
+the same layers. A declined vote releases the buffers with the rest of
+the W4A4 memory. In the summary, `cached_layers` counts the run's layers
+with resident codes and `cache_hits` those that needed no encode in
+this run, so a warm run shows `encodes = layers_w4a4 - cache_hits`.
+
+Memory is admitted before the first layer: the step tables of the layers
+above the row threshold, the code scratch and the plan / workspace of the
+widest MoE window must fit the device's free memory less 1/32 of its
+total, and are then allocated at once. Under the D1 prefill composition
+both ranks vote the switch together with the D1 fingerprint (a pair that
+disagrees declines D1 on both ranks). Each rank checks its memory for the
+layers of the planned row counts before the vote, without allocating, and
+sends the result together with its row threshold. If a rank lacks the
+memory, or the two thresholds differ, W4A4 is declined on both ranks and
+D1 still runs. Each rank allocates only after both ranks admitted W4A4. A
+second exchange confirms that both allocations succeeded. Otherwise both
+ranks release W4A4 memory. A declined request leaves no W4A4 memory
+allocated on either rank. The route is reported as `d1+w4a4`. On two ranks a run outside a D1 vote that admitted
+W4A4 on both ranks declines it, so the two halves never run different
+arithmetics. The vote admits only its own request: a later run or
+continuation outside the voted route declines W4A4 again (the memory and
+resident codes stay). One rank admits its memory at the start of each run.
+
+The two-rank quality runner (`strix-deepseek41-prefill-quality`) scores
+this route with the arm `m16_sh_eng_fast3_w4a4`. That arm requests the
+incumbent options and goes through the voted whole-prompt route with the
+FAST startup profile, with no row split, no cone and 64 head rows, so
+D1 then runs `m16_sh_eng_fast3`'s arithmetic. Set
+`STRIX_MOE_EXPERT_GEMM=w4a4` on both ranks. The runner refuses the arm
+unless the route is `d1+w4a4` with at least one W4A4 layer, so prompts
+need at least `STRIX_DS41_W4A4_MIN_ROWS` rows (the 32,768-token band).
+Its run line adds `route` and `w4a4_layers`. The per-layer trace
+(`STRIX_QUALITY_TRACE=1`) only reads data after each layer, so it is not
+a term of the D1 admission and the arm writes the same diagnostic lines
+as the other arms. Gate mode refuses the arm. The other arms keep their
+direct runs: under the switch they decline W4A4 and run A8.
 
 The moments come from a capture run: `STRIX_IU4_TAP_DIR=DIR` on the
 grouped WMMA prompt MoE records every prompt row as the gate/up input and

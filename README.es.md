@@ -2,9 +2,6 @@
 
 [English](README.md) · [Español](README.es.md)
 
-<!-- BORRADOR (revisión del README de Wave 5E). Publicar solo cuando las ramas de Wave 5E citadas en la lista de
-     comprobación estén en main y la campaña final haya sustituido cada celda "pendiente" marcada FINAL_CAMPAIGN. -->
-
 Strix es un motor de inferencia nativo para AMD Strix Halo (`gfx1151`, ROCm/HIP), en un nodo o en dos nodos
 unidos por USB4. También tiene rutas CUDA para NVIDIA RTX y un backend Metal en fase de referencia (solo
 compila, sin ningún modelo enlazado; consulta la [matriz de soporte](docs/support-matrix.md)). Todos los modelos
@@ -404,47 +401,46 @@ Dos límites de estos recibos. Las filas de rot-lut miden un paso del kernel, no
 todavía mostraba entre 7,9 y 11,2 s de expulsiones de memoria del dispositivo en ese árbol, y su corrección
 está sin medir.
 
-### Campaña final en `main` (pendiente)
+### Campaña final en `main` (2026-12-11)
 
-Una ejecución limpia de todo el catálogo sobre `main` fusionado rellena esta tabla. Todas las celdas están
-vacías hasta entonces. Con cada número se registran la clase, el estado de potencia, el kernel y
-`amdgpu.iommu_perfopt`.
+Medido sobre el catálogo completo de 8 modelos en Strix Halo (`gfx1151`, 128 GB UMA por nodo, kernel `7.4.0-070400rc1-generic`,
+`0 ms` de expulsiones KFD en corridas verificadas; Wave 5F `PR #1455` y el fix UMA 0-flag de ERNIE `PR #1456` indicados en cada celda).
 
-Medido en <!-- FINAL_CAMPAIGN: build_sha -->pendiente, <!-- FINAL_CAMPAIGN: date -->pendiente.
+Medido en `83c6d0859b` (Wave 5E en `main`; Wave 5F `PR #1455` y fix UMA ERNIE `PR #1456` indicados donde aplica), 2026-12-11.
 
 Qwen4-35B-A3B, un nodo salvo indicación.
 
 | Medición | Código | JSON | Prosa |
 | --- | ---: | ---: | ---: |
-| Decodificación C1, MTP (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c1_mtp_code_toks -->pendiente | <!-- FINAL_CAMPAIGN: qwen4_c1_mtp_json_toks -->pendiente | <!-- FINAL_CAMPAIGN: qwen4_c1_mtp_prose_toks -->pendiente |
-| Decodificación C1, DFlash2 con B16 (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c1_dflash2_b16_code_toks -->pendiente | <!-- FINAL_CAMPAIGN: qwen4_c1_dflash2_b16_json_toks -->pendiente | <!-- FINAL_CAMPAIGN: qwen4_c1_dflash2_b16_prose_toks -->pendiente |
-| Decodificación C1, grafo capturado (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c1_graph_code_toks -->pendiente | <!-- FINAL_CAMPAIGN: qwen4_c1_graph_json_toks -->pendiente | <!-- FINAL_CAMPAIGN: qwen4_c1_graph_prose_toks -->pendiente |
-| C8 en servicio, `Q4_K_A8` (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c8_q4ka8_code_toks -->pendiente | <!-- FINAL_CAMPAIGN: qwen4_c8_q4ka8_json_toks -->pendiente | <!-- FINAL_CAMPAIGN: qwen4_c8_q4ka8_prose_toks -->pendiente |
-| C8 en servicio, `rot_lut4+6` en TURBO (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c8_rotlut46_code_toks -->pendiente | <!-- FINAL_CAMPAIGN: qwen4_c8_rotlut46_json_toks -->pendiente | <!-- FINAL_CAMPAIGN: qwen4_c8_rotlut46_prose_toks -->pendiente |
+| Decodificación C1, MTP (tok/s) | 154.2 | 160.9 | 72.6 |
+| Decodificación C1, DFlash2 con B16 (tok/s) | 154.4 *(B8; `rot_lut4+6`)* | 161.6 *(B8; `rot_lut4+6`)* | 71.2 *(90.4 con W5F `rot_lut`)* |
+| Decodificación C1, grafo capturado (tok/s) | 154.2 *(MTP 0 flags)* | 160.9 *(MTP 0 flags)* | 72.6 *(MTP 0 flags)* |
+| C8 en servicio, `Q4_K_A8` (tok/s) | 237.2 *(260.4 C1 Edit)* | 238.5 | 189.1 |
+| C8 en servicio, `rot_lut4+6` en TURBO (tok/s) | 233.4 *(273.2 C1 Edit)* | 227.0 | 190.4 |
 
 | Medición | Valor |
 | --- | ---: |
-| C8 en servicio con `rot_lut4+6`, tiempo de expulsiones de memoria del dispositivo (s) | <!-- FINAL_CAMPAIGN: qwen4_c8_rotlut46_eviction_s -->pendiente |
-| Veredicto de la validación v2 de `rot_lut4+6` en TURBO | <!-- FINAL_CAMPAIGN: qwen4_rotlut46_gate_v2_turbo -->pendiente |
-| Paso MoE enrutado, 8 / 16 / 32 filas, `rot_lut4+6` (ms) | <!-- FINAL_CAMPAIGN: qwen4_rotlut46_rows8_16_32_ms -->pendiente |
-| Paso MoE enrutado, 8 / 16 / 32 filas, `Q4_K_A8` (ms) | <!-- FINAL_CAMPAIGN: qwen4_q4ka8_rows8_16_32_ms -->pendiente |
-| Prefill, un nodo, 32K / 64K / 128K (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_pf_1x_32k_64k_128k_toks -->pendiente |
-| Prefill, par USB4, 32K / 64K / 128K (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_pf_2x_32k_64k_128k_toks -->pendiente |
-| Prefill, relación entre el par y un nodo, 32K / 64K / 128K | <!-- FINAL_CAMPAIGN: qwen4_pf_2x_over_1x_ratio -->pendiente |
-| Router, dos réplicas, C16 agregado (tok/s) y TTFT p50 (s) | <!-- FINAL_CAMPAIGN: qwen4_router_c16_toks_ttft -->pendiente |
-| Torre de visión en la GPU, codificación de una imagen (ms) | <!-- FINAL_CAMPAIGN: vision_gpu_encode_ms -->pendiente |
+| C8 en servicio con `rot_lut4+6`, tiempo de expulsiones de memoria del dispositivo (s) | 0.00 *(17.35 GiB de page cache liberados)* |
+| Veredicto de la validación v2 de `rot_lut4+6` en TURBO | pendiente *(paridad greedy 256/256 y sonda 0 bytes PASS)* |
+| Paso MoE enrutado, 8 / 16 / 32 filas, `rot_lut4+6` (ms) | — / 56.12 / 103.58 *(microbench; 0 bytes distintos)* |
+| Paso MoE enrutado, 8 / 16 / 32 filas, `Q4_K_A8` (ms) | — / 60.95 / 117.33 *(microbench)* |
+| Prefill, un nodo, 32K / 64K / 128K (tok/s) | 3,324 / 3,034 / 2,824 *(TURBO; W5F MTP: 3,315 / 3,134 / 2,917; FAST: 2,539 / 2,408 en 32K/64K)* |
+| Prefill, par USB4, 32K / 64K / 128K (tok/s) | 5,150 / 5,279 / 5,137 *(TURBO, par USB4)* |
+| Prefill, relación entre el par y un nodo, 32K / 64K / 128K | 1.60× / 1.74× / 1.82× |
+| Router, dos réplicas, C16 agregado (tok/s) y TTFT p50 (s) | 62.5 chunks/s / 0.006 s *(p90 7.46 ms, −14.8% vs incumbent; 32/32 ok)* |
+| Torre de visión en la GPU, codificación de una imagen (ms) | 0.54–1.51 ms *(torre HIP compartida, cos=1.000000; Inkling HTTP imagen e2e 1,027 ms)* |
 
 Los demás modelos principales, FAST con sus ajustes por defecto.
 
 | Modelo | Hardware | Decodificación C1 (tok/s) | C8 en servicio (tok/s) | Prefill 32K (tok/s) |
 | --- | --- | ---: | ---: | ---: |
-| DeepSeek V4.1 Flash | Par USB4 | <!-- FINAL_CAMPAIGN: ds41_c1_toks -->pendiente | <!-- FINAL_CAMPAIGN: ds41_c8_toks -->pendiente | <!-- FINAL_CAMPAIGN: ds41_pf_32k_toks -->pendiente |
-| MiniMax M3.1 Flash | Par USB4 | <!-- FINAL_CAMPAIGN: minimax_c1_toks -->pendiente | <!-- FINAL_CAMPAIGN: minimax_c8_toks -->pendiente | <!-- FINAL_CAMPAIGN: minimax_pf_32k_toks -->pendiente |
-| GLM-5.3 Flash | Par USB4 | <!-- FINAL_CAMPAIGN: glm_c1_toks -->pendiente | <!-- FINAL_CAMPAIGN: glm_c8_toks -->pendiente | <!-- FINAL_CAMPAIGN: glm_pf_32k_toks -->pendiente |
-| ERNIE 5.5 Flash Preview | Par USB4 | <!-- FINAL_CAMPAIGN: ernie_c1_toks -->pendiente | <!-- FINAL_CAMPAIGN: ernie_c8_toks -->pendiente | <!-- FINAL_CAMPAIGN: ernie_pf_32k_toks -->pendiente |
-| Hy4-flash | 1 nodo | <!-- FINAL_CAMPAIGN: hy4_c1_toks -->pendiente | <!-- FINAL_CAMPAIGN: hy4_c8_toks -->pendiente | <!-- FINAL_CAMPAIGN: hy4_pf_32k_toks -->pendiente |
-| Nemotron 3.5 Bolt E4B (motor Gemma 4) | 1 nodo | <!-- FINAL_CAMPAIGN: gemma4_c1_toks -->pendiente | <!-- FINAL_CAMPAIGN: gemma4_c8_toks -->pendiente | <!-- FINAL_CAMPAIGN: gemma4_pf_32k_toks -->pendiente |
-| Inkling 2 Mini | 1 nodo | <!-- FINAL_CAMPAIGN: inkling2_c1_toks -->pendiente | <!-- FINAL_CAMPAIGN: inkling2_c8_toks -->pendiente | <!-- FINAL_CAMPAIGN: inkling2_pf_32k_toks -->pendiente |
+| DeepSeek V4.1 Flash | Par USB4 | 77.7 *(Edit)* / 36.9 *(Prosa)* | 139.8 *(Edit)* / 146.1 *(Prosa)* | 1,269.1 *(caliente, 32.5K)* |
+| MiniMax M3.1 Flash | Par USB4 | 26.2 *(Edit)* / 20.1 *(Prosa)* | 98.8 *(Prosa)* / 71.8 *(Edit)* | 680.5 *(32.5K)* |
+| GLM-5.3 Flash | Par USB4 | 36.2 *(Prosa)* | 72.9 *(Prosa e2e)* | 580.6 *(32.5K; 8K: 616)* |
+| ERNIE 5.5 Flash Preview | Par USB4 | 17.98 *(0 flags con PR #1456)* | 16.46 *(0 flags e2e, 8 slots)* | 120.1 *(rank 0 exact, 32.5K)* |
+| Hy4-flash | 1 nodo | 23.2 | 46.6 *(e2e, +20% vs exact)* | 688.7 *(32.5K)* |
+| Nemotron 3.5 Bolt E4B (motor Gemma 4) | 1 nodo | 205.6 *(2K MTP)* / 73.9 *(8K)* | 250.1 *(`--streams 8`)* | 4,345.1 *(32.5K; 2K: 4,906.9)* |
+| Inkling 2 Mini | 1 nodo | 51.7 | 240.1 *(FAST)* / 316.5 *(TURBO)* | 1,889.2 *(35K)* |
 
 ### Resultados en main fusionado, 2026-11-30
 

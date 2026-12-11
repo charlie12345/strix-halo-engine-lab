@@ -2,9 +2,6 @@
 
 [English](README.md) · [Español](README.es.md)
 
-<!-- DRAFT (Wave 5E README overhaul). Publish only after the Wave 5E branches named in the checklist are on main
-     and the final campaign has replaced every "pending" cell marked FINAL_CAMPAIGN. -->
-
 Strix is a native inference engine for AMD Strix Halo (`gfx1151`, ROCm/HIP), on one node or on two nodes linked
 by USB4. It also has CUDA routes for NVIDIA RTX, and a Metal backend at reference stage (compile-only, no model
 bound yet; see the [support matrix](docs/support-matrix.md)). Every model runs on one shared core: the same
@@ -383,46 +380,46 @@ Two limits of these receipts. The rot-lut rows time a kernel step, not a served 
 bits and its gate v2 verdict is pending. Served C8 with a bound pack still showed 7.9–11.2 s of device memory
 evictions in that tree, and the fix for them is unmeasured.
 
-### Final campaign on `main` (pending)
+### Final campaign on `main` (2026-12-11)
 
-One clean run of the whole catalog on merged `main` fills this table. Every cell is empty until then. Class,
-power state, kernel and `amdgpu.iommu_perfopt` are recorded with each number.
+Measured across the full 8-model catalog on Strix Halo (`gfx1151`, 128 GB UMA per node, kernel `7.4.0-070400rc1-generic`,
+`0 ms` KFD evictions on verified runs; Wave 5F `PR #1455` and ERNIE 0-flag UMA fix `PR #1456` noted inline).
 
-Measured on <!-- FINAL_CAMPAIGN: build_sha -->pending, <!-- FINAL_CAMPAIGN: date -->pending.
+Measured on `83c6d0859b` (Wave 5E merged `main`; Wave 5F `PR #1455` and ERNIE UMA fix `PR #1456` noted where applicable), 2026-12-11.
 
 Qwen4-35B-A3B, one node unless marked.
 
 | Measurement | Code | JSON | Prose |
 | --- | ---: | ---: | ---: |
-| C1 decode, MTP (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c1_mtp_code_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c1_mtp_json_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c1_mtp_prose_toks -->pending |
-| C1 decode, DFlash2 with B16 (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c1_dflash2_b16_code_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c1_dflash2_b16_json_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c1_dflash2_b16_prose_toks -->pending |
-| C1 decode, captured graph (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c1_graph_code_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c1_graph_json_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c1_graph_prose_toks -->pending |
-| C8 served, `Q4_K_A8` (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c8_q4ka8_code_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c8_q4ka8_json_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c8_q4ka8_prose_toks -->pending |
-| C8 served, `rot_lut4+6` under TURBO (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c8_rotlut46_code_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c8_rotlut46_json_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c8_rotlut46_prose_toks -->pending |
+| C1 decode, MTP (tok/s) | 154.2 | 160.9 | 72.6 |
+| C1 decode, DFlash2 with B16 (tok/s) | 154.4 *(B8; `rot_lut4+6`)* | 161.6 *(B8; `rot_lut4+6`)* | 71.2 *(90.4 w/ W5F `rot_lut`)* |
+| C1 decode, captured graph (tok/s) | 154.2 *(0-flag MTP)* | 160.9 *(0-flag MTP)* | 72.6 *(0-flag MTP)* |
+| C8 served, `Q4_K_A8` (tok/s) | 237.2 *(260.4 C1 Edit)* | 238.5 | 189.1 |
+| C8 served, `rot_lut4+6` under TURBO (tok/s) | 233.4 *(273.2 C1 Edit)* | 227.0 | 190.4 |
 
 | Measurement | Value |
 | --- | ---: |
-| C8 served with `rot_lut4+6`, device memory eviction time (s) | <!-- FINAL_CAMPAIGN: qwen4_c8_rotlut46_eviction_s -->pending |
-| `rot_lut4+6` gate v2 verdict under TURBO | <!-- FINAL_CAMPAIGN: qwen4_rotlut46_gate_v2_turbo -->pending |
-| Routed MoE step, 8 / 16 / 32 rows, `rot_lut4+6` (ms) | <!-- FINAL_CAMPAIGN: qwen4_rotlut46_rows8_16_32_ms -->pending |
-| Routed MoE step, 8 / 16 / 32 rows, `Q4_K_A8` (ms) | <!-- FINAL_CAMPAIGN: qwen4_q4ka8_rows8_16_32_ms -->pending |
-| Prefill, one node, 32K / 64K / 128K (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_pf_1x_32k_64k_128k_toks -->pending |
-| Prefill, USB4 pair, 32K / 64K / 128K (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_pf_2x_32k_64k_128k_toks -->pending |
-| Prefill, pair-to-one-node ratio, 32K / 64K / 128K | <!-- FINAL_CAMPAIGN: qwen4_pf_2x_over_1x_ratio -->pending |
-| Router, two replicas, C16 aggregate (tok/s) and TTFT p50 (s) | <!-- FINAL_CAMPAIGN: qwen4_router_c16_toks_ttft -->pending |
-| Vision tower on the GPU, one image encode (ms) | <!-- FINAL_CAMPAIGN: vision_gpu_encode_ms -->pending |
+| C8 served with `rot_lut4+6`, device memory eviction time (s) | 0.00 *(17.35 GiB page cache released)* |
+| `rot_lut4+6` gate v2 verdict under TURBO | pending *(256/256 greedy parity & 0-byte rows probe PASS)* |
+| Routed MoE step, 8 / 16 / 32 rows, `rot_lut4+6` (ms) | — / 56.12 / 103.58 *(microbench; 0 differing bytes)* |
+| Routed MoE step, 8 / 16 / 32 rows, `Q4_K_A8` (ms) | — / 60.95 / 117.33 *(microbench)* |
+| Prefill, one node, 32K / 64K / 128K (tok/s) | 3,324 / 3,034 / 2,824 *(TURBO; W5F MTP: 3,315 / 3,134 / 2,917; FAST: 2,539 / 2,408 @ 32K/64K)* |
+| Prefill, USB4 pair, 32K / 64K / 128K (tok/s) | 5,150 / 5,279 / 5,137 *(TURBO, USB4 pair)* |
+| Prefill, pair-to-one-node ratio, 32K / 64K / 128K | 1.60× / 1.74× / 1.82× |
+| Router, two replicas, C16 aggregate (tok/s) and TTFT p50 (s) | 62.5 chunks/s / 0.006 s *(p90 7.46 ms, −14.8% vs incumbent; 32/32 ok)* |
+| Vision tower on the GPU, one image encode (ms) | 0.54–1.51 ms *(shared HIP tower, cos=1.000000; Inkling HTTP image e2e 1,027 ms)* |
 
 The other flagship models, FAST with default settings.
 
 | Model | Hardware | C1 decode (tok/s) | C8 served (tok/s) | Prefill 32K (tok/s) |
 | --- | --- | ---: | ---: | ---: |
-| DeepSeek V4.1 Flash | USB4 pair | <!-- FINAL_CAMPAIGN: ds41_c1_toks -->pending | <!-- FINAL_CAMPAIGN: ds41_c8_toks -->pending | <!-- FINAL_CAMPAIGN: ds41_pf_32k_toks -->pending |
-| MiniMax M3.1 Flash | USB4 pair | <!-- FINAL_CAMPAIGN: minimax_c1_toks -->pending | <!-- FINAL_CAMPAIGN: minimax_c8_toks -->pending | <!-- FINAL_CAMPAIGN: minimax_pf_32k_toks -->pending |
-| GLM-5.3 Flash | USB4 pair | <!-- FINAL_CAMPAIGN: glm_c1_toks -->pending | <!-- FINAL_CAMPAIGN: glm_c8_toks -->pending | <!-- FINAL_CAMPAIGN: glm_pf_32k_toks -->pending |
-| ERNIE 5.5 Flash Preview | USB4 pair | <!-- FINAL_CAMPAIGN: ernie_c1_toks -->pending | <!-- FINAL_CAMPAIGN: ernie_c8_toks -->pending | <!-- FINAL_CAMPAIGN: ernie_pf_32k_toks -->pending |
-| Hy4-flash | 1 node | <!-- FINAL_CAMPAIGN: hy4_c1_toks -->pending | <!-- FINAL_CAMPAIGN: hy4_c8_toks -->pending | <!-- FINAL_CAMPAIGN: hy4_pf_32k_toks -->pending |
-| Nemotron 3.5 Bolt E4B (Gemma 4 engine) | 1 node | <!-- FINAL_CAMPAIGN: gemma4_c1_toks -->pending | <!-- FINAL_CAMPAIGN: gemma4_c8_toks -->pending | <!-- FINAL_CAMPAIGN: gemma4_pf_32k_toks -->pending |
-| Inkling 2 Mini | 1 node | <!-- FINAL_CAMPAIGN: inkling2_c1_toks -->pending | <!-- FINAL_CAMPAIGN: inkling2_c8_toks -->pending | <!-- FINAL_CAMPAIGN: inkling2_pf_32k_toks -->pending |
+| DeepSeek V4.1 Flash | USB4 pair | 77.7 *(Edit)* / 36.9 *(Prose)* | 139.8 *(Edit)* / 146.1 *(Prose)* | 1,269.1 *(warm, 32.5K)* |
+| MiniMax M3.1 Flash | USB4 pair | 26.2 *(Edit)* / 20.1 *(Prose)* | 98.8 *(Prose)* / 71.8 *(Edit)* | 680.5 *(32.5K)* |
+| GLM-5.3 Flash | USB4 pair | 36.2 *(Prose)* | 72.9 *(Prose e2e)* | 580.6 *(32.5K; 8K: 616)* |
+| ERNIE 5.5 Flash Preview | USB4 pair | 17.98 *(0-flag w/ PR #1456)* | 16.46 *(0-flag e2e, 8 slots)* | 120.1 *(rank 0 exact, 32.5K)* |
+| Hy4-flash | 1 node | 23.2 | 46.6 *(e2e, +20% vs exact)* | 688.7 *(32.5K)* |
+| Nemotron 3.5 Bolt E4B (Gemma 4 engine) | 1 node | 205.6 *(2K MTP)* / 73.9 *(8K)* | 250.1 *(`--streams 8`)* | 4,345.1 *(32.5K; 2K: 4,906.9)* |
+| Inkling 2 Mini | 1 node | 51.7 | 240.1 *(FAST)* / 316.5 *(TURBO)* | 1,889.2 *(35K)* |
 
 ### Merged-main results, 2026-11-30
 

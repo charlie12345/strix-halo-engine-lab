@@ -252,7 +252,7 @@ struct HipServingGreedyBackend::Impl {
             *resources.scratch, owner, guard);
         {
             static const bool screen_on=core::screened_head_plan::enabled() &&
-                strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD",true);
+                strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD",false);
             if(screen_on && config.product_tier_fast && config.prefetch_q8_lm_head &&
                 config.activation==HipActivationStorage::bf16 &&
                 serial.io.steps.back().reads.size()>=1) {

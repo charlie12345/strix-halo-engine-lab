@@ -475,7 +475,10 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
     inputs.env = profile_env;
     const auto settings = prefill_settings(work.link, work.routed_scratch);
     const auto workload = prefill_workload(work);
-    const auto execution = work.pair_ready && !work.promotion_only
+    // Historical band receipts bind a compatibility key for this execution. Only supply that key for the measured
+    // chunk; otherwise binding it would qualify an unmeasured chunk merely because its prompt lies in the band.
+    // Scoped promotions keep their own execution key, and explicit/provisional admission is resolved separately.
+    const auto execution = work.pair_ready && !work.promotion_only && work.rows == kTurboPrefillRows
         ? p::ladder_execution({"hip", kTurboPrefillDevice, workload, settings}) : std::string{};
     const auto promotion = work.pair_ready
         ? prefill_promotion_execution(work, settings) : std::string{};

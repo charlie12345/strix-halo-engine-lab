@@ -134,7 +134,7 @@ void option_tests() {
     check(refused({"--max-tokens", "0"}), "zero max tokens refused");
     check(refused({"--ctx", "-1"}), "negative ctx refused");
     using Args = std::vector<std::string>;
-    for (const auto* tier : {"exact", "standard", "quality", "fast", "turbo"}) {
+    for (const auto* tier : {"exact", "default", "quality", "fast", "turbo"}) {
         for (auto preset_args : {Args{"--profile", tier}, Args{std::string("--profile=") + tier}}) {
             const auto explicit_args = preset_args;
             strix::hy4::apply_model_preset(preset_args);

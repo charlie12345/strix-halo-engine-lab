@@ -256,7 +256,7 @@ void test_serial_rgba() {
     { const auto first = uncached->adapter().encode(item, 4096); require(!first.cache_hit, "uncached first encode"); }
     require(!uncached->adapter().encode(item, 4096).cache_hit, "zero cache cap keeps HTTP re-encoding explicit");
     auto truncated = item;
-    truncated.bytes.resize(33U);  // PNG geometry survives; pixel decoding would fail
+    truncated.bytes.resize(41U);  // PNG geometry (IHDR + IDAT header) survives; pixel decoding would fail
     truncated.digest[0] = 17U;
     require(rejects([&] { (void)http->adapter().encode(truncated, 0U); }, "request has room for 0"),
             "HTTP row budget refusal precedes pixel decoding");

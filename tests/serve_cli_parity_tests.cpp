@@ -581,7 +581,12 @@ void glm() {
             const auto* b = serve.product->find(lever);
             check(a && b && a->value == (on ? "1" : "0") && b->value == a->value,
                   std::string("GLM measured/fallback arithmetic agrees (") + profile + " prompt " +
-                      std::to_string(work.prompt) + ") for " + lever);
+                      std::to_string(work.prompt) + ", capacity " + std::to_string(work.capacity) +
+                      ", rows " + std::to_string(work.rows) + ", lanes " + std::to_string(work.lanes) +
+                      ", pair ready " + (work.pair_ready ? "1" : "0") +
+                      ", routed scratch " + (work.routed_scratch ? "1" : "0") + ") for " + lever +
+                      ": expected " + (on ? "1" : "0") + ", CLI " + (a ? a->value : "missing") +
+                      ", serve " + (b ? b->value : "missing"));
         }
         const auto* cli_cell = cli.product->find("pf_wmma");
         const auto* server_cell = serve.product->find("pf_wmma");
@@ -657,6 +662,11 @@ void glm() {
         verify_profile("fast", {true, prompt, 36864, 8192, 1, 64}, none, false);
     verify_profile("fast", {false, 8192, 36864, 8192, 1, 64}, none, false);  // pair not voted ready
     verify_profile("fast", {true, 8192, 36864, 4096, 1, 64}, none, false);   // unmeasured chunk
+    // Historical short and 8K bands cover the measured chunk only, even when a caller constructs PrefillWork directly.
+    for (const char* profile : {"fast", "turbo"})
+        for (const unsigned rows : {1024U, 4096U, 16384U})
+            for (const std::uint64_t prompt : {2048ULL, 8192ULL})
+                verify_profile(profile, {true, prompt, 36864, rows, 1, 64}, none, false);
     verify_profile("fast", {true, 8192, 36864, 8192, 2, 64}, none, false);   // two lanes
     verify_profile("fast", {true, 8192, 36864, 8192, 1, 64}, [](const char* key) -> const char* {
         return std::string_view(key) == "STRIX_GLM_PF_WMMA" ? "0" : nullptr;

@@ -687,7 +687,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
         const std::size_t replica = placed.replica;
         if (replica == kNoReplica) {
             ++unplaced_;
-            if (!refusal) refusal = route.kv_bytes_required ? "no replica with sufficient KV capacity" : "no healthy replica";
+            if (!refusal) refusal = (route.kv_bytes_required || route.kv_bytes_per_token) ? "no replica with sufficient KV capacity" : "no healthy replica";
             response.send(503, "application/json", error_body("overloaded_error", refusal), {{"Retry-After", "1"}});
             return;
         }

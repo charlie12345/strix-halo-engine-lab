@@ -440,7 +440,8 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
                  const ::strix::session::kv_precision::Request& kv_request,
                  std::optional<strix::profile::Name> implicit_profile) {
     Resolved r;
-    const bool baseline_cli = has(in, "--baseline");
+    // The preset-enabled serving boundary consumes this switch; legacy measurement callers keep it for their parser.
+    const bool baseline_cli = implicit_profile && has(in, "--baseline");
     const Getenv raw_env = [&](const char* name) -> const char* {
         if (baseline_cli && std::string_view(name) == "STRIX_DS41_BASELINE") return "1";
         return inherited_env(name);
@@ -448,7 +449,8 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
     std::vector<std::string> user;
     for (const auto& a : in) {
         if (a == "--print-effective-config") r.print_only = true;
-        else if (a != "--baseline") user.push_back(a);
+        else if (baseline_cli && a == "--baseline") {}
+        else user.push_back(a);
     }
     // Product profile first: its switches are environment for everything below (an explicit one wins).
     strix::profile::Inputs profile_inputs;

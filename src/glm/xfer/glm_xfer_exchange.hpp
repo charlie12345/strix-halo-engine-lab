@@ -41,9 +41,18 @@ public:
     void start_reduce_scatter(float* partial, SeqparRows tile, unsigned lane, hipStream_t producer);
     const float* finish_reduce_scatter(unsigned lane, hipStream_t consumer);
     void release_reduce_scatter(unsigned lane, hipStream_t consumer);
-    void start_gather(float* normalized, SeqparRows tile, unsigned lane, hipStream_t producer);
+    // `image` is the wire image of this gather: the per-layer AG passes layer_image(); final hidden gathers (LM head,
+    // MTP prompt cache, drafter seed) always pass fp32. A BF16 gather needs STRIX_GLM_PF_WIRE_BF16=1.
+    void start_gather(float* normalized, SeqparRows tile, unsigned lane, hipStream_t producer, pair::NormImage image);
+    [[nodiscard]] pair::NormImage layer_image() const noexcept {
+        return side_.bf16 ? pair::NormImage::bf16 : pair::NormImage::fp32;
+    }
     void finish(unsigned lane, hipStream_t consumer);
     void complete() { channel_.drain(); }
+    // BF16 wire verdict of one layer range: begin_wire() clears the pack counter (side queue idle), wire_verdict()
+    // reads and clears it after the caller's exit synchronization, so a counted overflow fails that prefill only.
+    void begin_wire();
+    void wire_verdict();
 private:
     struct Side {
         hipStream_t stream = nullptr;
@@ -52,6 +61,11 @@ private:
         std::array<hipEvent_t, 2> ready{}, done{};
         std::array<hipEvent_t, 64> consumed{};
         hipEvent_t column = nullptr;
+        bool bf16 = prefill_wire_bf16();
+        strix::xport::hip::PackedInvalidCounter invalid{bf16};
+        std::uint16_t* wire_host = nullptr;  // AG BF16 images (coherent; the transport writes peer rows here)
+        std::uint16_t* wire_dev = nullptr;
+        float* peer_dev = nullptr;           // RS peer partials widened for the mHC consumer
         float* normalized_host = nullptr;
         float* normalized_dev = nullptr;
         bool retired = true;

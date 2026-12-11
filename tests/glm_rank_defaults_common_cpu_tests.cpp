@@ -158,10 +158,32 @@ void test_glm_product_profiles() {
     CHECK(fast.product && fast.product->find("pf_wmma")->status == profile::Status::pending);
     CHECK(fast.product->find("pf_wmma")->ladder_lowered);
     CHECK(fast.product->find("pf_wmma")->value == "0");
-    CHECK(exports(fast) == normal_exports); // the per-prompt scope opens the bundle; nothing is exported at startup.
+    // The per-prompt scope opens the bundle; the only switch FAST exports at startup is its BF16 prefill wire.
+    auto fast_exports = normal_exports;
+    fast_exports["STRIX_GLM_PF_WIRE_BF16"] = "1";
+    CHECK(fast.wire_bf16_profile && exports(fast) == fast_exports);
     CHECK(fast.product->qualification() == "qualified");
     CHECK(rd::print(fast).find("profile lever pf_wmma 1") == std::string::npos);
-    CHECK(rd::print(fast) == rd::print(plain) + fast.product->describe());
+    {
+        // Besides the profile receipt, the inspection lines differ from the plain run only in the wire line.
+        const std::string off_line = "effective prefill-wire=fp32 (default)\n";
+        const std::string on_line =
+            "effective prefill-wire=glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32) (profile)\n";
+        auto expected = rd::print(plain);
+        const auto at = expected.find(off_line);
+        CHECK(at != std::string::npos);
+        if (at != std::string::npos) expected.replace(at, off_line.size(), on_line);
+        CHECK(rd::print(fast) == expected + fast.product->describe());
+    }
+    // Switched off, FAST at startup is the plain run again: nothing exported, the same inspection lines.
+    {
+        const auto fast_off = rd::resolve(rd::scan({"--profile", "fast", "--decode", "64"}),
+                                          lookup(Env{{"STRIX_GLM_PF_WIRE_BF16", "0"}}));
+        auto off_exports = exports(fast_off);
+        off_exports.erase("STRIX_GLM_PF_WIRE_BF16");
+        CHECK(!fast_off.wire_bf16_on && off_exports == normal_exports);
+        CHECK(rd::print(fast_off).find("effective prefill-wire=fp32 (explicit)\n") != std::string::npos);
+    }
     const auto turbo = rd::resolve(rd::scan({"--profile", "turbo", "--allow-pending", "--decode", "64"}), empty);
     // The independent TURBO candidates stay at their builtin without a timing row.
     CHECK(turbo.product && turbo.product->find("pf_wmma")->value == "0");
@@ -391,7 +413,8 @@ void test_glm_inherited_wmma() {
 void test_glm_exact_index_score_routes() {
     const auto fast = rd::scan({"--profile", "fast"});
     for (const char* setting : {static_cast<const char*>(nullptr), "", "exact", "0", "f16"}) {
-        Env env;
+        // The BF16 prefill wire, a FAST default of this route, is switched off: these rows isolate the index scores.
+        Env env{{"STRIX_GLM_PF_WIRE_BF16", "0"}};
         if (setting) env["STRIX_IDX_WMMA"] = setting;
         const std::string expected = (setting && *setting) ? setting : "exact";
         const auto effective = rd::resolve(fast, lookup(env));
@@ -654,7 +677,110 @@ void test_weight_only_requests() {
     CHECK(!rd::resolve(rd::scan({}), lookup(empty)).product);
 }
 
+void test_prefill_wire_admission() {
+    const Env wire{{"STRIX_GLM_PF_WIRE_BF16", "1"}};
+    for (const auto& args : {std::vector<std::string>{"--profile", "exact"},
+                             std::vector<std::string>{"--profile", "quality"},
+                             std::vector<std::string>{"--profile", "fast", "--world", "1"},
+                             std::vector<std::string>{"--profile", "fast", "--baseline"}}) {
+        bool refused = false;
+        try { (void)rd::resolve(rd::scan(args), lookup(wire)); }
+        catch (const std::invalid_argument&) { refused = true; }
+        CHECK(refused);
+    }
+    const Env bad{{"STRIX_GLM_PF_WIRE_BF16", "2"}};
+    bool refused = false;
+    try { (void)rd::resolve(rd::scan({"--profile", "fast", "--prefill", "gemv"}), lookup(bad)); }
+    catch (const std::invalid_argument&) { refused = true; }
+    CHECK(refused);
+    // FAST and TURBO default: the startup rows select the wire on the TP2 sequence-parallel gemv prefill.
+    const Env off{{"STRIX_GLM_PF_WIRE_BF16", "0"}};
+    using strix::profile::Status;
+    for (const char* tier : {"fast", "turbo"}) {
+        const auto on = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}), lookup(Env{}));
+        CHECK(on.wire_bf16_on && on.wire_bf16_profile && on.product);
+        CHECK(on.product->find("pf_wire_bf16")->value == "1" && on.product->find("pf_wire_bf16")->status == Status::set);
+        CHECK(rd::print(on).find("effective prefill-wire=glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32) (profile)") !=
+              std::string::npos);
+        // The tier's switch is what apply_env exports for the exchange.
+        std::map<std::string, std::string> exported;
+        rd::apply_env(on, [&](const char* key, const char* value) { exported[key] = value; });
+        CHECK(exported.contains("STRIX_GLM_PF_WIRE_BF16") && exported["STRIX_GLM_PF_WIRE_BF16"] == "1");
+        // An explicit 1 runs the same cell (same fingerprint); an explicit 0 restores the FP32 messages.
+        const auto forced = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}), lookup(wire));
+        CHECK(forced.wire_bf16_on && !forced.wire_bf16_profile && forced.product->find("pf_wire_bf16")->value == "1");
+        CHECK(rd::print(forced).find("effective prefill-wire=glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32) (explicit)") !=
+              std::string::npos);
+        CHECK(forced.product->fingerprint() == on.product->fingerprint());
+        const auto incumbent = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}), lookup(off));
+        CHECK(!incumbent.wire_bf16_on && !incumbent.wire_bf16_profile && incumbent.product);
+        CHECK(incumbent.product->find("pf_wire_bf16")->value == "0");
+        CHECK(rd::print(incumbent).find("effective prefill-wire=fp32 (explicit)") != std::string::npos);
+        CHECK(incumbent.product->fingerprint() != on.product->fingerprint());
+        exported.clear();
+        rd::apply_env(incumbent, [&](const char* key, const char* value) { exported[key] = value; });
+        CHECK(!exported.contains("STRIX_GLM_PF_WIRE_BF16"));
+        // --baseline (and STRIX_GLM_BASELINE=1) veto the tier default without a refusal.
+        const auto baseline = rd::resolve(rd::scan({"--profile", tier, "--baseline"}), lookup(Env{}));
+        const auto baseline_env = rd::resolve(rd::scan({"--profile", tier}), lookup(Env{{"STRIX_GLM_BASELINE", "1"}}));
+        CHECK(!baseline.wire_bf16_on && !baseline_env.wire_bf16_on);
+        CHECK(baseline.product->find("pf_wire_bf16")->value == "0" && baseline_env.product->find("pf_wire_bf16")->value == "0");
+        CHECK(rd::print(baseline).find("effective prefill-wire=fp32 (baseline)") != std::string::npos);
+        // Outside the measured route the tier default declines to FP32: one rank (no startup row), the reference
+        // prefill and the legacy collectives.
+        const auto single = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv", "--world", "1"}), lookup(Env{}));
+        const auto reference = rd::resolve(rd::scan({"--profile", tier, "--prefill", "ref"}), lookup(Env{}));
+        const auto legacy = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}),
+                                        lookup(Env{{"STRIX_GLM_PF_SEQPAR", "0"}}));
+        for (const auto* declined : {&single, &reference, &legacy}) {
+            CHECK(!declined->wire_bf16_on && !declined->wire_bf16_profile);
+            CHECK(declined->product->find("pf_wire_bf16")->value == "0");
+            CHECK(declined->product->find("pf_wire_bf16")->status == Status::builtin);
+            CHECK(rd::print(*declined).find("effective prefill-wire=fp32 (route-declined)") != std::string::npos);
+            // The tier asked for the wire and this route does not run it: a recorded decline with the route as reason.
+            bool recorded = false;
+            for (const auto& row : declined->product->declines())
+                recorded |= row.lever == "pf_wire_bf16" && row.requested == "1" && row.effective == "0" &&
+                    row.reason.find("sequence-parallel gemv prefill") != std::string::npos;
+            CHECK(recorded);
+            exported.clear();
+            rd::apply_env(*declined, [&](const char* key, const char* value) { exported[key] = value; });
+            CHECK(!exported.contains("STRIX_GLM_PF_WIRE_BF16"));
+        }
+        // The app names the architecture it bound. The measured one selects the wire; another device has no startup
+        // receipt, so the resolver leaves the cell unmeasured (FP32) and reports it. An explicit 1 stays possible.
+        auto bound = rd::scan({"--profile", tier, "--prefill", "gemv"});
+        bound.startup_device = "gfx1151";
+        CHECK(rd::resolve(bound, lookup(Env{})).wire_bf16_profile);
+        bound.startup_device = "gfx1150";
+        const auto other = rd::resolve(bound, lookup(Env{}));
+        CHECK(!other.wire_bf16_on && !other.wire_bf16_profile && other.product->find("pf_wire_bf16")->value == "0");
+        CHECK(other.product->find("pf_wire_bf16")->status == Status::pending);
+        CHECK(rd::print(other).find("effective prefill-wire=fp32 (default)") != std::string::npos);
+        exported.clear();
+        rd::apply_env(other, [&](const char* key, const char* value) { exported[key] = value; });
+        CHECK(!exported.contains("STRIX_GLM_PF_WIRE_BF16"));
+        CHECK(rd::resolve(bound, lookup(wire)).wire_bf16_on);
+        // Declined or switched off, the additive row leaves the pair fingerprint of the FP32 route.
+        CHECK(reference.product->fingerprint() !=
+              rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}), lookup(Env{})).product->fingerprint());
+        CHECK(legacy.product->fingerprint() == incumbent.product->fingerprint());
+    }
+    // EXACT (and quality, an EXACT base) never selects it: the FP32 messages and the EXACT fingerprint are unchanged.
+    for (const char* tier : {"exact", "quality"}) {
+        const auto exact = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}), lookup(Env{}));
+        const auto exact_off = rd::resolve(rd::scan({"--profile", tier, "--prefill", "gemv"}), lookup(off));
+        CHECK(!exact.wire_bf16_on && exact.product && exact.product->find("pf_wire_bf16")->value == "0");
+        CHECK(exact.product->find("pf_wire_bf16")->status == Status::builtin);
+        CHECK(exact.product->fingerprint() == exact_off.product->fingerprint());
+        CHECK(rd::print(exact).find("effective prefill-wire=fp32 (default)") != std::string::npos);
+    }
+    const auto plain = rd::resolve(rd::scan({"--prefill", "gemv"}), lookup(Env{}));
+    CHECK(!plain.wire_bf16_on && !plain.product);
+}
+
 int main() {
+    test_prefill_wire_admission();
     test_weight_only_requests();
     test_kv_shard_draft();
     test_kv_shard_speed_contract();

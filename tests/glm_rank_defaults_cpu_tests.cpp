@@ -486,6 +486,26 @@ void test_mtp_default() {
         CHECK(band("turbo", prompt(31258)));
         CHECK(!band("turbo", prompt(32768)));
         CHECK(!band("turbo", prompt(16384)));
+        // The BF16 wire is the FAST / TURBO default of this route and enters no recorded pf_wmma key: the literal TURBO
+        // key and the FAST bands above decide with it on. They also decide with it switched off, with an explicit 1,
+        // and after startup exported the tier's own switch (apply_env), which each prompt must not read as explicit.
+        for (const char* wire : {"0", "1"}) {
+            CHECK(band("turbo", prompt(31258), {}, {{"STRIX_GLM_PF_WIRE_BF16", wire}}));
+            CHECK(band("turbo", prompt(8192), {}, {{"STRIX_GLM_PF_WIRE_BF16", wire}}));
+            CHECK(band("fast", prompt(1024), {}, {{"STRIX_GLM_PF_WIRE_BF16", wire}}));
+            CHECK(band("fast", prompt(8192), {}, {{"STRIX_GLM_PF_WIRE_BF16", wire}}));
+            CHECK(!band("fast", prompt(8193), {}, {{"STRIX_GLM_PF_WIRE_BF16", wire}}));
+        }
+        for (const char* tier : {"fast", "turbo"}) {
+            const auto request = rd::scan(cat(cat(kDeploy, kDecodeWork), {"--profile", tier}));
+            const auto startup = rd::resolve(request, getter(Env{}), facts);
+            CHECK(startup.wire_bf16_on && startup.wire_bf16_profile);
+            const Env exported{{"STRIX_GLM_PF_WIRE_BF16", "1"}};
+            const rd::PrefillWork inside{true, 8192, 36864, rd::kTurboPrefillRows, 1, rd::kTurboPrefillGenerated, true};
+            const rd::PrefillWork point{true, 31258, 36864, rd::kTurboPrefillRows, 1, rd::kTurboPrefillGenerated, true};
+            CHECK(rd::select_prefill_wmma(request, startup, getter(exported), inside));
+            CHECK(rd::select_prefill_wmma(request, startup, getter(exported), point) == (std::string_view(tier) == "turbo"));
+        }
         Work w = prompt(8192);
         w.pair = false;  // the pair vote folds device, link and layout: any mismatch declines
         CHECK(!band("fast", w));

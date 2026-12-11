@@ -13,8 +13,8 @@ en sí: [dos nodos por USB4](../../pair.es.md).
 <a id="glm-pair"></a>
 
 En el par HIP, EXACT usa R1b para decode, R1 para prefill y MTP en la ruta greedy
-admisible. FAST, el perfil del modelo por defecto, habilita el prefill WMMA en
-prompts frescos admisibles de 1.024 a 8.192 tokens. TURBO hereda FAST y añade la
+admisible. FAST, el perfil del modelo por defecto, habilita el cable BF16 del prefill
+en el par de dos ranks y el prefill WMMA en prompts frescos admisibles de 1.024 a 8.192 tokens. TURBO hereda FAST y añade la
 ejecución CLI medida a 31.258 tokens. De 8.193 a 131.072 tokens la banda está declarada
 como provisional, sin cualificar: solo `--allow-pending` (FAST o TURBO) ejecuta ahí el
 conjunto WMMA, marcado como no cualificado y con cualquier `--capacity` que contenga el
@@ -119,6 +119,17 @@ DSA con KV repartido, `--mtp 0`, el prefill de referencia, el drafter de decode 
 la pasada completa. Un valor no finito que solo verían las etapas omitidas ya no levanta el flag del drafter (ningún
 valor consumido depende de él). El recibo de ruta registra `glm.pf_mtp_trim` con el valor efectivo y su motivo, y el
 hello del par lo empareja. Diseño y contrato host: [glm_mtp_trim.hpp](../../../src/glm/engine/glm_mtp_trim.hpp).
+
+Cable BF16 del prefill (activo por defecto en FAST y TURBO, clase FAST; `STRIX_GLM_PF_WIRE_BF16=0` en ambos ranks
+restaura FP32, igual que `--profile exact` y `--baseline`): el all-gather y el reduce-scatter por capa del prefill
+secuencia-paralelo viajan como imágenes BF16, la mitad de los bytes FP32, y cada suma de fila es
+`rne(rank 0) + rne(rank 1)` en ambos ranks. Los gathers del hidden final (cabeza LM, caché MTP del prompt, semilla del
+drafter) siguen en FP32. La puerta FAST v2 en el par pasa con los límites absolutos (10 ventanas reservadas, 2.295
+filas puntuadas, repetición de rutas y ejecución libre: KL agregada 0,00421, top-1 0,9795, dNLL -0,00166 con se
+0,00215; las dos clases de longitud de prompt pasan). FAST, par, prompt de 32.5K tokens, cable activo frente a
+inactivo: prefill 1,44 s más corto, 935,9 tok/s con el pack EXL3. Con un solo rank, el prefill de referencia,
+`STRIX_GLM_PF_SEQPAR=0` o el KV repartido se mantiene FP32. La configuración efectiva imprime `prefill-wire` y el voto
+de identidad del par lo incluye. Diseño y cualificación: [glm-wire-bf16.md](../../engine/prefill/glm-wire-bf16.md).
 
 <a id="glm-image"></a>
 

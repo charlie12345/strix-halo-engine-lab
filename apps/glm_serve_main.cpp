@@ -1430,7 +1430,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         // max-rows runs the CLI's load-time admission (rd::admit_auto_rows) and a row merge between the two ranks.
         // No tier word: the model preset (FAST), the same rule as strix-glm5-rank (--baseline keeps the old path).
         rank_args = rd::with_model_preset(std::move(rank_args), rd::process_env());
-        const auto request = rd::scan(rd::serve_request_args(rank_args, serve_mtp));
+        const auto request = rd::with_bound_device(rd::scan(rd::serve_request_args(rank_args, serve_mtp)));
         auto eff = rd::resolve(request, rd::process_env(), rd::probe_model_mtp(argv[1]));
         const auto tier = eff.product ? eff.product->profile : strix::profile::Name::standard;
         kvp::emit_receipt(kvp::resolve(tier, kv_request, rd::kKvCaps));

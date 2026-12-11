@@ -503,8 +503,11 @@ int main() {
     check_bundle("deepseek41-pair", strix::deepseek41::pair_defaults::profile_table, strix::ds41::fast_profile::kBundle,
                  strix::deepseek41::pair_defaults::ladder_rows);
     check_table("glm-pair", strix::glm::rank_defaults::product_profile_table, false,
-                strix::glm::rank_defaults::product_ladder_rows,
-                {p::Phase::prefill, 8192, 1, strix::glm::rank_defaults::kTurboPrefillDevice, p::kBandProbeExecution});
+                strix::glm::rank_defaults::product_ladder,
+                {.phase = p::Phase::prefill, .context = 8192, .lanes = 1,
+                 .device = strix::glm::rank_defaults::kTurboPrefillDevice, .execution = p::kBandProbeExecution,
+                 .backend = strix::glm::rank_defaults::kWireStartupBackend,
+                 .startup_device = strix::glm::rank_defaults::kWireStartupDevice});
     check_table("deepseek41-rtx", strix::ds41::rtx::profile::shared_rows());
     minimax_bundle();
     check_table("minimax-pair", strix::minimax::defaults::profile_table, false, strix::minimax::defaults::ladder_rows);

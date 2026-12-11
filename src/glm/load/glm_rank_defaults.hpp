@@ -192,6 +192,10 @@ struct Request {
     unsigned idcheck = 0;
     std::string xch = "comm";
     bool baseline_flag = false, print = false, no_mtp = false;  // no_mtp: shared speculation opt-out
+    // Architecture of the device this process bound ("gfx1151"), named by the app from the device binding: the startup
+    // scope of the pair rows (pf_wire_bf16). Empty (no device bound: inspection, host checks): the adapter resolves
+    // for the measured pair device.
+    std::string startup_device{};
 };
 
 inline Request scan(std::vector<std::string> args) {
@@ -317,6 +321,12 @@ inline constexpr std::string_view kHcWmmaIdentity = "glm-pf-hc-proj-f16-v1";
 struct Effective {
     std::optional<strix::profile::Resolution> product;
     bool baseline = false;
+    // BF16 prefill wire (glm-pf-wire-bf16-v1): the FAST / TURBO default of the pair, or an explicit
+    // STRIX_GLM_PF_WIRE_BF16=1 on the same route. wire_bf16_profile: the tier selected it (apply_env then exports
+    // the switch for the exchange). wire_bf16_source is the
+    // receipt source of the effective value: default, profile, explicit, baseline or route-declined.
+    bool wire_bf16_on = false, wire_bf16_profile = false;
+    std::string wire_bf16_source = "default";
     std::uint32_t world = 2;
     bool kv_shard = false, kv_shard_auto = false;
     Value identity, prefill_requested, mtp, mtp_spec, spec, decode_xch, max_rows;
@@ -475,6 +485,11 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
         return std::nullopt;
     auto inputs = r.product;
     inputs.env = profile_env;
+    // Startup scope of the pair rows (pf_wire_bf16): this adapter runs on HIP; the device is the one the app bound
+    // (Request::startup_device), and a two-rank run is the pair the row was measured on.
+    if (inputs.backend.empty()) inputs.backend = std::string(kWireStartupBackend);
+    if (inputs.startup_device.empty() && r.world == 2)
+        inputs.startup_device = r.startup_device.empty() ? std::string(kWireStartupDevice) : r.startup_device;
     const auto settings = prefill_settings(work.link, work.routed_scratch);
     const auto workload = prefill_workload(work);
     // Historical band receipts bind a compatibility key for this execution. Only supply that key for the measured
@@ -487,7 +502,22 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
     inputs.regime = {p::Phase::prefill, work.prompt, work.lanes,
                      execution.empty() && promotion.empty() ? std::string_view{} : kTurboPrefillDevice, execution};
     inputs.regime.promotion_execution = promotion;
-    auto product = p::resolve(product_profile_engine, inputs);
+    // The BF16 wire (pf_wire_bf16) is additive and startup-scoped: its own row decides it once per process, on the
+    // backend and device, with no execution key. The request-band receipts of the other rows (pf_wmma: the FAST bands,
+    // the recorded TURBO execution, sealed promotions) were captured without it and are keyed as recorded: those cells
+    // resolve with the wire at its builtin, which ladder keys omit, and the wire's own cell is resolved beside them.
+    // The switch the tier exports at startup (apply_env) therefore never enters a key either.
+    constexpr std::string_view kWireRow = "pf_wire_bf16";
+    auto keyed = inputs;
+    keyed.env = [&profile_env](const char* key) -> const char* {
+        return std::string_view(key) == "STRIX_GLM_PF_WIRE_BF16" ? "0" : profile_env(key);
+    };
+    auto product = p::resolve(product_profile_engine, keyed);
+    {
+        const auto wire = p::resolve(product_profile_engine, inputs);
+        for (auto& entry : product.entries)
+            if (entry.lever->name == kWireRow) entry = *wire.find(kWireRow);
+    }
     // Baseline vetoes profile additions; explicit environment values still win.
     if (baseline) for (auto& entry : product.entries) {
         if (strix::profile::applied(entry.status) ||
@@ -759,6 +789,49 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     e.world = r.world;
     resolve_sampled_mtp(e, env);
     if (select_prefill_wmma(r, e, env, work)) e.product = resolve_product(r, env, e.baseline, work);
+    // BF16 prefill wire (docs/engine/prefill/glm-wire-bf16.md). FAST and TURBO select it through the startup row of the
+    // ladder (resolve_product names the backend and the pair device). Its route is the unsharded TP2 sequence-parallel
+    // gemv prefill: elsewhere the tier default declines to the FP32 messages, and an explicit 1 is refused. EXACT, 0
+    // and --baseline keep FP32.
+    const bool wire_route = !e.baseline && r.world == 2 && !e.kv_shard && e.prefill == "gemv" &&
+        !env_is(env, "STRIX_GLM_PF_SEQPAR", "0");
+    if (const char* raw = env("STRIX_GLM_PF_WIRE_BF16"); raw != nullptr && *raw != '\0') {
+        const std::string_view value(raw);
+        if (value != "0" && value != "1") throw std::invalid_argument("STRIX_GLM_PF_WIRE_BF16 must be 0 or 1");
+        e.wire_bf16_source = "explicit";
+        if (value == "1") {
+            if (!wire_route)
+                throw std::invalid_argument(
+                    "STRIX_GLM_PF_WIRE_BF16=1 requires unsharded TP2 sequence-parallel gemv prefill and baseline off");
+            if (!e.product || (e.product->profile != strix::profile::Name::fast && e.product->profile != strix::profile::Name::turbo))
+                throw std::invalid_argument("STRIX_GLM_PF_WIRE_BF16=1 changes bits: requires --profile fast or turbo");
+            e.wire_bf16_on = true;
+        }
+    } else if (e.baseline) {
+        e.wire_bf16_source = "baseline";
+    } else if (e.product) {
+        for (auto& entry : e.product->entries) {
+            using strix::profile::Status;
+            if (entry.lever->name != "pf_wire_bf16") continue;
+            const bool selected = strix::profile::applied(entry.status) && entry.value == "1";
+            if (selected && wire_route && !e.kv_shard_auto) {
+                e.wire_bf16_on = e.wire_bf16_profile = true;
+                e.wire_bf16_source = "profile";
+                continue;
+            }
+            // Off this route the tier's cell declines to the builtin with the route as its reason (a recorded decline),
+            // whether the startup row selected it or left it unmeasured (one rank). On the route, a device the row
+            // does not name keeps the resolver's own unmeasured decline.
+            if (!selected && (entry.status != Status::pending || wire_route)) continue;
+            entry.value = std::string(entry.lever->builtin);
+            entry.status = Status::builtin;
+            entry.target.clear();
+            entry.reason = "route: the BF16 wire needs the unsharded TP2 sequence-parallel gemv prefill";
+            entry.ladder.clear();
+            entry.ladder_lowered = false;
+            e.wire_bf16_source = "route-declined";
+        }
+    }
     return e;
 }
 
@@ -876,6 +949,7 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
     if (e.kv_shard_auto) s += "effective kv-shard-policy=auto (pending calibrated load + unified prefill admission and rank vote)\n";
     if (e.kv_shard) s += std::string("effective kv-shard=") + kvshard::numerical_identity + " (draft; owned pools; bounded temporary prefill)\n";
     if (prefill_iu4(e, process_env())) s += "effective prefill-iu4=glm-pf-iu4-g64-gate-up-l44-v1 (explicit)\n";
+    line("prefill-wire", {e.wire_bf16_on ? "glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32)" : "fp32", e.wire_bf16_source});
     if (e.prefill_hc_wmma) line("prefill-hc-proj", {std::string(kHcWmmaIdentity), "explicit"});
     if (e.prefill_hc_bank)
         line("prefill-hc-bank", {std::string(strix::hc::coeff_bank::kResidencyIdentity) + " (resident fp16 fn; same bits)", "explicit"});

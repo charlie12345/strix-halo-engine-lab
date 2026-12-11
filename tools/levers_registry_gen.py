@@ -40,6 +40,8 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 
 # Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
 SITE_TIERS = {
+    # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.
+    "STRIX_GLM_PF_WIRE_BF16": "fast",
     # docs/engine/serving/serving.md: native EXACT R1 scratch is reused after completion.
     "STRIX_MTP_SERIAL_SCRATCH_POOL": "exact",
     # docs/measured-gains.md (Nemotron: paired multiply-add issue in the exact rows tiles): issue schedule only, the

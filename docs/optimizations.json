@@ -3193,6 +3193,18 @@
   },
   {
     "engine": "glm",
+    "name": "BF16 prefill wire for the sequence-parallel exchanges (glm-pf-wire-bf16-v1)",
+    "flag_or_env": "STRIX_GLM_PF_WIRE_BF16",
+    "default": "on under --profile fast / turbo on the two-rank HIP pair (gfx1151); off under --profile exact and --baseline",
+    "exact": "FAST identity (BF16 rounding of the layer exchanges). FAST gate v2 PASS on two gfx1151 ranks, absolute bars, no null floor: 10 held-out windows, 2,295 scored rows, MoE route replay and free-running; pooled KL 0.00421, top-1 0.9795, dNLL -0.00166 (se 0.00215); class prompt <= 4K (1,275 rows) PASS; class prompt <= 16K (1,020 rows) KL 0.00379, top-1 0.9814, dNLL +0.00093, PASS. OFF and EXACT keep the FP32 messages.",
+    "gain": "FAST, pair, 32.5K-token prompt, wire on vs off: EXL3 prefill -1.44 s, 935.9 tok/s (x1.04); stored fast_i4 pack 952.5 tok/s; MTP acceptance 97 % at depth 1, 88 % at depth 2",
+    "preconditions": "Two ranks, unsharded sequence-parallel gemv prefill; the same value on both ranks (the wire plan refuses an FP32 peer). One rank, the reference prefill, STRIX_GLM_PF_SEQPAR=0 and the KV shard decline to FP32.",
+    "off_switch": "STRIX_GLM_PF_WIRE_BF16=0, --profile exact, or --baseline",
+    "doc_anchor": "docs/optimizations.md#glm-pf-wire-bf16",
+    "record_exclusion": "Local pair A/B at 32.5K; no best-on-record row covers this workload yet."
+  },
+  {
+    "engine": "glm",
     "name": "FAST WMMA prefill bundle (glm-pf-wmma-x)",
     "flag_or_env": "STRIX_GLM_PF_WMMA",
     "default": "on under --profile fast / turbo for pair prompts of 1,024..8,192 tokens in the measured execution (band receipt); TURBO also at 31,258 tokens; off otherwise",

@@ -41,9 +41,17 @@ inline constexpr std::array<strix::profile::Lever, 12> product_profile_table{{
     {"idx_scores", "STRIX_IDX_WMMA", "", {"", "", "", "f16"}, "exact", strix::profile::Kind::bit_changing,
      {true, false, true, false}, {true, false, true, true}, "", "0", "glm-idx-wmma: gate and ladder evidence on sparse prompts pending", false, {}, true, {}, {{{"exact", "glm-idx-wmma-exact-v1"}, {"0", "glm-idx-valu-v1"}, {"f16", "glm-idx-wmma-f16-v1"},
        {"bf16", "glm-idx-wmma-bf16-v1"}, {"1", "glm-idx-wmma-bf16-v1"}, {"bf16x2", "glm-idx-wmma-bf16x2-v1"}}}},
-    {"kda_state16", "STRIX_GLM_PF_KDA_STATE16", "", {"", "", "", "1"}, "0", strix::profile::Kind::bit_changing,
-     {true, false, true, false}, {false, false, false, false}, "", "0",
-     "pending: KDA recurrent state in 16-bit (not covered by STRIX_GLM_PF_WMMA)", false, {}, false, {}, {{{"0", "v1"}, {"1", "v1"}}}},
+    // BF16 AG/RS wire of the TP2 sequence-parallel prefill (final hidden gathers FP32). FAST and TURBO default where a
+    // startup row (kWireStartupLadder) covers the backend and device (the wire ABI is fixed when the exchange is built, so the row is
+    // startup-scoped, not a prompt band); EXACT refuses it and keeps the FP32 messages. Additive: at its builtin it is
+    // left out of the pair fingerprint and of ladder keys, and a recorded pf_wmma key spells the later levers at their
+    // incumbent (no timing row: the builtin here), so every EXACT fingerprint and recorded key is unchanged. The former
+    // kda_state16 row (never executed) is retired at its off value (profile::kRetiredExecutionEntries).
+    {"pf_wire_bf16", "STRIX_GLM_PF_WIRE_BF16", "", {"", "1", "", "1"}, "0", strix::profile::Kind::bit_changing,
+     {true, true, true, true}, {true, true, true, true}, "", "0",
+     "docs/engine/prefill/glm-wire-bf16.md: FAST gate v2 PASS with route replay and free-running (10 held-out windows, "
+     "2,295 rows, pooled KL 0.00421, no null floor); FAST and TURBO on the TP2 pair (startup row); OFF keeps FP32",
+     false, {}, true, {}, {{{"0", "v1"}, {"1", "glm-pf-wire-bf16-v1"}}}, false, {}, true},
     // Decode only (rows <= 8, main layers; the MTP layer keeps the trellis image): the attention projections (KDA qkv / o, DSA
     // q_a / kv_a / wq_b / q_b / o) read this rank's slices of a Strix pack SP4 image through the shared small-M SP4 launch,
     // transcoded from the EXL3 K6 tensors by strix-lowbit-calib-pack (a pack file next to the model, pinned identity; absent
@@ -115,7 +123,22 @@ inline constexpr std::string_view kFastGatePfWmma2k =
     "FAST gate v2 PASS, pair, 1K-2K with MoE route replay (glm_fast gate-fast2.json procedure): 8 held-out windows "
     "(6 of 2,048 and 2 of 1,024 tokens, prose / JSON / two 32K-document slices), 2,040 rows, pooled KL 0.00001 "
     "(null 0.00001), top-1 0.9995, dNLL -0.00038 (se 0.00016), free route-flip ratio 1.07; every window passes.";
-inline constexpr strix::profile::FastGate fast_gates[] = {{"pf_wmma", "1", kFastGatePfWmma}};
+// BF16 prefill wire (pf_wire_bf16): the official gate on the pair, absolute bars, both content classes final.
+inline constexpr std::string_view kFastGatePfWireBf16 =
+    "FAST gate v2 PASS (gate_v2.py qual, absolute bars, no null floor), pair of gfx1151, 10 held-out windows w0..w9, "
+    "2,295 scored rows, 256 head rows, MoE route replay and free-running both PASS. Pooled KL 0.00421, top-1 0.9795, "
+    "dNLL -0.00166 (se 0.00215). Class prompt<=4K 1,275 rows PASS; class prompt<=16K 1,020 rows KL 0.00379, top-1 "
+    "0.9814, dNLL +0.00093, PASS.";
+inline constexpr strix::profile::FastGate fast_gates[] = {{"pf_wmma", "1", kFastGatePfWmma},
+                                                          {"pf_wire_bf16", "1", kFastGatePfWireBf16}};
+// The startup scope of pf_wire_bf16: the HIP backend on the architecture of the measured pair.
+inline constexpr std::string_view kWireStartupBackend = "hip", kWireStartupDevice = "gfx1151";
+// Pair timing of the wire: one 32.5K prompt per pack, the wire on against the same route with it off (prompt MTP trim
+// on in both arms). The ratio is the EXL3 one: 1.44 s of the 34.7 s the 32.5K prompt takes at 935.9 tok/s.
+inline constexpr std::string_view kWireBf16Receipt =
+    "GLM pair 32.5K prefill, STRIX_GLM_PF_WIRE_BF16 1 vs 0: EXL3 -1.44 s, 935.9 tok/s (x1.04); fast_i4 952.5 tok/s, "
+    "MTP acceptance d1 97 % / d2 88 %; gate v2 FAST PASS replay + free (10 windows, 2,295 rows), "
+    "docs/engine/prefill/glm-wire-bf16.md";
 
 // Kernel admission has no 8K prompt, single-lane or capacity ceiling: longer prompts run in admitted chunks. The rows
 // below describe qualification, not kernel limits. Unmeasured lengths/lane counts run the bundle only by an explicit
@@ -159,6 +182,23 @@ inline constexpr strix::profile::LadderRow product_ladder_rows[] = {
     // Sealed GLM long-band rows are bound here by promotion ID.
 };
 #undef STRIX_GLM_TURBO_ARM
+// Startup-scope rows (LadderRow::startup_backends), beside the request-band rows above: the wire ABI of pf_wire_bf16
+// is chosen once per process, so its row decides on the backend and startup device and never on a request. It holds
+// no prompt band and no execution key. TURBO nests the FAST cell (its column spells the same value), so the FAST row
+// is the one receipt of both tiers; the FAST gate bars are inside the TURBO bars.
+inline constexpr std::array<strix::profile::LadderRow, 1> kWireStartupLadder{{
+    {.lever = "pf_wire_bf16", .value = "1", .tier = strix::profile::Name::fast, .phase = strix::profile::Phase::prefill,
+     .device = kWireStartupDevice, .speedup = 1.04, .noise = 0.01, .receipt = kWireBf16Receipt,
+     .identity = "glm-pf-wire-bf16-v1", .startup_backends = kWireStartupBackend},
+}};
+// The engine's ladder: the request-band rows, then the startup row.
+inline constexpr auto product_ladder = [] {
+    std::array<strix::profile::LadderRow, std::size(product_ladder_rows) + kWireStartupLadder.size()> ladder{};
+    std::size_t at = 0;
+    for (const auto& row : product_ladder_rows) ladder[at++] = row;
+    for (const auto& row : kWireStartupLadder) ladder[at++] = row;
+    return ladder;
+}();
 // Serve shares the measured unscoped timing bands with the CLI. Above their edge it uses the scoped promotion key
 // exclusively; the legacy TURBO literal cannot qualify a served request.
 inline constexpr std::uint64_t kPrefillBandMaxPrompt = strix::profile::band_max_context(
@@ -181,20 +221,22 @@ inline constexpr std::uint64_t kLongPrefillMinPrompt = kPrefillBandMaxPrompt + 1
 [[nodiscard]] constexpr bool long_prefill_band(std::uint64_t prompt) noexcept {
     return prompt >= kLongPrefillMinPrompt && prompt <= kLongPrefillMaxPrompt;
 }
-// Besides pf_wmma the FAST column proposes decode work only (decode_sp4), and the benchmark arm opens FAST cells only,
-// so the prefill composition that --allow-pending runs in the long band is the gated bundle. A prefill proposal added
-// to the FAST column is gated with the band or kept out of it.
+// Besides pf_wmma the FAST column proposes decode work (decode_sp4) and the BF16 wire (pf_wire_bf16: its own gate v2
+// receipt and startup row, so it is never a benchmark-only cell), and the benchmark arm opens FAST cells only, so the
+// prefill arithmetic that --allow-pending opens in the long band is the gated bundle. A prefill proposal added to the
+// FAST column is gated with the band or kept out of it.
 [[nodiscard]] constexpr bool fast_column_prefill_is_bundle() noexcept {
     constexpr auto fast = static_cast<std::size_t>(strix::profile::Name::fast);
     for (const auto& lever : product_profile_table)
-        if (lever.name != "pf_wmma" && lever.name != "decode_sp4" && !lever.value[fast].empty() &&
+        if (lever.name != "pf_wmma" && lever.name != "decode_sp4" && lever.name != "pf_wire_bf16" &&
+            !lever.value[fast].empty() &&
             lever.value[fast] != lever.builtin)
             return false;
     return true;
 }
 static_assert(fast_column_prefill_is_bundle(), "a FAST-column prefill proposal changes the long band's composition");
 inline const strix::profile::Engine product_profile_engine{"glm-pair", "", product_profile_table, false, "glm-turbo-v1",
-                                                           {}, {}, product_ladder_rows};
+                                                           {}, {}, product_ladder};
 
 // The IU4 contract of stored_i4 (strix/lowprec/iu4_route.hpp). The routed K4 experts are 4.00 bpw, so the W4A16 decode
 // image reads 1.06x their bytes: no TURBO/FAST column may select fast_i4 before a decode timing receipt shows the

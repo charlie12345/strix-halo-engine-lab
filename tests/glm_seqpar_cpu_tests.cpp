@@ -1,5 +1,6 @@
 #include "glm/xfer/glm_seqpar.hpp"
 #include "xport/wire.hpp"
+#include "xport/exchange_format.hpp"
 #include "strix/session/prefill_session.hpp"
 #include <array>
 #include <bit>
@@ -316,7 +317,52 @@ static void group_pieces_match_solo() {
     rejects([&] { (void)group_pieces(over, 1024, true); });
 }
 
+// BF16 wire oracle (STRIX_GLM_PF_WIRE_BF16=1). RS: the owner rounds its own term in place (xport round_exchange) and
+// widens the peer's packed term; the row sum is rne(rank 0) + rne(rank 1) whichever rank owns the row, so it equals
+// the packed join of both images. An unrounded local term (the FP32 owner) must differ somewhere.
+void bf16_wire_roundtrip() {
+    using namespace strix::xport;
+    const std::array<float, 8> a{1.00390625F, 1.01171875F, -0.0F, 0.0F, -2.01F, 1e-30F, 1000.5F, -1.00390625F};
+    const std::array<float, 8> b{0.003F, -0.004F, -0.0F, 0.0F, 1.0F, -1e-31F, 0.25F, 0.007F};
+    std::array<std::byte, 16> wa{}, wb{};
+    std::array<float, 8> joined{};
+    require(pack_exchange(ExchangeFormat::bf16, a, wa));
+    require(pack_exchange(ExchangeFormat::bf16, b, wb));
+    exchange_peer_sum(ExchangeFormat::bf16, wa, wb, joined);
+    // Owner rank 0 rounds a locally and widens b's image; owner rank 1 widens a's image and rounds b locally.
+    auto a_local = a, b_local = b;
+    std::array<float, 8> a_image{}, b_image{};
+    require(round_exchange(ExchangeFormat::bf16, a_local) && round_exchange(ExchangeFormat::bf16, b_local));
+    widen_exchange(ExchangeFormat::bf16, wa, a_image);
+    widen_exchange(ExchangeFormat::bf16, wb, b_image);
+    require(std::bit_cast<std::uint32_t>(a_local[2]) == 0x80000000U && a_local[0] == 1.0F && a_local[1] == 1.015625F);
+    bool negative_control = false;
+    for (unsigned i = 0; i < a.size(); ++i) {
+        volatile float owner0 = a_local[i], peer0 = b_image[i], owner1 = b_local[i], peer1 = a_image[i];
+        const float sum0 = owner0 + peer0;  // rank 0 owns the row: own term first
+        const float sum1 = peer1 + owner1;  // rank 1 owns the row: rank 0's term first
+        require(std::bit_cast<std::uint32_t>(sum0) == std::bit_cast<std::uint32_t>(joined[i]));
+        require(std::bit_cast<std::uint32_t>(sum1) == std::bit_cast<std::uint32_t>(joined[i]));
+        volatile float raw = a[i];
+        const float unrounded = raw + peer0;
+        negative_control |= std::bit_cast<std::uint32_t>(unrounded) != std::bit_cast<std::uint32_t>(joined[i]);
+    }
+    require(negative_control);
+    for (unsigned rows : {4U, 8192U, 65536U}) {
+        const auto cap = GlmSchedule::row_bytes(rows / 2);
+        require(seqpar_workspace_bytes(rows, 4, cap, true) - seqpar_workspace_bytes(rows, 4, cap, false) ==
+                GlmSchedule::row_bytes(rows) * 3 / 2);
+        for (unsigned lane = 0; lane < 2; ++lane) {
+            const auto tile = seqpar_tile(rows, 2, lane);
+            // Each AG / RS payload is half its FP32 bytes; the peer and owner halves have equal size.
+            require(seqpar_owner(tile, 0).bytes(4096 * sizeof(std::uint16_t)) * 2 == seqpar_owner(tile, 0).bytes());
+            require(seqpar_owner(tile, 0).count == seqpar_owner(tile, 1).count);
+        }
+    }
+}
+
 int main() {
+    bf16_wire_roundtrip();
     even_pieces();
     group_pieces_match_solo();
     static_assert(seqpar_compute_streams() == 2);

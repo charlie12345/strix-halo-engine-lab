@@ -248,13 +248,13 @@ HipRowsOut HipEngine::Impl::run_tp(const std::uint32_t* tokens, unsigned n, Logi
     if (want != LogitRows::none) {
         const unsigned first = want == LogitRows::last ? n - 1U : 0U, m = want == LogitRows::last ? 1U : n;
         rmsnorm(x + std::size_t(first) * H, onorm, H, cfg.rms_eps, xn, m, stream);
-        if (!tp.head_split) {  // the one-rank head on every rank
+        if (!tp.head_split) {
             linear(head, xn, logits, m, stream, wide, iu4);
             STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(logits, V, d_arg, pick.dev));
             out.logits = logits;
         } else {
             tp_cols(head, xn, tp.hd0, tp.hdn, slot, tp.hdn, m);
-            if (tp.full_logits) {  // gate fixtures: the whole rows, then the one-rank argmax
+            if (tp.full_logits) {
                 tp_join(tp.head, m, logits);
                 STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(logits, V, d_arg, pick.dev));
                 out.logits = logits;

@@ -48,6 +48,7 @@
 #include "../../core/recurrent_slot_store_hip.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
 #include "../../core/layer_set.hpp"
+#include "../../core/hip_screened_head.hpp"
 
 #define HK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) throw std::runtime_error(std::string(#x) + ": " + hipGetErrorString(e_)); } while (0)
 
@@ -167,6 +168,20 @@ struct HipEngine::Impl {
         PickStatus& operator=(const PickStatus&) = delete;
         ~PickStatus() { if (host) (void)hipHostFree(host); }
     } pick;
+    std::optional<core::hip_screened_head::ResidentScreen> screen;
+    struct ScreenReply {
+        HipGreedyRowsReply *host = nullptr, *dev = nullptr;
+        void init() {
+            HK(hipHostMalloc(reinterpret_cast<void**>(&host), sizeof(HipGreedyRowsReply),
+                             hipHostMallocMapped | hipHostMallocCoherent));
+            *host = {};
+            HK(hipHostGetDevicePointer(reinterpret_cast<void**>(&dev), host, 0));
+        }
+        ScreenReply() = default;
+        ScreenReply(const ScreenReply&) = delete;
+        ScreenReply& operator=(const ScreenReply&) = delete;
+        ~ScreenReply() { if (host) (void)hipHostFree(host); }
+    } screen_reply;
     unsigned committed = 0, pending = 0;
     bool decode_failed = false;
     struct SlotAllocation {

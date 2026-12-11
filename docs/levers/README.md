@@ -365,7 +365,7 @@ Removal candidates, not proven dead.
 | `STRIX_DFLASH_EMBEDDED` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_GRAPH` | text | site | unclassified | `docs/architecture/04-execution-and-graphs.md` |
 | `STRIX_DFLASH_GRAPH_TRACE` | flag | off | diagnostic | `docs/engine/speculative/block-drafter-levers.md` |
-| `STRIX_DFLASH_PASS_CARRY` | flag | off | exact | `docs/engine/speculative/burst-depth-and-block-drafter-contract.md` |
+| `STRIX_DFLASH_PASS_CARRY` | flag | off | exact | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_PINNED_REPLY` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_RAGGED_HEAD` | text | site | profile | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_ROW_WEIGHT_GRAPH` | flag | on | unclassified | **UNDOCUMENTED** |

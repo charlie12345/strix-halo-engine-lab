@@ -84,7 +84,10 @@ struct PostMixDrafterBinding {
     // Optional head image the proposal rows are scored through instead of the stored head, owned by the caller and
     // alive for the drafter's lifetime (strix/spec/dflash/draft_head.hpp).
     DraftHead* head = nullptr;
-    void* stream = nullptr;                // the drafter's device stream (nullptr: the default stream)
+    // The drafter's device stream, owned by the caller and alive for the drafter's lifetime. nullptr: the default
+    // stream, which serves eager passes only (a requested draft graph is declined by name: the runtime records no
+    // graph on the default stream).
+    void* stream = nullptr;
     // Shortlist head policy of the model (STRIX_DFLASH_SHORTLIST_HEAD). Unset: the switch is refused by name.
     shortlist::Geometry shortlist{};
     shortlist::PressureConfig pressure{};

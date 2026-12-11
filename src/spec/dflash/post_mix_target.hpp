@@ -44,6 +44,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <span>
@@ -75,6 +76,7 @@ struct PostMixFacts {
     std::optional<WidthPlannerConfig> width_planner;
     // Draft-pass graph replay of the resident drafter over this target (PostMixTarget::graph_context_rows /
     // graph_identity). False: every pass is eager (the drafter's graph path declines this target by width).
+    // It needs a drafter stream of the binding's own: a state on the default (null) stream declines it by name.
     bool draft_graph = false;
 };
 
@@ -93,6 +95,15 @@ public:
             for (const auto layer : facts_.tap_layers)
                 if (layer + 1U >= facts_.target_layers)
                     throw std::invalid_argument("post-mix taps: block_input taps a layer with no next layer");
+        // The runtime records a graph only on a stream of the caller's own. Asked for on the default stream, the
+        // draft graph is declined here, by name, and every pass stays eager: no recording is tried and refused.
+        if (facts_.draft_graph && stream_ == Stream{}) {
+            facts_.draft_graph = false;
+            std::fprintf(stderr, "strix-dflash-graph/v1 route=draft effective=0 reason=default-stream detail=\"the "
+                                 "draft graph was requested, but the binding gave the drafter no stream of its own "
+                                 "(PostMixDrafterBinding::stream) and the default stream records no graph; every "
+                                 "pass stays eager\"\n");
+        }
         device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
     }
     PostMixState(const PostMixState&) = delete;

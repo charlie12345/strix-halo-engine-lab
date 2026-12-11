@@ -67,7 +67,19 @@ padded to the drafter's block, up to the 16-row tight-row limit. Each dense form
 bits at any call height in that range: the BF16 tight rows and the rot-lut projector's short-row A8 schedule. Shortlist
 passes stay eager. The rot-lut head and projector allocate their short-row input packs when they are built, so a
 captured pass allocates nothing. `STRIX_DFLASH_GRAPH_TRACE=1` prints the capture count, launch count and proposal
-digest. Taps reach the drafter's stream through one event wait per producer stream, with no device-wide
+digest.
+
+The graph is recorded on the drafter's stream, which must be a stream of the binding's own
+(`PostMixDrafterBinding::stream`): the runtime records no graph on the default stream. A binding that leaves the stream
+unset keeps every pass eager and says so once at construction (`strix-dflash-graph/v1 ... reason=default-stream`). A
+recording the runtime declines is not retried for its key and the pass runs eager. The first refusal of a drafter
+prints `strix-dflash-graph/v1 route=... capture=refused cause=... detail="..."` with the recording step that failed
+(`begin-capture`, `work-threw`, `capture-invalidated`, `end-capture`, `graph-inspection`, `instantiate`,
+`input-allocation`) and the runtime's status text or the text of the call that threw.
+`STRIX_DFLASH_GRAPH_TRACE=1` prints every refusal. A pass of eight or more proposals (a carried pass,
+`STRIX_DFLASH_PASS_CARRY=1`) is always eager.
+
+Taps reach the drafter's stream through one event wait per producer stream, with no device-wide
 synchronization, and the failure word is read back only after a new tap. `STRIX_DFLASH_TAP_DEVICE_SYNC=1` restores the
 earlier order for A/B: a device-wide completion before every commit and a readback on every health check. Neither
 order changes a value.

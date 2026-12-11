@@ -3095,11 +3095,28 @@ private:
             }
             prepare_capture_dense();
             const exec::GraphRouteScope route(exec::GraphRoute::draft_lanes);
-            return lane_graphs_.try_launch(stream_, key, input, key.blocks * c_.block, [&](const LaneGraphInputs* device) {
+            const auto refused = lane_graphs_.capture_refusal().count;
+            const bool launched = lane_graphs_.try_launch(stream_, key, input, key.blocks * c_.block,
+                                                          [&](const LaneGraphInputs* device) {
                 forward_lane_blocks(lanes, depth, device->rows);
             });
+            if (!launched)
+                report_capture_refusal("draft_lanes", lane_graphs_.capture_refusal(), refused, key.blocks * c_.block);
+            return launched;
         }
         return false;
+    }
+
+    // A declined recording is not retried for its key and the pass runs eager, so the refusal would be silent: the
+    // first one of a drafter names its cause on stderr, and STRIX_DFLASH_GRAPH_TRACE=1 names every one.
+    void report_capture_refusal(const char* route, const serve::ForwardGraphRefusal& refusal, unsigned before,
+                                unsigned rows) {
+        if (refusal.count == before) return;
+        if (std::exchange(capture_refusal_reported_, true) && !graph_trace_) return;
+        std::fprintf(stderr, "strix-dflash-graph/v1 route=%s effective=0 capture=refused cause=%s detail=\"%s\" "
+                             "stream=%s rows=%u refusals=%u\n",
+                     route, refusal.cause, refusal.detail.c_str(), refusal.null_stream ? "default" : "own", rows,
+                     refusal.count);
     }
 
     [[nodiscard]] bool staged_lane_graph_eligible(std::size_t lanes) const {
@@ -3561,10 +3578,13 @@ private:
                 forward_block(0U, 0U, proposals, fuse_tail, input);
                 enqueue_greedy_path(proposals);
             };
-            const bool launched = solo_graphs(fuse_tail).try_launch(stream_, key, metadata, proposals, capture);
+            auto& graphs = solo_graphs(fuse_tail);
+            const auto refused = graphs.capture_refusal().count;
+            const bool launched = graphs.try_launch(stream_, key, metadata, proposals, capture);
             if (launched) {
                 publish_captured_context(metadata);
             } else {
+                report_capture_refusal("draft", graphs.capture_refusal(), refused, proposals);
                 if (metadata.clear_failure) device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
                 refresh(validated_taps(anchor), {metadata.tap_begin, anchor});
                 forward_block(token, anchor, proposals, fuse_tail);
@@ -4009,6 +4029,7 @@ private:
     bool staged_graph_allocation_failed_ = false;
     bool capture_dense_prepared_ = false;
     const bool graph_trace_ = envcfg::flag("STRIX_DFLASH_GRAPH_TRACE", false, EnvFlagMatch::exact);
+    bool capture_refusal_reported_ = false;
     std::uint64_t proposal_digest_ = speculation_rng_detail::offset;
     std::uint64_t passes_ = 0U;
     std::uint64_t pinned_replies_ = 0U;

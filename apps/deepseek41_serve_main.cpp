@@ -1555,7 +1555,8 @@ bool serve_warm_on() {
 // The device prefill's warm prompt (strix/serve/ready_warm.hpp): the short route's 64 rows (the incumbent, and the rule
 // without a band) or, with the FAST / TURBO whole-prompt band, a dummy prompt through the band route (run_full_prompt:
 // paired D1 admission, its FAST dense / MoE / shared / Engram buffers, flash mirrors, MoE window growth, >= 2048-row
-// tiles). Cover: the MoE window cap's default (STRIX_DS41_PREFILL_MOE_WINDOW_CAP), where the window stops growing.
+// tiles). Cover: 8192 rows, the previous MoE window cap default; above it (up to STRIX_DS41_PREFILL_MOE_WINDOW_CAP,
+// default 16384) the first longer prompt grows the window on demand (allocation fallback keeps the fitting window).
 constexpr std::uint32_t kWarmPrefillRows = 64;
 constexpr std::uint32_t kWarmCoverRows = 8192;
 strix::ds41::TrellisPlanStats plans_at_ready;

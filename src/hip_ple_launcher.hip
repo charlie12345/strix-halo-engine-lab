@@ -3733,8 +3733,12 @@ bool HipPleKnownWindow::stage_serve(std::span<const ExecutionDispatchContext> ro
     return true;
 }
 
-void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
+void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows, std::span<const std::uint32_t> tokens) {
     auto& w = *impl_;
+    if (!tokens.empty() && (w.prefill || tokens.size() != rows.size()))
+        throw std::invalid_argument("known-window PLE token override requires one token per verify row");
+    // The row's actual input token: the resident window's collected drafts, else the context's own.
+    const auto token_of = [&](std::size_t r) { return tokens.empty() ? rows[r].input_token_id : tokens[r]; };
     const auto launch_start = std::chrono::steady_clock::now();
     const bool timing = prefill_ple_timing_enabled() && w.prefill;
     auto mark = std::chrono::steady_clock::now();
@@ -3841,10 +3845,10 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     std::vector<std::size_t> deferred;
     const bool parallel_hash = reclaim && reclaim->rolling() && parallel && !(prefetch && prefetch->active);
     if (parallel_hash) {
-        std::vector<std::uint32_t> tokens;
-        tokens.reserve(rows.size());
-        for (const auto& row : rows) tokens.push_back(row.input_token_id);
-        hash_ple_tokens(contract, tokens, std::span<const std::uint32_t>(previous.data(), context_count),
+        std::vector<std::uint32_t> row_tokens;
+        row_tokens.reserve(rows.size());
+        for (std::size_t r = 0; r < rows.size(); ++r) row_tokens.push_back(token_of(r));
+        hash_ple_tokens(contract, row_tokens, std::span<const std::uint32_t>(previous.data(), context_count),
             std::span<PleHistoryHashResult>(w.hashes.data(), rows.size()));
     }
     bool first_row_consumed = false;
@@ -3852,18 +3856,18 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         auto* destination = staging + r * w.stride;
         PleHistoryHashResult hash;
         if ((parallel || leased_verify) && !(r == 0 && prefetch && prefetch->active)) {
-            hash = parallel_hash ? w.hashes[r] : hash_ple_token(contract, rows[r].input_token_id,
+            hash = parallel_hash ? w.hashes[r] : hash_ple_token(contract, token_of(r),
                 std::span<const std::uint32_t>(previous.data(), context_count));
             if (static_cast<std::uint64_t>(hash.row_count) * contract.row_bytes > w.stride)
                 throw std::overflow_error("PLE lookup exceeds window staging");
             deferred.push_back(r);
         } else if (r == 0 && prefetch && prefetch->active) {
             if (prefetch->lookup_bytes > w.stride) throw std::overflow_error("PLE prefetched lookup exceeds window staging");
-            hash = finish_ple_embedding_lookup_prefetch(rows[0].input_token_id, rows[0].position, backend, *prefetch,
+            hash = finish_ple_embedding_lookup_prefetch(token_of(0), rows[0].position, backend, *prefetch,
                 std::span<std::byte>(destination, static_cast<std::size_t>(prefetch->lookup_bytes)));
             first_row_consumed = true;
         } else {
-            hash = hash_ple_token(contract, rows[r].input_token_id,
+            hash = hash_ple_token(contract, token_of(r),
                 std::span<const std::uint32_t>(previous.data(), context_count));
             const auto bytes = static_cast<std::uint64_t>(hash.row_count) * contract.row_bytes;
             if (bytes > w.stride) throw std::overflow_error("PLE lookup exceeds window staging");

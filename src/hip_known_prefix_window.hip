@@ -1835,7 +1835,8 @@ struct HipKnownPrefixWindow::Impl {
                     static_cast<Impl*>(object)->ple_window->preflight(rows);
                 },
                 [](std::span<const ExecutionDispatchContext> rows,void* object) {
-                    static_cast<Impl*>(object)->ple_window->launch(rows);
+                    auto& self=*static_cast<Impl*>(object);
+                    self.ple_window->launch(rows,self.resident_row_tokens());
                 }});
         }
     }
@@ -2256,6 +2257,30 @@ struct HipKnownPrefixWindow::Impl {
     };
     std::vector<std::unique_ptr<PreparedCapture>> prepared_captures;
     bool executing=false;
+    // The resident window being executed: its device drafts and, once collected, the actual input tokens.
+    const HipMtpResidentDraft* active_resident=nullptr;
+    std::array<std::uint32_t,8> active_resident_tokens{};
+    spec::MtpResidentDraftCollection active_resident_collection;
+    // The resident window's draft proposals, collected once per window (the collector is single-shot). The
+    // host waits for the drafter's readiness first: a mid-window consumer (PLE) runs before the target fence.
+    std::span<const std::uint32_t> resident_proposals() {
+        if(!active_resident) throw std::logic_error("resident proposals outside a resident window");
+        return active_resident_collection.take(active_resident->count,
+            [&] {hip_check(hipEventSynchronize(active_resident->ready),"wait for MTP resident drafts");},
+            [&] {return active_resident->collect();});
+    }
+    // Actual input tokens of the window rows for a host consumer (the PLE n-gram lookup); empty outside a
+    // resident window, where the row contexts carry the actual tokens. A resident window's drafts exist only
+    // on the device when the window is enqueued: the first host consumer waits for them here.
+    std::span<const std::uint32_t> resident_row_tokens() {
+        if(!active_resident) return {};
+        const auto proposals=resident_proposals();
+        const auto rows=static_cast<std::size_t>(window.logical_rows);
+        if(rows<1U || rows>active_resident_tokens.size() || proposals.size()+1U<rows)
+            throw std::logic_error("MTP resident window rows exceed the collected drafts");
+        std::copy_n(proposals.begin(),rows-1U,active_resident_tokens.begin()+1);
+        return std::span<const std::uint32_t>(active_resident_tokens).first(rows);
+    }
     HipMtpWindowGraph resident_graph;
     std::weak_ptr<HipMtpTargetWindowCapture> resident_graph_capture;
     KnownWindowResult resident_graph_receipt;
@@ -3263,10 +3288,18 @@ struct HipKnownPrefixWindow::Impl {
             }
             owned_eager_scope_admitted=true;
             auto execution_scope=scope;
+            struct ActiveResident {
+                Impl& self;
+                ActiveResident(Impl& s,const HipMtpResidentDraft* r):self(s){
+                    self.active_resident=r;self.active_resident_collection.open();}
+                ~ActiveResident(){self.active_resident=nullptr;self.active_resident_collection.open();}
+            } active_resident_scope(*this,resident);
             if(resident) {
                 execution_scope.mtp_device_drafts=resident->tokens;
                 execution_scope.mtp_window_begin=resident->position;
                 execution_scope.mtp_window_rows=block_rows;
+                if(block_rows>active_resident_tokens.size()) throw std::invalid_argument("MTP resident window exceeds eight rows");
+                active_resident_tokens.fill(0U);active_resident_tokens[0]=tokens.front();
                 hip_check(hipStreamWaitEvent(scope.stream,resident->ready,0),"join MTP resident drafts");
             }
             const HipLaunchScope active(execution_scope);
@@ -3300,8 +3333,7 @@ struct HipKnownPrefixWindow::Impl {
                 if(completion_event) hip_check(hipEventRecord(completion_event,scope.stream),"record MTP target completion");
                 complete();
                 if(resident) {
-                    const auto proposals=resident->collect();
-                    if(proposals.size()!=resident->count) throw std::logic_error("MTP resident draft count changed");
+                    const auto proposals=resident_proposals();
                     capture->set_completed_inputs(tokens.front(),proposals.first(block_rows-1U));
                 }
                 if(capture) capture->completed_before_publish();
@@ -3457,7 +3489,7 @@ struct HipKnownPrefixWindow::Impl {
                 return run.publish();
             };
             const bool graph=resident && spec::mtp_window_graph_enabled() && !hooks.before_step &&
-                !resources.qsa_committed_pool && !qsa_config.window_pool;
+                !resources.qsa_committed_pool && !qsa_config.window_pool && !ple_window;
             auto result=graph ? execute_resident_graph() : prefill ? execute_known_prefix_prefill_eager(*prefill,serial,resources,scratch,session,tokens,
                 launch_plans.front(),r2_entries,rows_entries,hooks,prefill_entries) :
                 execute_known_prefix_window_eager(window, serial, resources, scratch, session, tokens,
@@ -3703,10 +3735,17 @@ HipMtpTargetWindowExecution HipKnownPrefixWindow::execute_mtp_captured(SerialSes
 }
 bool HipKnownPrefixWindow::supports_mtp_resident_inputs() const noexcept {
     const auto& i=*impl_;
-    return !i.prefill && !i.ple_window && !i.resources.ple_embedding_lookup && !i.resources.distributed_stage &&
-        !i.window_observer && i.greedy_replies &&
-        std::none_of(i.serial.execution.steps.begin(),i.serial.execution.steps.end(),
-            [](const auto& step){return step.op==SerialOp::ple;});
+    // PLE: every PLE step must be the window's PLE rows entry (HipPleKnownWindow). Its host n-gram lookup then
+    // takes the resident window's actual tokens (resident_row_tokens: the device drafts, collected when the
+    // PLE step is reached), through the same lookup, staging and history commit as a host-token window.
+    bool ple_steps=false,ple_rows=true;
+    for(std::size_t s=0;s<i.serial.execution.steps.size();++s)
+        if(i.serial.execution.steps[s].op==SerialOp::ple) {
+            ple_steps=true;
+            ple_rows=ple_rows && i.window.mode[s]==KnownWindowStepMode::ple_rows;
+        }
+    const bool ple=ple_steps ? ple_rows && i.ple_window!=nullptr : !i.ple_window && !i.resources.ple_embedding_lookup;
+    return !i.prefill && ple && !i.resources.distributed_stage && !i.window_observer && i.greedy_replies;
 }
 HipMtpTargetWindowExecution HipKnownPrefixWindow::execute_mtp_resident(SerialSessionContext& session,
     std::uint32_t pending,const HipMtpResidentDraft& draft,std::shared_ptr<HipMtpTargetWindowCapture> capture) {

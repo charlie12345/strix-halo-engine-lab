@@ -205,7 +205,9 @@ public:
     // Stage a successor before its predecessor launches; an occupied stage is
     // retained until its slot is selected. Never used for reclaim windows.
     bool stage_serve(std::span<const ExecutionDispatchContext> rows, bool current);
-    void launch(std::span<const ExecutionDispatchContext> rows);
+    // tokens (verify windows only): the rows' input tokens when the row contexts carry placeholders, i.e. a
+    // resident window whose drafts were produced on the device (one token per row). Empty: the contexts' own.
+    void launch(std::span<const ExecutionDispatchContext> rows, std::span<const std::uint32_t> tokens = {});
     // Enqueues on `stream` (a hipStream_t); the host history is written immediately.
     void commit(std::uint32_t n_keep, void* stream);
     [[nodiscard]] std::uint32_t last_rows() const noexcept;

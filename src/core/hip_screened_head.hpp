@@ -1078,7 +1078,7 @@ public:
         if (max_lanes == 0U || max_lanes > screened_head_plan::kMaxLanes) return;
         const std::size_t total = std::size_t{rows} * q8_row_bytes;
         std::vector<std::uint8_t> host(total);
-        check(hipMemcpyAsync(host.data(), device_q8_data, total, hipMemcpyDeviceToHost, stream));
+        check(hipMemcpyAsync(host.data(), device_q8_data, total, hipMemcpyDefault, stream));
         check(hipStreamSynchronize(stream));
         const auto plan = screened_head_plan::plan_resident_q8(host.data(), q8_row_bytes, rows, width, bits);
         host = {};

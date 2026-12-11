@@ -281,6 +281,7 @@ struct HipServingGreedyBackend::Impl {
                             screened_head=std::move(scr);
                         }
                     } catch(...) {
+                        (void)hipGetLastError();
                         if(screened_fp32){(void)hipFree(screened_fp32);screened_fp32=nullptr;}
                         if(screened_reply_host){(void)hipHostFree(screened_reply_host);screened_reply_host=nullptr;}
                         screened_reply_device=nullptr;

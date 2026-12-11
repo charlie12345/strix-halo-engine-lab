@@ -1935,7 +1935,7 @@ struct HipKnownPrefixWindow::Impl {
                             screened_fp32_stride=u32(model.hidden_size);
                             screened_head=std::move(screen);
                         }
-                    } catch(...) {}
+                    } catch(...) { (void)hipGetLastError(); }
                     break;
                 }
             }

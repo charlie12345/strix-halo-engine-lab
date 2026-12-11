@@ -525,7 +525,7 @@ std::uint32_t HipServingGreedyBackend::execute_greedy(std::uint32_t token, std::
         impl_->run(token, position, true, [&] {
             const auto hw = static_cast<unsigned>(impl_->model.hidden_size);
             const unsigned grid = (hw + 255U) / 256U;
-            hipLaunchKernelGGL(::screened_bf16_to_fp32_kernel, dim3(grid), dim3(256), 0, impl_->scope.stream,
+            hipLaunchKernelGGL(screened_bf16_to_fp32_kernel, dim3(grid), dim3(256), 0, impl_->scope.stream,
                 reinterpret_cast<const std::uint16_t*>(impl_->screened_hidden.address),
                 impl_->screened_fp32, hw);
             const auto rc = impl_->screened_head->enqueue(

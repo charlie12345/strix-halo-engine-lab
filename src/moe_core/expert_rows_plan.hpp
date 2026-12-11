@@ -41,9 +41,17 @@ constexpr unsigned verify_tile_rows(unsigned rows, unsigned top_k) {
 }
 
 // Limit the plan to assignments whose expert is resident on this rank. Slot indices still address the original route.
+// count / holds / local: the rank's expert count, whether it holds bank id `id`, and that id's index in a rank-local
+// image (holds(id) only); whole: the range is the bank of `experts`.
 struct OwnerRange {
     unsigned first, end;
+    [[nodiscard]] constexpr unsigned count() const noexcept { return end - first; }
+    [[nodiscard]] constexpr bool holds(unsigned id) const noexcept { return id >= first && id < end; }
+    [[nodiscard]] constexpr unsigned local(unsigned id) const noexcept { return id - first; }
+    [[nodiscard]] constexpr bool whole(unsigned experts) const noexcept { return first == 0U && end == experts; }
 };
+// A range a rank-local pass over a bank of `experts` admits: non-empty and inside the bank.
+[[nodiscard]] constexpr bool admits(OwnerRange o, unsigned experts) noexcept { return o.first < o.end && o.end <= experts; }
 
 struct Tables {
     unsigned *offsets, *touched, *experts, *begins, *rows, *slots, *tile_count, *failure;

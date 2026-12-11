@@ -517,7 +517,40 @@ int stream_oracle(std::mt19937& rng) {
         }
     }
     std::printf("routed entry: %zu of %zu outputs differ from the CPU integer reference, status %u\n", differing, eo.size(), flag);
-    return !same || differing != 0U || flag != 0U ? 1 : 0;
+    // Owned pass (expert parallel): experts [2, 5) of the bank as a local image of three experts. Every held slot row is
+    // the whole-bank pass's row bit for bit; every other slot row keeps its sentinel; no plan failure.
+    const ri::Owned owned{2U, 5U};
+    const r4::Image local{image.gate_up_codes + owned.first * gcb, image.gate_up_steps + owned.first * gsc,
+                          image.down_codes + owned.first * dcb, image.down_steps + owned.first * dsc, nullptr, owned.count(), H, I};
+    const std::vector<float> sentinel(eo.size(), -7.0F);
+    ok(hipMemcpy(b.eo, sentinel.data(), sentinel.size() * 4U, hipMemcpyHostToDevice), "sentinel");
+    ok(hipMemset(b.status, 0, 4U), "clear");
+    ok(ri::enqueue_owned<experts, top_k>(upload(ids), rows, rows, owned, ri::F32Rows{upload(x), H}, Product{}, local, b, nullptr),
+       "owned");
+    ok(hipDeviceSynchronize(), "sync");
+    std::vector<float> oeo(eo.size());
+    unsigned oflag = 0;
+    ok(hipMemcpy(oeo.data(), b.eo, oeo.size() * 4U, hipMemcpyDeviceToHost), "read owned eo");
+    ok(hipMemcpy(&oflag, b.status, 4U, hipMemcpyDeviceToHost), "read owned status");
+    std::size_t owned_differing = 0;
+    for (std::size_t a = 0; a < ids.size(); ++a)
+        for (unsigned c = 0; c < H; ++c) {
+            const float want = owned.holds(ids[a]) ? eo[a * H + c] : -7.0F;
+            if (std::memcmp(&want, &oeo[a * H + c], 4U) != 0) ++owned_differing;
+        }
+    // An id past the bank fails the owned plan (the pruned planner alone would leave it out).
+    std::vector<std::uint32_t> bad(ids);
+    bad[1] = experts;
+    ok(hipMemset(b.status, 0, 4U), "clear");
+    ok(ri::enqueue_owned<experts, top_k>(upload(bad), rows, rows, owned, ri::F32Rows{upload(x), H}, Product{}, local, b, nullptr),
+       "owned past bank");
+    ok(hipDeviceSynchronize(), "sync");
+    unsigned bad_flag = 0;
+    ok(hipMemcpy(&bad_flag, b.status, 4U, hipMemcpyDeviceToHost), "read past-bank status");
+    std::printf("owned entry [2, 5): %zu of %zu outputs differ from the whole-bank pass / sentinel, status %u, past-bank status %u\n",
+                owned_differing, oeo.size(), oflag, bad_flag);
+    return !same || differing != 0U || flag != 0U || owned_differing != 0U || oflag != 0U || (bad_flag & ri::kPlanFailed) == 0U ? 1
+                                                                                                                                 : 0;
 }
 }  // namespace
 

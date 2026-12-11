@@ -11,11 +11,24 @@
 #include "strix/profiles/hy4.hpp"
 #include "strix/model_family_registry.hpp"
 #include "strix/serve/engine.hpp"
+#include "hy4/serve/lane_request.hpp"
+#include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/replicated_cohort.hpp"
+#include "strix/token_sampling.hpp"
 #include "strix/session/kv_form_matrix.hpp"
+#include <algorithm>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <cstdlib>
 #include <string>
@@ -205,8 +218,8 @@ void option_tests() {
               refused({"--slots", "8", "--pair-cut", "21", "--profile", "fast"}) &&
               refused({"--slots", "8", "--pair-cut", "21", "--rank", "0", "--profile", "quality"}),
           "the layer pair keeps its slot, rank and tier requirements");
-    // Tensor pair: one slot and plain decode in every tier; the tier, the prompt window and the head copy are the
-    // one-node cells (as the native rank's --tp-rank).
+    // Tensor pair: one slot in every tier; the tier, the prompt window and the head copy are the one-node cells (as the
+    // native rank's --tp-rank); decode is the exact speculative default with the drafters on rank 0.
     const auto tp_exact = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0", "--profile", "exact"});
     check(tp_exact.tensor_pair && tp_exact.profile.profile == strix::profile::Name::standard && !tp_exact.prompt_rows &&
               !tp_exact.head_q8,
@@ -222,18 +235,78 @@ void option_tests() {
               strix::profile::Name::turbo, "the tensor pair admits TURBO");
     check(refused({"--tp2", "--rank", "0", "--profile", "fast", "--slots", "2"}) &&
               refused({"--tp2", "--profile", "fast"}) &&
-              refused({"--tp2", "--rank", "0", "--profile", "fast", "--dfly", "beside"}) &&
               refused({"--tp2", "--rank", "0", "--profile", "fast", "--prefix-cache-mb", "64"}) &&
               refused({"--tp2", "--rank", "0", "--pair-cut", "21"}) &&
               refused({"--tp2", "--rank", "0", "--profile", "quality"}),
-          "the tensor pair keeps one slot, its rank, DFly2 off and no retention");
+          "the tensor pair keeps one slot, its rank and no retention");
+    check(h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0", "--dfly", "beside"}).dfly == "beside" &&
+              h::parse_options(std::vector<std::string>{"--tp2", "--rank", "1", "--dfly", "beside"}).tensor_pair,
+          "the tensor pair admits DFly2 (it drafts on rank 0; rank 1 replays the verify rows)");
     {
+        namespace env = strix::env_arms;
+        const auto saved_mtp = [] {
+            const char* v = std::getenv(strix::session::speculation_environment);
+            return v ? std::optional<std::string>(v) : std::nullopt;
+        }();
+        const auto saved_tp = [] {
+            const char* v = std::getenv("STRIX_HY4_TP_SERVE_SPEC");
+            return v ? std::optional<std::string>(v) : std::nullopt;
+        }();
+        env::set_env(strix::session::speculation_environment, std::nullopt);
+        env::set_env("STRIX_HY4_TP_SERVE_SPEC", std::nullopt);
         const h::PackFacts facts{.context_length = 8192U, .next_token_block = true};
+        const auto spec_of = [&facts](const h::Options& tp) { return *h::effective_config(tp, facts).find("speculation"); };
+        const auto enabled = [&](const h::Options& tp) { return spec_of(tp).find("enabled")->as_bool(); };
+        const auto source = [&](const h::Options& tp) { return spec_of(tp).find("source")->dump(); };
         const auto exact = h::effective_config(tp_exact, facts);
         const auto fast = h::effective_config(tp_fast, facts);
-        check(!fast.find("speculation")->find("enabled")->as_bool() && !exact.find("speculation")->find("enabled")->as_bool(),
-              "the served tensor pair decodes plain in every tier");
         check(exact.find("profile")->dump() != fast.find("profile")->dump(), "the tensor pair's FAST resolution is its own");
+        // MTP on: both tiers, both ranks, the native rank's default decision (MTP block, lookup, drafter rank 0).
+        for (const auto* rank : {"0", "1"})
+            for (const auto* tier : {"exact", "fast", "turbo"}) {
+                const auto tp = h::parse_options(std::vector<std::string>{"--tp2", "--rank", rank, "--profile", tier});
+                const auto spec = spec_of(tp);
+                check(tp.tp_speculation && enabled(tp) && source(tp) == "\"default\"" &&
+                          spec.find("mtp")->as_bool() && spec.find("lookup")->as_bool() &&
+                          spec.find("drafter_rank")->dump() == "0" && !spec.find("sampled_drafts")->as_bool() &&
+                          spec.find("tp_switch")->find("value")->as_bool() &&
+                          h::served_speculation(tp, facts).enabled,
+                      std::string("the served tensor pair speculates with MTP by default (rank ") + rank + ", " + tier + ")");
+            }
+        // --no-mtp: plain tensor lane, the shared CLI opt-out source (the ids of plain greedy decode).
+        for (const auto* rank : {"0", "1"}) {
+            const auto tp = h::parse_options(std::vector<std::string>{"--tp2", "--rank", rank, "--no-mtp"});
+            check(!enabled(tp) && source(tp) == "\"cli-opt-out\"" && !spec_of(tp).find("mtp")->as_bool() &&
+                      !h::served_speculation(tp, facts).enabled,
+                  std::string("--tp2 --no-mtp decodes plain (rank ") + rank + ")");
+        }
+        check(!h::effective_config(h::parse_options(std::vector<std::string>{"--slots", "1"}), facts)
+                   .find("speculation")->find("drafter_rank"),
+              "the one-node effective configuration keeps its incumbent speculation keys");
+        // STRIX_MTP=0: every whole-model route off, the tensor pair included.
+        env::set_env(strix::session::speculation_environment, std::string("0"));
+        {
+            const auto tp = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"});
+            check(!enabled(tp) && source(tp) == "\"env-opt-out\"", "STRIX_MTP=0 turns the tensor pair's speculation off");
+        }
+        env::set_env(strix::session::speculation_environment, std::nullopt);
+        // STRIX_HY4_TP_SERVE_SPEC=0: the tensor pair's own rollback; one node keeps its default.
+        env::set_env("STRIX_HY4_TP_SERVE_SPEC", std::string("0"));
+        {
+            const auto tp = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"});
+            const auto spec = spec_of(tp);
+            check(!tp.tp_speculation && !enabled(tp) && source(tp) == "\"tp-serve-opt-out\"" &&
+                      !spec.find("tp_switch")->find("value")->as_bool() &&
+                      spec.find("tp_switch")->find("origin")->dump() == "\"env STRIX_HY4_TP_SERVE_SPEC\"",
+                  "STRIX_HY4_TP_SERVE_SPEC=0 restores the plain tensor lane and names its origin");
+            const auto one = h::parse_options(std::vector<std::string>{});
+            check(one.tp_speculation && enabled(one) && source(one) == "\"default\"",
+                  "STRIX_HY4_TP_SERVE_SPEC leaves the one-node route on its default");
+            const auto layer = h::parse_options(std::vector<std::string>{"--slots", "8", "--pair-cut", "21", "--rank", "0"});
+            check(!enabled(layer), "the layer pair holds no whole model and stays without a model drafter");
+        }
+        env::set_env("STRIX_HY4_TP_SERVE_SPEC", saved_tp);
+        env::set_env(strix::session::speculation_environment, saved_mtp);
     }
     // One node: no lane retention binding; the refusal names the flag.
     const auto refusal = [](std::vector<std::string> a) -> std::string {
@@ -663,6 +736,310 @@ void admission_tests() {
         check(family->reader_limits().max_retained_array_elements > 0U, "reader keeps the per-layer arrays the resolver reads");
     }
 }
+
+// ---- the --tp2 Lane's request lifecycle (hip_session.cpp Lane over lane_request.hpp) ----
+
+// In-memory two-rank transport: whole messages, in order, per direction (tests/replicated_cohort_tests.cpp's form).
+struct Wire {
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<std::vector<std::byte>> q[2];
+    bool aborted = false;
+    std::string why;
+};
+class QueueTransport final : public strix::dist::Transport {
+public:
+    QueueTransport(std::shared_ptr<Wire> wire, int rank) : wire_(std::move(wire)), rank_(rank) {}
+    void send(std::span<const std::byte> message) override {
+        std::lock_guard lock(wire_->m);
+        if (wire_->aborted) throw std::runtime_error("link aborted: " + wire_->why);
+        wire_->q[1 - rank_].emplace_back(message.begin(), message.end());
+        wire_->cv.notify_all();
+    }
+    void receive(std::span<std::byte> message) override {
+        std::unique_lock lock(wire_->m);
+        wire_->cv.wait(lock, [&] { return wire_->aborted || !wire_->q[rank_].empty(); });
+        if (wire_->q[rank_].empty()) throw std::runtime_error("link aborted: " + wire_->why);
+        auto got = std::move(wire_->q[rank_].front());
+        wire_->q[rank_].pop_front();
+        if (got.size() != message.size()) throw std::runtime_error("message size mismatch");
+        std::memcpy(message.data(), got.data(), got.size());
+    }
+    void exchange(std::span<const std::byte> out, std::span<std::byte> in) override {
+        send(out);
+        receive(in);
+    }
+    std::string name() const override { return "test-queue"; }
+    bool supports_peer_abort() const noexcept override { return true; }
+    void abort(const std::string& why) override {
+        std::lock_guard lock(wire_->m);
+        if (!wire_->aborted) wire_->why = why;
+        wire_->aborted = true;
+        wire_->cv.notify_all();
+    }
+    [[nodiscard]] bool aborted() {
+        std::lock_guard lock(wire_->m);
+        return wire_->aborted;
+    }
+
+private:
+    std::shared_ptr<Wire> wire_;
+    int rank_;
+};
+
+constexpr std::uint32_t kLaneVocab = 23, kLaneRows = 4, kLaneContext = 64;
+
+// Deterministic scores of the next id after `ctx`: one clear maximum, the rest spread so a sampled draw usually differs.
+std::vector<float> lane_logits(const std::vector<std::uint32_t>& ctx) {
+    const std::uint32_t a = ctx.empty() ? 0U : ctx.back();
+    const auto n = static_cast<std::uint32_t>(ctx.size());
+    std::vector<float> out(kLaneVocab);
+    for (std::uint32_t i = 0; i < kLaneVocab; ++i)
+        out[i] = static_cast<float>((a * 7U + n * 3U + i * 5U) % 11U) * 0.25F;
+    out[(a * 5U + 1U + n) % kLaneVocab] = 4.0F;
+    return out;
+}
+std::uint32_t lane_argmax(const std::vector<std::uint32_t>& ctx) {
+    const auto l = lane_logits(ctx);
+    return static_cast<std::uint32_t>(std::ranges::max_element(l) - l.begin());
+}
+std::string join_ids(std::span<const std::uint32_t> v) {
+    std::string out;
+    for (const auto x : v) out += std::to_string(x) + ',';
+    return out;
+}
+
+// The Hy4 TP Lane's protocol on a fake forward: the same LaneRequest / prompt_anchor / speculative_window the HIP Lane
+// binds, one whole-model lane per rank. Every forward and commit is logged: under ReplicatedCohort the lead and the
+// follower must log the same sequence (they are collectives on the device).
+class FakeTpLane final : public sv::CohortBackend {
+public:
+    std::uint32_t lanes() const override { return 1U; }
+    std::uint32_t rows_per_forward() const override { return kLaneRows; }
+    std::uint32_t max_positions() const override { return kLaneContext; }
+    bool prefill_emits_first() const override { return true; }
+    bool supports_final_logits() const override { return true; }
+    bool samples_on_device() const override { return true; }
+    std::uint32_t prefill_top(std::uint32_t) override { return anchor_; }
+    std::uint32_t max_window(std::uint32_t) const override {
+        return h::speculative_window(ctx_.size(), kLaneRows, kLaneContext);
+    }
+    void bind_sampler(std::uint32_t, const std::shared_ptr<strix::TokenSampler>& sampler) override {
+        request_.bind_sampler(sampler);
+    }
+    void prefill(std::uint32_t, std::span<const std::uint32_t> tokens, bool first) override {
+        const auto sampler = request_.take_prompt_sampler();
+        if (!first) throw std::logic_error("whole prompts only");
+        if (on_prefill) on_prefill();
+        pending_ = false;
+        verified_ = false;
+        ctx_.assign(tokens.begin(), tokens.end());
+        scores_ = lane_logits(ctx_);
+        // As the HIP Lane: the prompt's logits stay readable only for a bound (sampled) request.
+        if (sampler) prompt_logits_ = scores_;
+        else prompt_logits_.clear();
+        anchor_ = h::prompt_anchor(scores_, sampler.get(), tokens.size());
+        anchors.push_back(anchor_);
+        log.push_back("P:" + join_ids(tokens));
+    }
+    void verify(std::span<const sv::CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        if (groups.size() != 1U) throw std::logic_error("one verify group");
+        if (pending_) throw std::logic_error("forward_rows before commit_rows of the previous pass");
+        pending_ = true;
+        verified_ = true;
+        window_.assign(tokens.begin(), tokens.end());
+        auto c = ctx_;
+        for (std::size_t r = 0; r < tokens.size(); ++r) {
+            c.push_back(tokens[r]);
+            top[r] = lane_argmax(c);
+        }
+        scores_ = lane_logits(c);
+        log.push_back("V:" + join_ids(tokens));
+    }
+    std::span<const float> read_final_logits(std::uint32_t) override {
+        return verified_ ? std::span<const float>(scores_) : std::span<const float>(prompt_logits_);
+    }
+    std::uint32_t sample_final(std::uint32_t lane, strix::TokenSampler& sampler, std::uint64_t position) override {
+        return sampler.decide(read_final_logits(lane), position, nullptr).token;
+    }
+    void commit(std::span<const std::uint32_t> keep) override {
+        if (!pending_) throw std::logic_error("commit without a pass");
+        ctx_.insert(ctx_.end(), window_.begin(), window_.begin() + keep.front());
+        pending_ = false;
+        log.push_back("C:" + std::to_string(keep.front()));
+    }
+    void discard_verify() override {
+        pending_ = false;
+        log.push_back("D");
+    }
+    void release(std::uint32_t) override {
+        request_.release();
+        pending_ = false;
+        log.push_back("R");
+    }
+
+    std::vector<std::string> log;
+    std::vector<std::uint32_t> anchors;
+    std::function<void()> on_prefill;
+
+private:
+    h::LaneRequest request_;
+    std::vector<std::uint32_t> ctx_, window_;
+    std::vector<float> scores_, prompt_logits_;
+    std::uint32_t anchor_ = 0;
+    bool pending_ = false, verified_ = false;
+};
+
+sv::CohortRequest lane_request(std::uint64_t id, std::vector<std::uint32_t> prompt, std::uint32_t n, bool sampled) {
+    sv::CohortRequest r;
+    r.id = id;
+    r.prompt = std::move(prompt);
+    r.max_tokens = n;
+    if (sampled) {
+        r.sampling.temperature = 1.5F;
+        r.sampling.seed = 4242U + static_cast<std::uint32_t>(id);
+        r.sampler_options.request_identity = 77U + id;
+    }
+    return r;
+}
+
+std::vector<std::uint32_t> greedy_ids(std::vector<std::uint32_t> ctx, std::uint32_t n) {
+    std::vector<std::uint32_t> out;
+    while (out.size() < n) {
+        out.push_back(lane_argmax(ctx));
+        ctx.push_back(out.back());
+    }
+    return out;
+}
+
+void lane_request_tests() {
+    // The binding ends with the prompt that takes it, or with the release when no prompt took it.
+    h::LaneRequest request;
+    strix::TokenSamplingPolicy policy;
+    policy.temperature = 1.0F;
+    auto sampler = std::make_shared<strix::TokenSampler>(policy);
+    request.bind_sampler(sampler);
+    check(request.bound(), "lane request: a sampled request binds its sampler");
+    check(request.take_prompt_sampler() == sampler, "lane request: the prompt takes the bound sampler");
+    check(!request.take_prompt_sampler(), "lane request: the next (greedy) prompt sees no sampler");
+    request.bind_sampler(sampler);
+    request.release();
+    check(!request.bound() && !request.take_prompt_sampler(), "lane request: release drops an untaken binding");
+
+    // The anchor: the first maximum without a sampler, the sampler's draw at the prompt length with one.
+    const std::vector<float> tie{1.0F, 3.0F, 3.0F, 0.5F};
+    check(h::prompt_anchor(tie, nullptr, 4U) == 1U, "prompt anchor: the first maximum without a sampler");
+    const auto scores = lane_logits({3U, 9U, 1U});
+    const auto drawn = h::prompt_anchor(scores, sampler.get(), 3U);
+    check(drawn == strix::sample_token_row(scores, {}, sampler->policy(), sampler->uniforms(3U, false).plain),
+          "prompt anchor: the sampler's draw at the prompt length");
+
+    // End-of-context guard: full windows while a pass and a look-ahead fit, one row (plain decode) after.
+    check(h::speculative_window(0U, 8U, 64U) == 8U, "speculative window: an empty lane verifies full windows");
+    check(h::speculative_window(48U, 8U, 64U) == 8U, "speculative window: the last full window");
+    check(h::speculative_window(49U, 8U, 64U) == 1U, "speculative window: one row near the context end");
+    check(h::speculative_window(63U, 8U, 64U) == 1U, "speculative window: one row at the last position");
+}
+
+// Sampled request, then a greedy one, on the same long-lived TP lane pair: the sampled request's sampler reaches the
+// lead's lane through ReplicatedCohort::bind_sampler (its first id is the sampler's draw over the prompt's logits, which
+// the lane keeps only when bound), the greedy request's first id is the first maximum on both ranks (no stale sampler
+// on the lead), its ids are plain greedy decode, and the lead and the follower run the same forward / commit sequence.
+void lane_lockstep_tests() {
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    FakeTpLane lead, follow;
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(follow, t1);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+        }
+    });
+    const std::vector<std::uint32_t> sampled_prompt{3U, 9U, 1U, 7U}, greedy_prompt{5U, 2U, 8U};
+    std::vector<sv::CohortResult> results;
+    std::string lead_error;
+    try {
+        sv::ReplicatedCohort replica(lead, t0);
+        sv::CohortConfig config;
+        config.sampled_drafts = false;
+        sv::CohortDecoder decoder(replica, config);
+        decoder.set_fake_clock(1.0);
+        decoder.submit(lane_request(1U, sampled_prompt, 6U, true));
+        decoder.run();
+        for (auto& r : decoder.take_finished()) results.push_back(std::move(r));
+        decoder.submit(lane_request(2U, greedy_prompt, 12U, false));
+        decoder.run();
+        for (auto& r : decoder.take_finished()) results.push_back(std::move(r));
+        replica.close();
+    } catch (const std::exception& e) {  // e.g. a sampled first id read from an empty prompt row
+        lead_error = e.what();
+        t0.abort(lead_error);  // the follower leaves follow_cohort
+    }
+    follower.join();
+    check(lead_error.empty(), "tp lane lockstep: the lead served both requests (" + lead_error + ")");
+    check(follower_error.empty(), "tp lane lockstep: the follower ends at close (" + follower_error + ")");
+    check(results.size() == 2U && results[0].error.empty() && results[1].error.empty(), "tp lane lockstep: both served");
+    if (results.size() == 2U) {
+        const auto sampled = lane_request(1U, sampled_prompt, 6U, true);
+        const strix::TokenSampler expected(sampled.sampling, sampled.sampler_options);
+        const auto draw =
+            expected.decide_uncounted(lane_logits(sampled_prompt), sampled_prompt.size(), nullptr).token;
+        check(!results[0].ids.empty() && results[0].ids.front() == draw,
+              "tp lane lockstep: the sampled request's first id is the sampler's draw over the prompt's logits");
+        check(!lead.anchors.empty() && lead.anchors.front() == draw,
+              "tp lane lockstep: the sampler reaches the lead's lane (its anchor is the same draw)");
+        check(!follow.anchors.empty() && follow.anchors.front() == lane_argmax(sampled_prompt),
+              "tp lane lockstep: the follower is never bound (first maximum)");
+        check(results[1].ids == greedy_ids(greedy_prompt, 12U), "tp lane lockstep: greedy after sampled = plain greedy ids");
+        check(!results[1].ids.empty() && results[1].ids.front() == lane_argmax(greedy_prompt),
+              "tp lane lockstep: the greedy request's first id is the first maximum");
+    }
+    check(lead.anchors.size() == 2U && follow.anchors.size() == 2U && lead.anchors.back() == follow.anchors.back(),
+          "tp lane lockstep: both ranks hold the same greedy anchor");
+    check(!lead.log.empty() && lead.log == follow.log, "tp lane lockstep: the same forward / commit sequence on both ranks");
+    std::size_t passes = 0;
+    for (const auto& entry : lead.log) passes += entry.starts_with("V:") ? 1U : 0U;
+    check(passes != 0U, "tp lane lockstep: the requests ran verify passes");
+}
+
+// A lead prefill failure after the call reached the follower (whose prefill is a collective: it waits for the lead):
+// the link aborts, the follower leaves its collective at once and the request fails as a backend failure.
+void lane_prefill_failure_tests() {
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    FakeTpLane lead, follow;
+    lead.on_prefill = [] { throw std::runtime_error("lead drafter allocation failed"); };
+    follow.on_prefill = [&] {
+        std::byte unused{};
+        t1.receive({&unused, 1});  // the follower's half of the prompt's gathers
+    };
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(follow, t1);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+        }
+    });
+    std::vector<sv::CohortResult> results;
+    {
+        sv::ReplicatedCohort replica(lead, t0);
+        sv::CohortDecoder decoder(replica, sv::CohortConfig{});
+        decoder.set_fake_clock(1.0);
+        decoder.submit(lane_request(1U, {5U, 2U, 8U}, 4U, false));
+        decoder.run();
+        results = decoder.take_finished();
+        replica.close();
+    }
+    follower.join();
+    check(t0.aborted(), "tp lane prefill failure: the lead aborts the link");
+    check(follower_error == "link aborted: lead drafter allocation failed",
+          "tp lane prefill failure: the follower leaves its collective (" + follower_error + ")");
+    check(results.size() == 1U && !results.front().error.empty(), "tp lane prefill failure: the request fails");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -677,6 +1054,9 @@ int main(int argc, char** argv) {
         shell_tests(root);
         request_tests();
         admission_tests();
+        lane_request_tests();
+        lane_lockstep_tests();
+        lane_prefill_failure_tests();
         std::filesystem::remove_all(root, ignored);
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception " << e.what() << '\n';

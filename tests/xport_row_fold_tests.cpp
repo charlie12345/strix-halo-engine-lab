@@ -7,6 +7,7 @@
 //     the format's decode and adds once. f32 leaves the partial's bytes untouched and is the plain FP32 sum.
 //   - a split head / fold carried by a recorded round stays pending when the round does not launch; the device join /
 //     pack admission rules; a split pack is the bytes of the unsplit message.
+//   - the in-place local round (round_exchange) is widen(pack) bit for bit, with BF16 RNE against an integer oracle.
 //   - a subnormal-scale group decodes to the two-rounding word on every path (a recorded contraction witness).
 //   - a split-producer chunk frame with a block-aligned head carries, per scale group, the values of the unsplit
 //     message, and folds into the chunk-major layout its consumers index.
@@ -221,6 +222,53 @@ void half_words() {
     expect(x::round_exchange_bf16(bits(1.0F)) == 0x3f80U && bits(x::widen_exchange_bf16(0x3f80U)) == bits(1.0F), "bf16 one");
     expect(x::round_exchange_bf16(0x3f808000U) == 0x3f80U && x::round_exchange_bf16(0x3f818000U) == 0x3f82U, "bf16 ties to even");
     expect(x::exchange_bf16_overflow(0x7f7f8000U) && !x::exchange_bf16_overflow(0x7f7f7fffU), "bf16 overflow bound");
+}
+
+// Independent BF16 oracle: the classic integer RNE (add 0x7fff plus the kept LSB), quiet NaN keeping sign and the top
+// payload bits. Written without the shared numeric helpers so the codec is checked against a second spelling.
+std::uint16_t bf16_oracle(std::uint32_t word) {
+    if ((word & 0x7fffffffU) > 0x7f800000U) return static_cast<std::uint16_t>((word >> 16U) | 0x0040U);
+    const std::uint64_t biased = std::uint64_t{word} + 0x7fffU + ((word >> 16U) & 1U);
+    return static_cast<std::uint16_t>(biased >> 16U);
+}
+
+// The in-place local round (round_exchange, the host reference of hip::enqueue_round): RNE ties to even, signed zero,
+// subnormals, NaN quieting, overflow counted, and bitwise widen(pack(x)) over every exponent and 2M random words.
+void bf16_local_round() {
+    expect(bf16_oracle(0x3f808000U) == 0x3f80U && bf16_oracle(0x3f818000U) == 0x3f82U, "oracle ties to even");
+    std::size_t bad = 0, bad_image = 0;
+    const auto check = [&](std::uint32_t word) {
+        const auto h = x::round_exchange_bf16(word);
+        if (h != bf16_oracle(word)) ++bad;
+        if ((word & 0x7fffffffU) > 0x7f800000U && (h & 0x7fffU) <= 0x7f80U) ++bad;  // NaN stays NaN (quiet)
+        std::array<float, 4> v{from(word), from(word), from(word ^ 0x80000000U), 0.0F};
+        std::array<float, 4> via = v;
+        std::array<std::byte, 8> wire{};
+        const bool packed = x::pack_exchange(Format::bf16, via, wire);
+        x::widen_exchange(Format::bf16, wire, via);
+        const bool rounded = x::round_exchange(Format::bf16, v);
+        if (packed != rounded || packed == x::exchange_bf16_overflow(word)) ++bad_image;
+        for (unsigned i = 0; i < v.size(); ++i)
+            if (bits(v[i]) != bits(via[i])) ++bad_image;
+    };
+    for (std::uint32_t exponent = 0; exponent < 256U; ++exponent)
+        for (const std::uint32_t mantissa : {0x000000U, 0x000001U, 0x007fffU, 0x008000U, 0x008001U, 0x017fffU, 0x018000U,
+                                             0x018001U, 0x7f7fffU, 0x7f8000U, 0x7fffffU, 0x400000U, 0x3fffffU})
+            for (const std::uint32_t sign : {0U, 0x80000000U}) check(sign | (exponent << 23U) | mantissa);
+    Random rng;
+    for (unsigned i = 0; i < 2000000U; ++i) check(static_cast<std::uint32_t>(rng.next()));
+    expect(bad == 0, "bf16 rounding differs from the integer RNE oracle: " + std::to_string(bad));
+    expect(bad_image == 0, "bf16 local round differs from widen(pack): " + std::to_string(bad_image));
+    // Fixed points: signed zero, the largest subnormal rounds up into the normal range, max finite overflows.
+    std::array<float, 4> fixed{-0.0F, from(0x007fffffU), from(0x7f7fffffU), 1.00390625F};
+    expect(!x::round_exchange(Format::bf16, fixed), "a finite overflow is counted");
+    expect(bits(fixed[0]) == 0x80000000U && bits(fixed[1]) == 0x00800000U && bits(fixed[2]) == 0x7f800000U &&
+               fixed[3] == 1.0F, "bf16 local round fixed points");
+    std::array<float, 4> f16{65519.0F, 65520.0F, 1e-8F, -0.0F};
+    expect(!x::round_exchange(Format::f16, f16) && f16[0] == 65504.0F && std::isinf(f16[1]) && bits(f16[3]) == 0x80000000U,
+           "binary16 local round");
+    std::array<float, 4> block{};
+    expect(throws<std::invalid_argument>([&] { (void)x::round_exchange(Format::i8b64, block); }), "block formats refused");
 }
 
 // Rank 0 == rank 1, device reference == host fold == scalar oracle, for every format and row count.
@@ -579,6 +627,7 @@ int main() {
         sum_f32();
         format_sizes();
         half_words();
+        bf16_local_round();
         rank_parity();
         fold_lengths();
         subnormal_scale_witness();

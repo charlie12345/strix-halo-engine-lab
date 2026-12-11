@@ -18,6 +18,9 @@ environment variable, the shipped value, the value that restores the previous pa
 | deepseek41-pair | window_drain | `STRIX_DS41_PREFILL_WINDOW_DRAIN` |  | 0 |  |
 | deepseek41-pair | moe_pass_window | `STRIX_DS41_PREFILL_MOE_PASS_WINDOW` |  | 0 |  |
 | deepseek41-pair | decode_xport | `STRIX_DS41_DECODE_XPORT` |  | 0 |  |
+| deepseek41-pair | attn_a8 | `STRIX_DS41_ATTN_A8` |  | 0 |  |
+| deepseek41-pair | prefill_joint_layer | `STRIX_DS41_PREFILL_JOINT_LAYER` |  | 0 |  |
+| deepseek41-pair | defer_unshared_snapshots | `STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS` |  | 0 |  |
 | glm-pair | hp-crc-parallel | `STRIX_DIST_CRC_PARALLEL` | 1 | 0 | Measurement: hp host path, exact TTFT 1K -8.5 %, 8K -3.1 %, logits fnv matches reference 16/16 |
 | glm-pair | hp-crc-overlap | `STRIX_DIST_HOST_CRC_OVERLAP` | 1 | 0 | Measurement: hp host path, exact TTFT 1K -8.5 %, 8K -3.1 %, logits fnv matches reference 16/16 |
 | glm-pair | hp-chunk-bytes | `STRIX_DIST_HOST_CHUNK_BYTES` | 1048576 | 0 | Measurement: hp host path, exact TTFT 1K -8.5 %, 8K -3.1 %, logits fnv matches reference 16/16 |
@@ -64,7 +67,7 @@ environment variable, the shipped value, the value that restores the previous pa
 | glm-pair | pf-sumexp | `STRIX_GLM_PF_SUMEXP` | 1 | 0 | Measurement: TP2 partial sum formed on load by the fused mHC expand (rank order, the sum2 expression; summed rows not stored), logits bitwise on the pair; seam sum + fused expand 4.26 -> 3.91 ms per call, 8,192-token TTFT 14.55 -> 14.17 s with dense rows v3 and the output-bar v10 (=0 restores sum2 + expand) |
 | glm-pair | pf-hc-hoist | `STRIX_GLM_PF_HC_HOIST` | 1 | 0 | Measurement: the fused mHC expand issues its loads (y, or y0 + y1 with the partial sum on load) ahead of its 16 dependent steps, bitwise on the device stress set (47 checks, 0 failures) (=0 keeps the loads inside each step) |
 | glm-pair | pf-hc-expand-bw | `STRIX_GLM_PF_HC_EXPAND_BW` | 1 | 0 | Measurement: fused mHC expand + norm on the shared row expansion (src/core/hc_expand_rows.hpp; mix in registers, X / y loaded once, streaming stores), same bits (device fixture vs the original one-row kernel; pair logits / state / tokens fnv equal); replaces the two-row kernel (removed). Pair 8K exact, ABAB, two runs per arm: prefill cold / warm 13.84 / 14.56 s (two-row) vs 13.81 / 14.50 s, no change beyond the spread; the traced 10.8 -> 2.2 ms per call was the GPU share each kernel got beside the other prefill stream, isolated the shared kernel costs the same as the one-row kernel (=0 restores the one-row kernel) |
-| minimax-pair | serve_dspark | `STRIX_MM_SERVE_DSPARK` | auto | 0 | Frozen structural-v1 admission; per-content node qualification pending |
+| minimax-pair | serve_dspark | `STRIX_MM_SERVE_DSPARK` | auto | 0 | Structural admission (serve default probe-v1: prose probes where lane speculation gates drafts); per-content node qualification pending |
 | minimax-pair | serve_lookup | `STRIX_MM_LOOKUP` | 1 | 0 | Serve measurement: token ids identical in every arm; copy-heavy rewrite C1 without a DSpark draft 23.65/23.44 -> 26.01/25.69 tok/s, agent / prose / C4 neutral |
 | minimax-pair | serve_sched | `STRIX_MM_SERVE_SCHED` | interleave | off | Bounded serving policy; GPU qualification pending |
 | minimax-pair | serve_service | `STRIX_MM_SERVE_SERVICE_MS` | 250 | 0 | Soft service opportunity target; GPU qualification pending |

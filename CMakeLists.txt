@@ -9734,6 +9734,9 @@ if(STRIX_FAMILY_MINIMAX)
         target_link_libraries(strix-minimax-api-tests PRIVATE strix_minimax_serve)
         strix_target_warnings(strix-minimax-api-tests)
         add_test(NAME strix-minimax-api-tests COMMAND strix-minimax-api-tests)
+        # Pinned key order and reply bytes: a host with a readable power source (cpufreq on some CI runners) would
+        # append the shared power receipt to every reply's timings.
+        set_tests_properties(strix-minimax-api-tests PROPERTIES ENVIRONMENT "STRIX_POWER_SAMPLER=0")
         find_package(Python3 COMPONENTS Interpreter QUIET)
         if(Python3_Interpreter_FOUND)
             add_test(NAME strix-minimax-serve-check-tests

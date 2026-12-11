@@ -116,7 +116,10 @@ target_include_directories(minimax_session_replay PRIVATE "${CMAKE_CURRENT_BINAR
 target_compile_definitions(minimax_session_replay PRIVATE MM_DIAGNOSTICS="${CMAKE_CURRENT_BINARY_DIR}" MM_FIXTURES="${CMAKE_CURRENT_LIST_DIR}/fixtures"
     $<$<BOOL:${MINIMAX_SESSION_BASELINE}>:MM_CAPTURE_BASELINE=1>)
 add_test(NAME minimax-session-replay COMMAND minimax_session_replay)
-set_tests_properties(minimax-session-replay PROPERTIES TIMEOUT 120 LABELS "cpu;session;minimax")
+# Frozen HTTP/SSE bytes: a host with a readable power source (cpufreq on some CI runners) would append the shared
+# power receipt to every reply's timings.
+set_tests_properties(minimax-session-replay PROPERTIES TIMEOUT 120 LABELS "cpu;session;minimax"
+    ENVIRONMENT "STRIX_POWER_SAMPLER=0")
 
 if(NOT MINIMAX_SESSION_BASELINE)
     include("${REPO_ROOT}/cmake/StrixStateCache.cmake")

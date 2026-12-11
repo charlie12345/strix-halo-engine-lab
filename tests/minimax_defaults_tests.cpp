@@ -210,7 +210,7 @@ void test_pair_pipeline_declaration() {
         const EnvMap env{{"STRIX_MM_FAST_PREFILL", fast}};
         std::string estimates[2];
         for (int i = 0; i < 2; ++i) {
-            const std::vector<std::string> args = i == 0 ? std::vector<std::string>{"model", "0", "tcp", "out"} : std::vector<std::string>{};
+            const std::vector<std::string> args = i == 0 ? std::vector<std::string>{"model", "0", "usb4-auto", "out"} : std::vector<std::string>{};
             std::string row;
             for (const auto& line : lines(md::effective_config(md::parse_cli(apps[i], args), lookup(env)))) {
                 if (line.rfind("prefill.pair_pipeline=", 0) == 0) row = line;
@@ -561,6 +561,17 @@ void test_serve_preflight() {
     for (const char* line : {"serve.sched=interleave", "serve.service_ms=250", "serve.gap_ms=1500",
                              "serve.short_first=1", "serve.nest=1", "serve.dspark_mode=auto", "serve.dspark_effective=per_request_if_assets", "serve.dspark_prior=probe-v1", "dspark.prior=probe-v1", "serve.dspark_inflight=8"})
         check(defaults.count(line) == 1, std::string("resolved policy: ") + line);
+    for (const char* app : {"rank", "serve"}) {
+        auto entry = md::Cli{}; entry.app = app;
+        for (const char* tier : {"exact", "fast", "turbo"}) {
+            const EnvMap profile = {{md::kProductProfileEnv, tier}};
+            check(lines(md::effective_config(entry, lookup(profile))).count("dspark.prior=probe-v1") == 1,
+                  "both entry points resolve the acceptance-gated prior in every tier");
+        }
+        const EnvMap baseline = {{md::kBaselineEnv, "1"}};
+        check(lines(md::effective_config(entry, lookup(baseline))).count("dspark.prior=structural-v1") == 1,
+              "both entry points preserve the baseline prior");
+    }
     const EnvMap explicit_inflight = {{"STRIX_MM_SERVE_DSPARK_INFLIGHT", "8"}};
     check(lines(md::effective_config(cli, lookup(explicit_inflight))).count("serve.dspark_inflight=8") == 1,
           "explicit eight-context cap matches the model default");

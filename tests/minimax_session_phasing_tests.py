@@ -53,6 +53,7 @@ with tempfile.TemporaryDirectory(prefix='mm-hash-runner-', dir=scratch) as direc
     root = pathlib.Path(directory)
     fake = root / 'hash-engine'
     shutil.copyfile(staged, fake)
+    fake.chmod(0o755)
     result = subprocess.run([bash, '-c', runner, 'gate', bash_path(fake), '/model', '/draft', '0', bash_path(staged)],
                             capture_output=True, text=True, check=True)
     args = re.findall(r'--session-hash-file ([^\s]+)', result.stdout)

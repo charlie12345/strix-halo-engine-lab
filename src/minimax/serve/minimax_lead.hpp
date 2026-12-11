@@ -403,7 +403,8 @@ private:
                 r->context = false;
                 r->x.context = false;
                 r->x.dspark_reason = "plain:policy_epoch";
-                if (!r->prefilling && pol_.lookup != sh_.policy.lookup)
+                // Retired contexts must also drop their captured model proposal callback.
+                if (!r->prefilling)
                     start_speculation(*r, sh_.policy.lookup);
             }
             costs_.reset();
@@ -710,7 +711,7 @@ private:
         }
         r.context = wants && taps_;
         r.x.dspark_mode = ds::mode_name(pol_.dspark_mode);
-        r.x.dspark_reason = r.context ? "auto:selector" : "plain:ineligible";
+        r.x.dspark_reason = r.context ? "auto:selector" : !run_.dd ? "plain:assets_missing" : "plain:ineligible";
         r.reused = lease.stats.cached_tokens;
         if (reuse_rows_) {  // reported only when resident reuse is on, so the default response is unchanged
             r.x.resident_reported = true;
@@ -914,10 +915,12 @@ private:
     void cycle() {
         const auto op0 = Time::now();
         std::vector<std::uint32_t> order;
+        // Lookup can select an unconsumed pending ID from the last physical row.
+        // Keep the incumbent serial/model boundary when lookup is disabled.
         for (std::uint32_t s = 0; s < slots_; ++s)
             if (plans_[s] && !plans_[s]->prefilling) {
                 const auto action = ms::decode_action(plans_[s]->policy.sched == Sched::interleave && plans_[s]->job.ticket->cancelled(),
-                                                       plans_[s]->pos + 1 >= capacity_);
+                                                       plans_[s]->pos + (pol_.lookup ? 0U : 1U) >= capacity_);
                 if (action != ms::DecodeAction::step) {
                     finish(plans_[s], action == ms::DecodeAction::cancel ? "cancelled" : "context");
                     continue;
@@ -941,7 +944,7 @@ private:
             auto& r = plans_[s];
             const auto first = c.rows;
             const auto lanes_left = n - static_cast<std::uint32_t>(i);
-            const auto rows = std::min<std::uint64_t>((kStepRows - first) / lanes_left, capacity_ - r->pos - 1);
+            const auto rows = std::min<std::uint64_t>((kStepRows - first) / lanes_left, capacity_ - r->pos - (pol_.lookup ? 0U : 1U));
             const auto remaining = static_cast<std::uint32_t>(r->job.job.max_tokens - r->stats.generated_tokens);
             r->drafted = false;
             if (r->chain) r->chain->position(r->last, r->pos);

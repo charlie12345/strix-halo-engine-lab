@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix='mm-observer-', dir=scratch) as temp:
         serve=(tree/'apps/minimax_serve_main.cpp').read_text()
         control=(tree/'src/minimax/serve/minimax_control.hpp').read_text()
         lead=(tree/'src/minimax/serve/minimax_lead.hpp').read_text()
-        extracted = len(serve.splitlines()) <= 5
+        extracted = 'legacy_serve(' in serve or len(serve.splitlines()) <= 5
         if extracted:
             assert cli.count('mm_probe::row(')==2 and 'mm_probe::bytes(eng.rank(), "u32"' in cli
             runtime=(tree/'src/minimax/serve/serve_runtime.cpp').read_text()

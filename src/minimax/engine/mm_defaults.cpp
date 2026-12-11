@@ -885,8 +885,7 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
     o << "STRIX_MM_PF_ASYNC_MIN_ROWS=" << pf_async_min_rows(env("STRIX_MM_PF_ASYNC_MIN_ROWS")) << "\n";
     o << "STRIX_MM_PF_DENSE_TAIL_FIXED=" << (dense_tail_fixed(env) ? 1 : 0) << "\n";
     const char* const prior_value = cli.dspark_prior.empty() ? env("STRIX_MM_DSPARK_PRIOR") : cli.dspark_prior.c_str();
-    const auto prior = cli.app == "serve" ? dspark::serve_prior(prior_value, serve::serve_baseline(env))
-                                          : dspark::parse_prior(prior_value);
+    const auto prior = dspark::serve_prior(prior_value, serve::serve_baseline(env));
     o << "dspark.prior=" << dspark::prior_name(prior) << "\n";
     if (cli.app == "serve") {
         const auto policy = serve_policy(env);

@@ -857,8 +857,9 @@ void test_request_fields() {
         rig.engine.next({{5, kEos}});
         Writer w;
         rig.api.handle(post("/v1/chat/completions", kChat + "," + extra + "}"), w);
-        rig.engine.wait_finished(n);
         check(w.status == 200, "neutral values accepted: " + extra);
+        if (w.status != 200) throw std::runtime_error("expected engine submission: " + w.body);
+        rig.engine.wait_finished(n);
         const auto fixed=rig.engine.sampling();
         check(fixed.temperature==0 && fixed.top_p==1 && fixed.top_k==0 && fixed.min_p==0 && !fixed.seeded && fixed.seed==0,
               "accepted filters/seed retain exact fixed planner input");
@@ -942,6 +943,17 @@ void test_neutral_scoring_fields() {
     }
 }
 
+void test_explicit_sampling_refusal() {
+    Rig rig;
+    mo::MinimaxApiOptions options;
+    options.engine_samples = false;
+    mo::MinimaxApi api(fake_tokenizer(), rig.queue, options, rig.observer);
+    Writer writer;
+    api.handle(post("/v1/chat/completions", kChat + R"(,"temperature":0.7})"), writer);
+    check(writer.status == 400 && rig.engine.finished() == 0,
+          "explicit native sampling refusal never submits a greedy fallback");
+}
+
 void test_scheduler_callback_error() {
     Rig rig;
     mo::MinimaxApiOptions options;
@@ -953,6 +965,7 @@ void test_scheduler_callback_error() {
 }
 
 int main() {
+    test_explicit_sampling_refusal();
     test_scheduler_callback_error();
     test_neutral_scoring_fields();
     test_once_terminal_hooks();

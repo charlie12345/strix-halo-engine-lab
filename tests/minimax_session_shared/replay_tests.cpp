@@ -1,6 +1,9 @@
 // Independent original-source capture and read-only replay of the production
 // scheduler and HTTP handler. Capture is absent from the normal executable.
 #include "minimax/serve/minimax_api.hpp"
+#ifndef MM_CAPTURE_BASELINE
+#include "strix/route_receipt.hpp"
+#endif
 #include <condition_variable>
 #include <fstream>
 #include <regex>
@@ -50,6 +53,12 @@ struct Writer final : sv::HttpResponseWriter {
     bool client_gone() const override {return false;}
 };
 Json http_replay() {
+    // Freeze the legacy envelope without the optional additive route receipt,
+    // as in minimax_api_tests; the recorded response bytes remain untouched.
+#ifndef MM_CAPTURE_BASELINE
+    const bool receipts = strix::route::enabled();
+    strix::route::set_enabled(false);
+#endif
     auto result=Json::array();
     const auto requests=sv::parse_json(read(std::string(MM_FIXTURES)+"/requests.json"));
     for(const auto& req:requests.as_array()) {
@@ -80,6 +89,9 @@ Json http_replay() {
         result.push(std::move(w.output));
     }
     sv::GenerationQueue::test_now=std::chrono::steady_clock::now;
+#ifndef MM_CAPTURE_BASELINE
+    strix::route::set_enabled(receipts);
+#endif
     return result;
 }
 void compare_or_capture(const char* file,const Json& actual) {
@@ -96,6 +108,49 @@ void compare_or_capture(const char* file,const Json& actual) {
 #endif
     need(bytes==read(path),file);
 }
+#ifndef MM_CAPTURE_BASELINE
+// The archive predates the shared selector, queue lookahead removal and nine
+// replacement/additional scenarios. Control/timing/work traces are different schedules;
+// preserve the archive and require the complete observable result of every old
+// input instead. The live policy suite above checks today's control protocol.
+Json observable_trace(const Json& trace) {
+    auto out=Json::object();auto tickets=Json::array();
+    for(const auto& ticket:trace.find("tickets")->as_array()) {
+        auto value=Json::object();
+        for(const char* key:{"id","tokens","finish","error","cached_tokens","prompt_tokens","generated_tokens"}) {
+            need(ticket.find(key)!=nullptr,"missing frozen ticket field");
+            value.set(key,*ticket.find(key));
+        }
+        tickets.push(std::move(value));
+    }
+    out.set("tickets",std::move(tickets));auto queue=Json::object();
+    for(const char* key:{"queued","running","completed","cancelled","failed","prompt_tokens","cached_tokens","generated_tokens"}) {
+        need(trace.find("queue")->find(key)!=nullptr,"missing frozen queue field");
+        queue.set(key,*trace.find("queue")->find(key));
+    }
+    out.set("queue",std::move(queue));return out;
+}
+void compare_frozen_results() {
+    const auto frozen=sv::parse_json(read(std::string(MM_FIXTURES)+"/legacy_trace.json"));
+    // Explicit correspondence, never a search for a matching result. The two
+    // removed concurrency inputs are replayed below at 64/65; new cases occupy
+    // 39, 49/50 and 54..59. A scenario insertion must update this declaration.
+    static constexpr unsigned current[]={
+        0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,
+        20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,
+        64,65,40,41,42,43,44,45,46,47,48,51,52,53,60,61,62,63,66,67,68,69,70};
+    need(frozen.size()==std::size(current) && traces.size()==71,"frozen scenario correspondence changed");
+    for(std::size_t i=0;i<std::size(current);++i) {
+        if(observable_trace(frozen.as_array()[i]).dump()!=observable_trace(traces.as_array()[current[i]]).dump()) {
+#ifdef MM_DIAGNOSTICS
+            std::ofstream f(std::string(MM_DIAGNOSTICS)+"/observable-mismatch.json");
+            f<<observable_trace(frozen.as_array()[i]).dump()<<'\n'<<observable_trace(traces.as_array()[current[i]]).dump()<<'\n';
+#endif
+            throw std::runtime_error("frozen observable scenario "+std::to_string(i));
+        }
+    }
+}
+#endif
 }
 void minimax_replay_submitted() {std::lock_guard lock(submitted_mutex);++submission_hooks;submitted=true;submitted_cv.notify_all();}
 void minimax_replay_tokens(sv::GenerationTicket* t,std::span<const std::uint32_t> ids) {
@@ -184,9 +239,24 @@ int main(int argc,char** argv) {
                 if(std::to_integer<unsigned char>(probe.last_wire[i])!=expected[i])std::cerr<<' '<<i;
             std::cerr<<'\n';
         }
+#ifndef MM_CAPTURE_BASELINE
+        // Original archive inputs 39/40, replaced by the newer concurrent-arm
+        // tests in the live suite. Preserve their original request allowances;
+        // the shared selector uses token context rather than prompt_text hints.
+        for(bool burst:{false,true}) {
+            Scenario s(ms::Sched::interleave);s.engine.dd=&s.engine;
+            s.submit(0,1,100,burst ? 10U : 100U);s.submit(burst ? 0 : 1800,2,100,10);
+            (void)s.run();
+        }
+#endif
         const auto http=http_replay();
-        compare_or_capture("legacy_expected.json",http);compare_or_capture("legacy_trace.json",traces);
-        std::cout<<"MiniMax frozen traces and HTTP/SSE bytes matched: "<<traces.as_array().size()<<" control scenarios and "<<http.as_array().size()<<" HTTP/SSE replies\n";
+        compare_or_capture("legacy_expected.json",http);
+#ifdef MM_CAPTURE_BASELINE
+        compare_or_capture("legacy_trace.json",traces);
+#else
+        compare_frozen_results();
+#endif
+        std::cout<<"MiniMax frozen observable results and HTTP/SSE bytes matched: "<<traces.as_array().size()<<" control scenarios and "<<http.as_array().size()<<" HTTP/SSE replies\n";
         return policy_result;
     }catch(const std::exception& e){std::cerr<<"MiniMax replay failure: "<<e.what()<<'\n';return 1;}
 }

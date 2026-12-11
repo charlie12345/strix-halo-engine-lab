@@ -176,8 +176,10 @@ MinimaxApi::MinimaxApi(ApiTokenizer tokenizer, sv::GenerationQueue& queue, Minim
     config.deployment=shared_options->deployment;
     config.default_thinking=false;
     config.sessions_enabled=shared_options->session_enabled;
-    if (shared_options->engine_samples)
-        config.sampling_policy = *shared_options->engine_samples ? "sampling-v1" : "reject";
+    // An absent capability retains the legacy fixed-greedy API contract. Native
+    // services supply an explicit capability and refuse unsupported sampling.
+    config.sampling_policy = !shared_options->engine_samples ? "greedy" :
+        *shared_options->engine_samples ? "sampling-v1" : "reject";
     config.compact_chat_envelope=true;
     config.timed_completion_envelope=true;
     config.exact_max_tokens=true;

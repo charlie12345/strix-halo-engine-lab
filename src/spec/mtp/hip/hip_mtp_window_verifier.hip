@@ -1469,7 +1469,8 @@ HipMtpVerifiedTargetRows HipMtpWindowVerifier::verify(SerialSessionContext& sess
     i.busy=true;bool attempted_target=false;
     try {
         if(use_window && i.prefix) {
-            // Resident admission excludes PLE. The previous window completed
+            // Resident admission includes PLE windows (eager resident only; the
+            // resident graph excludes them). The previous window completed
             // before commit and its deferred GDN bank is shared by the owners.
             if(!resident) i.fence_previous_owner(owner);
             auto& previous=i.window_base;previous=session;

@@ -295,7 +295,129 @@ void test_off_switches() {
     }
 }
 
+// Value of `key` in a resolved environment, "<unset>" when absent: a missing key is a reported failure, not a throw.
+std::string value_of(const std::map<std::string, std::string>& e, const std::string& key) {
+    const auto it = e.find(key);
+    return it == e.end() ? std::string("<unset>") : it->second;
+}
+// The "packs <kind> ..." line of --print-effective-config.
+std::string packs_line(const pd::Resolved& r, const std::string& kind) {
+    for (const auto& line : r.packs)
+        if (line.rfind(kind + " ", 0) == 0) return line;
+    return "<none>";
+}
+bool contains(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+void check_mixb(const std::map<std::string, std::string>& e, const std::string& what) {
+    check(value_of(e, "STRIX_DS41_TRELLIS") == PACKS + "/ours-K4", what + ": TRELLIS = ours-K4");
+    check(value_of(e, "STRIX_DS41_TRELLIS_MIX") == "head=" + PACKS + "/ours-K5", what + ": TRELLIS_MIX = head=ours-K5");
+    check(value_of(e, "STRIX_DS41_TRELLIS_SITES") == "all", what + ": TRELLIS_SITES = all");
+    check(value_of(e, "STRIX_DS41_TRELLIS_DENSE_FULL") == "1", what + ": TRELLIS_DENSE_FULL = 1");
+    check(value_of(e, "STRIX_DS41_TRELLIS_HEADOUT") == "1", what + ": TRELLIS_HEADOUT = 1");
+}
+
 void test_fallbacks() {
+    for (const bool overlay : {false, true}) {
+        World w;
+        if (!overlay) w.files.erase(PACKS + "/c-u6.gguf");
+        const std::string arm = overlay ? "with overlay" : "without overlay";
+        for (const auto app : {pd::App::rank, pd::App::batch, pd::App::serve}) {
+            const auto r = w.run(app, {MODEL});
+            const auto e = env_of(r);
+            const auto name = std::string(pd::app_name(app)) + " " + arm;
+            check(e.count("STRIX_DS41_OVERLAY") == static_cast<std::size_t>(overlay), name + ": overlay discovery independent");
+            check_mixb(e, name + ": mixB discovery");
+            check(contains(packs_line(r, "trellis"), "trellis source=discovered k4=" + PACKS + "/ours-K4 k5=" + PACKS + "/ours-K5"),
+                  name + ": trellis provenance\n" + pd::describe(app, r));
+            check(contains(packs_line(r, "overlay"), overlay ? "overlay source=discovered path=" + PACKS + "/c-u6.gguf"
+                                                             : std::string("overlay source=missing reason=c-u6.gguf not found in")),
+                  name + ": overlay provenance\n" + pd::describe(app, r));
+            check(contains(pd::describe(app, r), "packs " + packs_line(r, "trellis") + "\n"), name + ": printed by describe()");
+        }
+        w.env["STRIX_DS41_TRELLIS"] = "0";
+        const auto off = w.run(pd::App::serve, {MODEL});
+        check(!env_of(off).count("STRIX_DS41_TRELLIS_MIX"), arm + ": mixB off without overlay dependency");
+        check(packs_line(off, "trellis") == "trellis source=off reason=STRIX_DS41_TRELLIS=0", arm + ": trellis off provenance");
+        w.env.clear();
+        w.build.trellis_dense_r1 = false;
+        const auto no_lib = w.run(pd::App::serve, {MODEL});
+        check(!env_of(no_lib).count("STRIX_DS41_TRELLIS"), arm + ": mixB requires dense_r1");
+        check(packs_line(no_lib, "trellis") == "trellis source=off reason=build has no dense_r1 trellis library",
+              arm + ": no dense_r1 provenance");
+        w.build.trellis_dense_r1 = true;
+        // Partial packs: either directory alone leaves mix-B off and the overlay as discovered.
+        for (const std::string missing : {"ours-K4", "ours-K5"}) {
+            World p = w;
+            p.dirs.erase(PACKS + "/" + missing);
+            const auto r = p.run(pd::App::serve, {MODEL});
+            const auto e = env_of(r);
+            check(!e.count("STRIX_DS41_TRELLIS") && !e.count("STRIX_DS41_TRELLIS_MIX") && !e.count("STRIX_DS41_TRELLIS_SITES"),
+                  arm + ": mixB needs both packs (missing " + missing + ")");
+            check(e.count("STRIX_DS41_OVERLAY") == static_cast<std::size_t>(overlay),
+                  arm + ": missing " + missing + " leaves overlay independent");
+            check(contains(packs_line(r, "trellis"),
+                           "trellis source=missing reason=mix-B needs both ours-K4/ and ours-K5/: " + missing + "/;"),
+                  arm + ": missing " + missing + " provenance\n" + pd::describe(pd::App::serve, r));
+            bool noticed = false;
+            for (const auto& n : r.notices)
+                noticed = noticed || (contains(n, "optional packs missing (not found:") && contains(n, " " + missing + "/"));
+            check(noticed, arm + ": missing " + missing + " notice");
+        }
+    }
+    {
+        World w;  // explicit STRIX_DS41_TRELLIS_MIX alone: discovery binds K4 and keeps the user's mix
+        w.env["STRIX_DS41_TRELLIS_MIX"] = "head=/elsewhere/K5";
+        const auto r = w.run(pd::App::rank, {MODEL});
+        const auto e = env_of(r);
+        check(value_of(e, "STRIX_DS41_TRELLIS") == PACKS + "/ours-K4", "explicit MIX: K4 discovered");
+        check(!e.count("STRIX_DS41_TRELLIS_MIX"), "explicit MIX: not overwritten (the user's value stays in the environment)");
+        check(contains(packs_line(r, "trellis"), " mix=explicit "), "explicit MIX: provenance names it\n" + pd::describe(pd::App::rank, r));
+    }
+    {
+        World w;  // explicit STRIX_DS41_TRELLIS: no discovery, provenance explicit
+        w.env["STRIX_DS41_TRELLIS"] = "/elsewhere/K4";
+        const auto r = w.run(pd::App::batch, {MODEL});
+        check(!env_of(r).count("STRIX_DS41_TRELLIS_MIX"), "explicit TRELLIS: no discovered mix");
+        check(packs_line(r, "trellis") == "trellis source=explicit path=/elsewhere/K4", "explicit TRELLIS provenance");
+    }
+    {
+        World w;  // prefill app: overlay only, never trellis
+        const auto r = w.run(pd::App::prefill, {MODEL});
+        const auto e = env_of(r);
+        check(value_of(e, "STRIX_DS41_OVERLAY") == PACKS + "/c-u6.gguf" && !e.count("STRIX_DS41_TRELLIS"), "prefill: overlay, no trellis");
+        check(packs_line(r, "trellis") == "trellis source=off reason=prefill app (EP prefill keeps the dense path)",
+              "prefill: trellis provenance");
+    }
+    {
+        // Unreadable overlay: the process probe reports a path it cannot open as no file (here: a directory in its
+        // place). mix-B stays, the overlay is missing.
+        World w;
+        w.files.erase(PACKS + "/c-u6.gguf");
+        w.dirs.insert(PACKS + "/c-u6.gguf");
+        const auto r = w.run(pd::App::serve, {MODEL});
+        const auto e = env_of(r);
+        check(!e.count("STRIX_DS41_OVERLAY") && !e.count("STRIX_DS41_CB4"), "unreadable overlay: not bound");
+        check_mixb(e, "unreadable overlay");
+        check(contains(packs_line(r, "overlay"), "overlay source=missing"), "unreadable overlay provenance");
+    }
+    {
+        World w;  // STRIX_DS41_PACKS=0, STRIX_DS41_BASELINE=1, explicit / zero overlay: provenance off / baseline / explicit
+        w.env["STRIX_DS41_PACKS"] = "0";
+        const auto off = w.run(pd::App::serve, {MODEL});
+        check(packs_line(off, "overlay") == "overlay source=off reason=STRIX_DS41_PACKS=0" &&
+                  packs_line(off, "trellis") == "trellis source=off reason=STRIX_DS41_PACKS=0",
+              "STRIX_DS41_PACKS=0 provenance");
+        w.env = {{"STRIX_DS41_BASELINE", "1"}};
+        const auto base = w.run(pd::App::serve, {MODEL});
+        check(contains(packs_line(base, "overlay"), "overlay source=baseline") &&
+                  contains(packs_line(base, "trellis"), "trellis source=baseline"),
+              "baseline provenance");
+        w.env = {{"STRIX_DS41_OVERLAY", "0"}};
+        check(packs_line(w.run(pd::App::rank, {MODEL}), "overlay") == "overlay source=off reason=STRIX_DS41_OVERLAY=0",
+              "overlay off provenance");
+        w.env = {{"STRIX_DS41_OVERLAY", "/elsewhere/c-u6.gguf"}};
+        check(packs_line(w.run(pd::App::rank, {MODEL}), "overlay") == "overlay source=explicit path=/elsewhere/c-u6.gguf",
+              "overlay explicit provenance");
+    }
     {
         World w;  // no packs: the plain Q2 identity, one notice, nothing fails
         w.dirs = {MD};

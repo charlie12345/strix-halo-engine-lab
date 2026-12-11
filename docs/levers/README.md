@@ -2007,7 +2007,7 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_PROMPT_MOE_WMMA` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_QWEN_PROMPT_MOE_WMMA_BF16` | flag | off | profile | **UNDOCUMENTED** |
 | `STRIX_QWEN_ROPE_YARN` | text | site | unclassified | `docs/reference/qwen-yarn-host-table.md` |
-| `STRIX_QWEN_SCREENED_LM_HEAD` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_QWEN_SCREENED_LM_HEAD` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_SHARED_DOWN_NARROW` | flag | on | unclassified | `docs/README.md` |
 | `STRIX_QWEN_YARN_MTP` | text | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_RECURRENT_STATE` | text | site | fast | `docs/engine/recurrent-state.md` |

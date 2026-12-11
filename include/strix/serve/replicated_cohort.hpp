@@ -245,6 +245,9 @@ public:
 
 private:
     void abort_replica(const char* reason) noexcept;
+    // Runs rank 0's half of a call already published to rank 1. Rank 1 may be inside the backend's collective (a tensor
+    // pair's prefill gathers), so a local failure aborts the link before it propagates, as verify does.
+    void run_published(const std::function<void()>& local, const char* reason);
     void check_open() const;  // runtime_error after an abort, logic_error after close()
     void send(std::uint32_t op, std::uint32_t arg, std::uint32_t flag, std::span<const std::uint32_t> body);
     void defer(std::uint32_t kind, std::span<const std::uint32_t> head, std::span<const std::uint32_t> body);

@@ -174,6 +174,7 @@ public:
     std::uint32_t rows_per_forward() const override { return rows_; }
     std::uint32_t max_positions() const override { return 1U << 20U; }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+        if (on_prefill) on_prefill();
         if (first) ctx_.at(lane).clear();
         ctx_.at(lane).insert(ctx_[lane].end(), tokens.begin(), tokens.end());
         log.push_back("P" + std::to_string(lane) + (first ? "f:" : ":") + join(tokens));
@@ -252,6 +253,7 @@ public:
         log.push_back("K" + std::to_string(lane) + ":" + join(committed));
     }
     void prefill_group(std::span<const CohortPrompt> members) override {
+        if (on_prefill) on_prefill();
         std::string rec = "G";
         for (const auto& m : members) {
             if (m.first) ctx_.at(m.lane).clear();
@@ -300,6 +302,7 @@ public:
     bool positional = false;
     std::vector<std::vector<std::uint32_t>> resident;
     std::function<void()> on_verify;
+    std::function<void()> on_prefill;
     bool restores = true;  // false: this rank's store cannot restore (a diverging replica)
     bool whole = false;    // prefill_emits_first: restore may return the whole prompt
     const std::vector<std::vector<std::uint32_t>>& state() const { return ctx_; }
@@ -1532,6 +1535,55 @@ void run_verify_backend_failure() {
     }
 }
 
+// A rank 0 prefill failure after the call reached rank 1 (a tensor pair's prefill is collective: rank 1 waits in its
+// gathers): rank 0 aborts the link before it rethrows, so rank 1 leaves its collective instead of waiting for the
+// transport timeout. Every prefill entry (whole, scoped, group, request) takes the same path.
+void run_prefill_backend_failure(int entry) {
+    Pair link;
+    FakeBackend be0(1, 4, 23), be1(1, 4, 23);
+    be0.on_prefill = [] { throw std::runtime_error("rank 0 prefill failed"); };
+    be1.on_prefill = [&] {
+        std::byte unused{};
+        link.t1.receive({&unused, 1});  // Simulate waiting for rank 0 inside the backend collective.
+    };
+    Follower follower;
+    follower.start(be1, link.t1, {});
+    const std::string name = "prefill backend " + std::to_string(entry) + ": ";
+    {
+        ReplicatedCohort rep(be0, link.t0);
+        const std::vector<std::uint32_t> prompt{3, 4, 5};
+        bool rethrew = false;
+        try {
+            if (entry == 0) rep.prefill(0, prompt, true);
+            else if (entry == 1) rep.prefill_scoped(0, prompt, true, prompt.size());
+            else {
+                const CohortPrompt member{0, prompt, true};
+                rep.prefill_group({&member, 1});
+            }
+        } catch (const std::runtime_error& e) {
+            rethrew = std::string_view(e.what()) == "rank 0 prefill failed";
+        }
+        check(rethrew && rep.rounds() == 1, name + "rank 0 rethrows the failure after publishing");
+        bool aborted = false;
+        {
+            std::lock_guard lock(link.wire->m);
+            aborted = link.wire->aborted;
+        }
+        check(aborted, name + "rank 0 aborts the link");
+        if (!aborted) link.t0.abort("test cleanup");
+        bool refused = false;
+        try {
+            rep.keepalive();
+        } catch (const std::runtime_error& e) {
+            refused = std::string_view(e.what()) == "cohort replica: link aborted by an earlier failure";
+        } catch (const std::logic_error&) {
+        }
+        check(refused, name + "rank 0 refuses further work as a backend failure");
+        follower.thread.join();
+        check(follower.error == "link aborted: rank 0 prefill failed", name + "rank 1 exits its collective");
+    }
+}
+
 // A rank 0 verify failure inside the decoder on a pair: every lane of the forward fails cleanly (its result is taken,
 // rank 0's lane is freed), the decoder keeps stepping, a later request fails as a backend failure without touching the
 // dead link, and close() after the abort does not throw.
@@ -1916,6 +1968,7 @@ int main() {
     run_score_reads(wire.t0, wire.t1);
     run_verify_allocation_failure();
     run_verify_backend_failure();
+    for (int entry = 0; entry < 3; ++entry) run_prefill_backend_failure(entry);
     run_decoder_pair_failure();
     run_exchange_abort_allocation_failure();
     run_callbackless_exchange_rejection();

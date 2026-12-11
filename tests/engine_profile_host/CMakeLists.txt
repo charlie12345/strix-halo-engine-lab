@@ -89,3 +89,5 @@ set_tests_properties(strix-cluster-serve-cli-parity-tests PROPERTIES
 profile_host_test(strix-job-sampling-tests "${STRIX_ROOT}/tests/job_sampling_tests.cpp"
     "${STRIX_ROOT}/src/token_sampling.cpp" "${STRIX_ROOT}/src/spec/verify/speculation_rng.cpp")
 set_tests_properties(strix-job-sampling-tests PROPERTIES ENVIRONMENT "STRIX_SAMPLING_REQUEST_IDENTITY=single")
+
+profile_host_test(strix-selected-row-split-tests "${STRIX_ROOT}/tests/selected_row_split_cpu_tests.cpp")

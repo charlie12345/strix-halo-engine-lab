@@ -646,6 +646,7 @@ bool ReplicatedCohort::restore_lane(std::uint32_t lane, const session::RankState
     if (lane < binds_.size()) bound = binds_[lane];
     release(lane);
     if (bound.bound) bind_lane(lane, bound.request_id, bound.traits);
+    if (bound.sampler) bind_sampler(lane, bound.sampler);
     return false;
 }
 
@@ -686,6 +687,13 @@ void ReplicatedCohort::bind_lane(std::uint32_t lane, std::uint64_t request_id, s
         send(kOpFlush, 0U, 0U, {});
         local_.bind_lane(lane, request_id, traits);
     }
+}
+
+void ReplicatedCohort::bind_sampler(std::uint32_t lane, const std::shared_ptr<TokenSampler>& sampler) {
+    check_open();
+    if (lane >= binds_.size()) binds_.resize(std::size_t{lane} + 1U);
+    binds_[lane].sampler = sampler;
+    local_.bind_sampler(lane, sampler);  // rank-local: no record, no wire word
 }
 
 void ReplicatedCohort::control(std::span<const std::uint32_t> words) {
@@ -795,7 +803,10 @@ void ReplicatedCohort::prefill_request(std::uint32_t lane, std::span<const std::
 
 void ReplicatedCohort::release(std::uint32_t lane) {
     if (lane < prompt_sent_.size()) prompt_sent_[lane] = 0U;
-    if (lane < binds_.size()) binds_[lane].bound = false;
+    if (lane < binds_.size()) {
+        binds_[lane].bound = false;
+        binds_[lane].sampler.reset();
+    }
     if (aborted_) {  // nothing to tell a dead peer; rank 0's lane is still freed
         local_.release(lane);
         return;

@@ -231,6 +231,10 @@ public:
     // next message (local_ops) or go as their own message, and rank 1's backend receives the same call with the same
     // words (a 64-bit request id travels as two words) at the same point in the call sequence.
     void bind_lane(std::uint32_t lane, std::uint64_t request_id, std::span<const std::uint32_t> traits) override;
+    // A sampled request's sampler binds rank 0's lane only and sends nothing: rank 0 decides every sampled id and the
+    // ids reach rank 1 as prompt / verify rows. A backend that samples on the device with collective_reads makes
+    // rank 1 build its own equal sampler from the policy sent by sample_final / sample_round.
+    void bind_sampler(std::uint32_t lane, const std::shared_ptr<TokenSampler>& sampler) override;
     void control(std::span<const std::uint32_t> words) override;
 
     // Delivers the queued commits / releases with no forward (an idle heartbeat for transports with a timeout).
@@ -277,6 +281,7 @@ private:
         bool bound = false;
         std::uint64_t request_id = 0;
         std::vector<std::uint32_t> traits;
+        std::shared_ptr<TokenSampler> sampler;  // rank 0 only (bind_sampler), bound again after a refused restore
     };
     std::set<std::uint64_t> lane_live_, peer_absent_;
     std::vector<Bind> binds_;

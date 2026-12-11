@@ -270,6 +270,11 @@ public:
         log.push_back("X" + join(words));
         ++controls;
     }
+    // Not logged: the binding is rank 0's alone, so the two ranks' call logs stay comparable.
+    void bind_sampler(std::uint32_t lane, const std::shared_ptr<strix::TokenSampler>& sampler) override {
+        bound_samplers.emplace_back(lane, sampler);
+    }
+    std::vector<std::pair<std::uint32_t, std::shared_ptr<strix::TokenSampler>>> bound_samplers;
     // The prompt length each scoped slice carried (a route chosen by it), then the plain prefill.
     void prefill_scoped(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
                         std::uint64_t prompt_tokens) override {
@@ -1332,6 +1337,45 @@ void run_bind_control(bool local_ops) {
           name + ": control message count (" + std::to_string(follower.rounds) + ")");
 }
 
+// bind_sampler binds rank 0's lane only: the same object reaches rank 0's backend, rank 1's backend never sees it, and
+// the wire carries no word for it (same control messages as the run without it; rank 1's call log equals rank 0's).
+void run_bind_sampler(bool local_ops) {
+    const std::string name = std::string("bind sampler (") + (local_ops ? "local" : "sent") + ")";
+    Pair link;
+    FakeBackend be0(2, 8, 23), be1(2, 8, 23);
+    ReplicaOptions options;
+    options.local_ops = local_ops;
+    Follower follower;
+    follower.start(be1, link.t1, options);
+    strix::TokenSamplingPolicy policy;
+    policy.temperature = 1.0F;
+    const auto sampler = std::make_shared<strix::TokenSampler>(policy);
+    const std::vector<std::uint32_t> p = {1, 2, 3};
+    {
+        ReplicatedCohort rep(be0, link.t0, options);
+        rep.bind_sampler(1, sampler);
+        rep.prefill(1, p, true);
+        const CohortGroup groups[1] = {{1, 1}};
+        const std::uint32_t tokens[1] = {4};
+        std::uint32_t top[1] = {};
+        rep.verify(groups, tokens, top);
+        const std::uint32_t accept[1] = {1};
+        rep.commit(accept);
+        rep.release(1);
+        rep.close();
+    }
+    follower.thread.join();
+    check(follower.error.empty(), name + ": rank 1 finished cleanly (" + follower.error + ")");
+    check(be0.bound_samplers.size() == 1U && be0.bound_samplers.front().first == 1U &&
+              be0.bound_samplers.front().second == sampler,
+          name + ": rank 0's lane received the request's sampler");
+    check(be1.bound_samplers.empty(), name + ": rank 1 is never bound");
+    check(be0.log == be1.log, name + ": rank 1 saw rank 0's exact call sequence");
+    // local: prefill + verify + close; sent: also commit and release. No message for the binding.
+    check(follower.rounds == (local_ops ? 3U : 5U),
+          name + ": control message count (" + std::to_string(follower.rounds) + ")");
+}
+
 // A scoped prefill carries the whole prompt's length to rank 1 (a route chosen by it is the same on both ranks), also
 // across follow-up frames and for a 64-bit length; prompt cuts and the batch verify rectangle are rank 0's answers.
 void run_scoped_prefill(bool local_ops) {
@@ -1932,6 +1976,8 @@ int main() {
     run_frames();
     run_bind_control(true);
     run_bind_control(false);
+    run_bind_sampler(true);
+    run_bind_sampler(false);
     run_scoped_prefill(true);
     run_scoped_prefill(false);
     run_stepped_request(true);

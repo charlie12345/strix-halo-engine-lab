@@ -61,6 +61,24 @@ inline void build_matrix(const Row& row, unsigned in, unsigned n, unsigned pair_
         }
     }
 }
+// The steps of build_matrix only (no codes): the same rotated block and the same weight_step, so every step is bitwise
+// build_matrix's (a streamed image encodes its codes at these steps on the device).
+template <class Row>
+inline void build_steps(const Row& row, unsigned in, unsigned n, unsigned pair_rows, rot::WeightRule rule, float* steps) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    std::vector<float> w(in);
+    float v[rot::kBlock];
+    for (unsigned c = 0; c < n; ++c) {
+        row(pair_rows != 0U ? rot::paired_column(c, pair_rows) : c, w.data());
+        for (unsigned b = 0; b < in / rot::kBlock; ++b) {
+            for (unsigned i = 0; i < rot::kBlock; ++i) v[i] = w[std::size_t{b} * rot::kBlock + i];
+            core::a4_tiles::fwht128(v);
+            steps[step_index(b, c, n)] = rot::weight_step(v, rule);
+        }
+    }
+}
 // CPU reference of one output (iu4a4_rot::dot on an image in the staged step order). Compile without FP contraction.
 [[nodiscard]] inline float dot(const std::int8_t* acodes, const std::uint8_t* u, float base, const std::uint8_t* codes,
                                const float* steps, unsigned in, unsigned n, unsigned col) {
@@ -422,6 +440,73 @@ inline hipError_t enqueue_stream_matrix(const Src& src, unsigned experts, unsign
     return hipGetLastError();
 }
 
+// iu4a4_rot::weight_step in the lane form of the rotation (a half-wave holds one rotated block, lane `sub` its inputs
+// 8 sub .. 8 sub + 7; all 16 lanes active), bit for bit: the block maximum is order-free (a NaN never wins a comparison),
+// and every candidate's error is summed in ascending input order, one running sum handed from lane to lane (lane l extends
+// it by its 8 terms, in order). Every lane returns the block's step.
+__device__ __forceinline__ float lane_weight_step(const float (&v)[8], rot::WeightRule rule) {
+#pragma clang fp contract(off)
+    float amax = 0.0F;
+#pragma unroll
+    for (unsigned j = 0; j < 8U; ++j) amax = core::a4_tiles::fabs_(v[j]) > amax ? core::a4_tiles::fabs_(v[j]) : amax;
+#pragma unroll
+    for (unsigned d = 1; d < 16U; d *= 2U) {
+        const float o = __shfl_xor(amax, static_cast<int>(d), 32);
+        amax = o > amax ? o : amax;
+    }
+    float step = core::integer_math::a4_step_f(amax);
+    if (rule != rot::WeightRule::mse_clip) return step;
+    float best = 0.0F;
+    for (unsigned c = 0; c < core::integer_math::kA4ClipSteps; ++c) {
+        const float s = core::integer_math::a4_step_f(amax * core::integer_math::a4_clip_ratio(c));
+        float dd[8];
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const float d = v[j] - s * static_cast<float>(core::integer_math::a4_code_f(v[j], s));
+            dd[j] = d * d;
+        }
+        float acc = 0.0F;
+        for (unsigned l = 0; l < 16U; ++l) {
+            float t = acc;
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j) t += dd[j];
+            acc = __shfl(t, static_cast<int>(l), 16);
+        }
+        if (c == 0U || acc < best) {  // strict: the first (widest) candidate wins a tie; a NaN error never wins
+            best = acc;
+            step = s;
+        }
+    }
+    return step;
+}
+// The resident steps of a streamed image on the device: stream_codes_kernel's items (the same source decode and lane
+// rotation), the step of each block searched under `rule` (lane_weight_step) instead of read. Bitwise build_matrix's steps
+// on the same source values, so the codes the pass encodes at them are the resident build's codes.
+template <class Src>
+__global__ __launch_bounds__(256) void stream_steps_kernel(Src src, unsigned in, unsigned n, float* __restrict__ steps,
+                                                           std::size_t step_stride, rot::WeightRule rule) {
+#pragma clang fp contract(off)
+    const unsigned item = blockIdx.x * 16U + threadIdx.x / 16U;
+    const unsigned sub = threadIdx.x % 16U, blocks = in / rot::kBlock, e = blockIdx.y;
+    if (item >= n * blocks) return;  // a whole half-wave: the shuffles below stay inside live halves
+    const unsigned col = item % n, b = item / n;
+    float v[8];
+    column_run8(src.column(e, col, b), sub * 8U, v, 0);
+    core::a4_tiles::Emu<32U, true>::fwht(v);
+    const float step = lane_weight_step(v, rule);
+    if (sub == 0U) steps[std::size_t{e} * step_stride + step_index(b, col, n)] = step;
+}
+template <class Src>
+inline hipError_t enqueue_stream_steps_matrix(const Src& src, unsigned experts, unsigned in, unsigned n, float* steps,
+                                              rot::WeightRule rule, hipStream_t s) {
+    if (experts == 0U || experts > 65535U || !steps || !rot::dense_shape(in, n)) return hipErrorInvalidValue;
+    const std::size_t items = std::size_t(n) * (in / rot::kBlock);
+    if (items > 0xFFFFFFFFULL - 15U) return hipErrorInvalidValue;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (stream_steps_kernel<Src>), dim3(static_cast<unsigned>((items + 15U) / 16U), experts), dim3(256), 0,
+                         s, src, in, n, steps, grouped_iu4_g64::rot_step_count(in, n), rule);
+    return hipGetLastError();
+}
+
 // Stored GGUF expert banks: expert e, row r of a matrix at base + e * expert_bytes + r * row_bytes (row = one output).
 struct StoredMatrix {
     const std::uint8_t* base{};
@@ -531,6 +616,40 @@ inline hipError_t enqueue_stream_gguf(const StoredExperts& w, unsigned experts, 
     case T:                                                                                                                    \
         return enqueue_stream_matrix(GgufDownSource<T>{w.down, inter, w.folds}, experts, inter, hidden, scratch + l.down_codes, \
                                      down_steps, s);
+        STRIX_W4A4_STREAM_GGUF_TYPES(STRIX_W4A4_STREAM_CASE)
+#undef STRIX_W4A4_STREAM_CASE
+        default: return hipErrorInvalidValue;
+    }
+}
+// The layer's resident step table (step_table_floats floats, the order of stream_image) searched on the device from the
+// stored experts on stream s: gate / up under gate_up_rule, down under down_rule (down = false: gate / up only). The
+// steps of a host build_matrix (or step_table_from_gguf) of the same decoded values (folds in the host order), bit for
+// bit; no host copy of the experts, no synchronisation. A template, so a translation unit that never calls it emits none
+// of its kernels.
+template <class = void>
+inline hipError_t enqueue_stream_gguf_steps(const StoredExperts& w, unsigned experts, unsigned hidden, unsigned inter, bool down,
+                                            rot::WeightRule gate_up_rule, rot::WeightRule down_rule, float* steps, hipStream_t s) {
+    if (!steps || !supported(hidden, inter) || !w.gate.base || !w.up.base || (down && !w.down.base) || !gguf_streamable(w.gate_up_type) ||
+        (down && !gguf_streamable(w.down_type)))
+        return hipErrorInvalidValue;
+    float* down_steps = steps + std::size_t{experts} * grouped_iu4_g64::rot_step_count(hidden, 2U * inter);
+    hipError_t status = hipErrorInvalidValue;
+    switch (w.gate_up_type) {
+#define STRIX_W4A4_STREAM_CASE(T)                                                                                                    \
+    case T:                                                                                                                          \
+        status = enqueue_stream_steps_matrix(GgufPairedSource<T>{w.gate, w.up, hidden, inter, w.folds}, experts, hidden, 2U * inter, \
+                                             steps, gate_up_rule, s);                                                                \
+        break;
+        STRIX_W4A4_STREAM_GGUF_TYPES(STRIX_W4A4_STREAM_CASE)
+#undef STRIX_W4A4_STREAM_CASE
+        default: break;
+    }
+    if (status != hipSuccess || !down) return status;
+    switch (w.down_type) {
+#define STRIX_W4A4_STREAM_CASE(T)                                                                                            \
+    case T:                                                                                                                  \
+        return enqueue_stream_steps_matrix(GgufDownSource<T>{w.down, inter, w.folds}, experts, inter, hidden, down_steps, \
+                                           down_rule, s);
         STRIX_W4A4_STREAM_GGUF_TYPES(STRIX_W4A4_STREAM_CASE)
 #undef STRIX_W4A4_STREAM_CASE
         default: return hipErrorInvalidValue;

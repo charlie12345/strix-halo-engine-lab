@@ -41,9 +41,17 @@ constexpr unsigned verify_tile_rows(unsigned rows, unsigned top_k) {
 }
 
 // Limit the plan to assignments whose expert is resident on this rank. Slot indices still address the original route.
+// count / holds / local: the rank's expert count, whether it holds bank id `id`, and that id's index in a rank-local
+// image (holds(id) only); whole: the range is the bank of `experts`.
 struct OwnerRange {
     unsigned first, end;
+    [[nodiscard]] constexpr unsigned count() const noexcept { return end - first; }
+    [[nodiscard]] constexpr bool holds(unsigned id) const noexcept { return id >= first && id < end; }
+    [[nodiscard]] constexpr unsigned local(unsigned id) const noexcept { return id - first; }
+    [[nodiscard]] constexpr bool whole(unsigned experts) const noexcept { return first == 0U && end == experts; }
 };
+// A range a rank-local pass over a bank of `experts` admits: non-empty and inside the bank.
+[[nodiscard]] constexpr bool admits(OwnerRange o, unsigned experts) noexcept { return o.first < o.end && o.end <= experts; }
 
 struct Tables {
     unsigned *offsets, *touched, *experts, *begins, *rows, *slots, *tile_count, *failure;
@@ -104,6 +112,21 @@ struct OwnedPolicy : Policy<Experts, TopK> {
     }
 };
 
+// OwnedPolicy over a plan table wider than the bank (a padded table, Experts >= bank): an id at or past the bank fails
+// the plan (kInvalid, before the range test), as an id past the table does, so a separate bank check is not needed.
+template <unsigned Experts, unsigned TopK>
+struct BankOwnedPolicy : OwnedPolicy<Experts, TopK> {
+    using Owned = OwnedPolicy<Experts, TopK>;
+    struct View : Owned::View {
+        unsigned bank;
+    };
+    template <bool Certificate>
+    __device__ static bool invalid(const View& v, unsigned, unsigned, unsigned id, unsigned, bool&) {
+        return id >= v.bank;
+    }
+    __device__ static bool kept(const View& v, unsigned row, unsigned slot) { return Owned::kept(v, row, slot); }
+};
+
 template <unsigned Experts, unsigned TopK>
 using Planner = device_plan::PackedPlan<Policy<Experts, TopK>>;
 
@@ -117,15 +140,17 @@ constexpr std::size_t words(unsigned rows, unsigned min_rows_per_tile) {
 }
 
 // Slices `buffer` (words<Experts, TopK>(capacity, min_rows_per_tile) words), plans `rows` <= capacity rows of ids and
-// returns the tables. cap = rows per tile (>= min_rows_per_tile).
-template <unsigned Experts, unsigned TopK>
+// returns the tables. cap = rows per tile (>= min_rows_per_tile). Bank (owner plans, <= Experts): ids at or past it fail
+// the plan (BankOwnedPolicy, a padded table); Bank == Experts (the default) is the OwnedPolicy plan.
+template <unsigned Experts, unsigned TopK, unsigned Bank = Experts>
 inline hipError_t enqueue(const std::uint32_t* ids, unsigned rows, unsigned capacity, unsigned cap, unsigned min_rows_per_tile,
                           unsigned* buffer, Tables& out, hipStream_t stream,
                           std::optional<OwnerRange> owner = std::nullopt) {
+    static_assert(Bank != 0U && Bank <= Experts);
     using Plan = Planner<Experts, TopK>;
     if (rows == 0U || rows > capacity || rows > 65535U || cap < min_rows_per_tile || min_rows_per_tile == 0U)
         return hipErrorInvalidValue;
-    if (owner && (owner->first > owner->end || owner->end > Experts)) return hipErrorInvalidValue;
+    if (owner && (owner->first > owner->end || owner->end > Bank)) return hipErrorInvalidValue;
     const std::size_t assignments = std::size_t{capacity} * TopK, tiles = tile_capacity(capacity, TopK, Experts, min_rows_per_tile);
     unsigned* at = buffer;
     unsigned* const scratch = at;
@@ -138,6 +163,13 @@ inline hipError_t enqueue(const std::uint32_t* ids, unsigned rows, unsigned capa
     out.slots = at; at += assignments;
     out.tile_count = at++;
     out.failure = at++;
+    if constexpr (Bank < Experts) {
+        if (owner) {
+            using Banked = BankOwnedPolicy<Experts, TopK>;
+            const typename Banked::View view{{{ids, out}, *owner}, Bank};
+            return device_plan::PackedPlan<Banked>::enqueue(view, rows, Experts, TopK, cap, scratch, stream, false, true);
+        }
+    }
     if (owner) {
         using Owned = OwnedPolicy<Experts, TopK>;
         const typename Owned::View view{{ids, out}, *owner};

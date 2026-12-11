@@ -472,6 +472,38 @@ int stream_oracle(std::mt19937& rng) {
     const bool same = std::memcmp(got.data() + layout.gate_up_codes, gc.data(), gc.size()) == 0 &&
                       std::memcmp(got.data() + layout.down_codes, dc.data(), dc.size()) == 0;
     std::printf("streamed codes (Q8_0, three folds, mse_clip steps): %s the host build\n", same ? "equal" : "DIFFER from");
+    // The step table searched on the device (enqueue_stream_gguf_steps: the same decode and rotation, the lane form of
+    // weight_step) against the host build's steps, bit for bit, under both rules (amax: the host table of that rule).
+    std::size_t step_differing = 0;
+    for (const auto r : {rule, r4::rot::WeightRule::amax}) {
+        std::vector<float> want(table);
+        if (r != rule) {
+            std::vector<std::uint8_t> sink(std::max(gcb, dcb));
+            for (unsigned e = 0; e < experts; ++e) {
+                r4::build_matrix([&](unsigned rc, float* out) {
+                    const bool is_up = rc >= I;
+                    const std::size_t row = std::size_t{e} * I + (is_up ? rc - I : rc);
+                    for (unsigned k = 0; k < H; ++k) {
+                        float v = q8_value(is_up ? up : gate, gate_row, row, k) * gate_s[k];
+                        if (is_up) v *= down_inv[std::size_t{e} * I + (rc - I)];
+                        out[k] = v;
+                    }
+                }, H, 2U * I, I, r, sink.data(), want.data() + e * gsc);
+                r4::build_matrix([&](unsigned rc, float* out) {
+                    for (unsigned k = 0; k < I; ++k)
+                        out[k] = q8_value(down, down_row, std::size_t{e} * H + rc, k) * down_s[std::size_t{e} * I + k];
+                }, I, H, 0U, r, sink.data(), want.data() + experts * gsc + e * dsc);
+            }
+        }
+        float* dsteps = device<float>(want.size());
+        ok(h4::enqueue_stream_gguf_steps(w, experts, H, I, true, r, r, dsteps, nullptr), "stream steps");
+        ok(hipDeviceSynchronize(), "sync");
+        std::vector<float> got_steps(want.size());
+        ok(hipMemcpy(got_steps.data(), dsteps, got_steps.size() * 4U, hipMemcpyDeviceToHost), "read steps");
+        for (std::size_t i = 0; i < want.size(); ++i) step_differing += std::memcmp(&want[i], &got_steps[i], 4U) != 0 ? 1U : 0U;
+    }
+    std::printf("device step table (Q8_0, three folds, mse_clip and amax): %zu of %zu steps differ from the host build\n",
+                step_differing, 2U * table.size());
     // Routed entry on the streamed image.
     namespace ri = strix::moe_core::routed_iu4a4;
     std::vector<std::uint32_t> ids(std::size_t{rows} * top_k);
@@ -517,7 +549,40 @@ int stream_oracle(std::mt19937& rng) {
         }
     }
     std::printf("routed entry: %zu of %zu outputs differ from the CPU integer reference, status %u\n", differing, eo.size(), flag);
-    return !same || differing != 0U || flag != 0U ? 1 : 0;
+    // Owned pass (expert parallel): experts [2, 5) of the bank as a local image of three experts. Every held slot row is
+    // the whole-bank pass's row bit for bit; every other slot row keeps its sentinel; no plan failure.
+    const ri::Owned owned{2U, 5U};
+    const r4::Image local{image.gate_up_codes + owned.first * gcb, image.gate_up_steps + owned.first * gsc,
+                          image.down_codes + owned.first * dcb, image.down_steps + owned.first * dsc, nullptr, owned.count(), H, I};
+    const std::vector<float> sentinel(eo.size(), -7.0F);
+    ok(hipMemcpy(b.eo, sentinel.data(), sentinel.size() * 4U, hipMemcpyHostToDevice), "sentinel");
+    ok(hipMemset(b.status, 0, 4U), "clear");
+    ok(ri::enqueue_owned<experts, top_k>(upload(ids), rows, rows, owned, ri::F32Rows{upload(x), H}, Product{}, local, b, nullptr),
+       "owned");
+    ok(hipDeviceSynchronize(), "sync");
+    std::vector<float> oeo(eo.size());
+    unsigned oflag = 0;
+    ok(hipMemcpy(oeo.data(), b.eo, oeo.size() * 4U, hipMemcpyDeviceToHost), "read owned eo");
+    ok(hipMemcpy(&oflag, b.status, 4U, hipMemcpyDeviceToHost), "read owned status");
+    std::size_t owned_differing = 0;
+    for (std::size_t a = 0; a < ids.size(); ++a)
+        for (unsigned c = 0; c < H; ++c) {
+            const float want = owned.holds(ids[a]) ? eo[a * H + c] : -7.0F;
+            if (std::memcmp(&want, &oeo[a * H + c], 4U) != 0) ++owned_differing;
+        }
+    // An id past the bank fails the owned plan (the pruned planner alone would leave it out).
+    std::vector<std::uint32_t> bad(ids);
+    bad[1] = experts;
+    ok(hipMemset(b.status, 0, 4U), "clear");
+    ok(ri::enqueue_owned<experts, top_k>(upload(bad), rows, rows, owned, ri::F32Rows{upload(x), H}, Product{}, local, b, nullptr),
+       "owned past bank");
+    ok(hipDeviceSynchronize(), "sync");
+    unsigned bad_flag = 0;
+    ok(hipMemcpy(&bad_flag, b.status, 4U, hipMemcpyDeviceToHost), "read past-bank status");
+    std::printf("owned entry [2, 5): %zu of %zu outputs differ from the whole-bank pass / sentinel, status %u, past-bank status %u\n",
+                owned_differing, oeo.size(), oflag, bad_flag);
+    return !same || step_differing != 0U || differing != 0U || flag != 0U || owned_differing != 0U || oflag != 0U || (bad_flag & ri::kPlanFailed) == 0U ? 1
+                                                                                                                                 : 0;
 }
 }  // namespace
 

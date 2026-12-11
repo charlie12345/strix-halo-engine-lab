@@ -244,8 +244,17 @@ STRIX_DEVICE_RT(Graph_t) record_step_graph(Stream stream, bool& capturing, Work&
         return STRIX_DEVICE_RT(Graph_t){};
     };
     serve::step_family_prepare();  // STRIX_STEP_FAMILY_TIMER: device totals exist before the capture
-    if (STRIX_DEVICE_RT(StreamBeginCapture)(stream, STRIX_DEVICE_RT(StreamCaptureModeThreadLocal)) !=
-            STRIX_DEVICE_RT(Success)) return failed("begin-capture");
+    // The runtime's own reason for a refused capture reaches the receipt. A null stream is the legacy default
+    // stream, which a runtime may refuse to capture on.
+    const auto status_text = [&](Status status) {
+        if (detail) *detail = ::strix::device::capture_detail_text(
+            std::string(STRIX_DEVICE_RT(GetErrorString)(status)) + (stream ? "" : " (null stream)"));
+    };
+    if (const auto begin = STRIX_DEVICE_RT(StreamBeginCapture)(stream, STRIX_DEVICE_RT(StreamCaptureModeThreadLocal));
+        begin != STRIX_DEVICE_RT(Success)) {
+        status_text(begin);
+        return failed("begin-capture");
+    }
 
     capturing = true;
     bool enqueued = false;
@@ -263,6 +272,7 @@ STRIX_DEVICE_RT(Graph_t) record_step_graph(Stream stream, bool& capturing, Work&
     capturing = false;
     if (enqueued && end == STRIX_DEVICE_RT(Success)) return graph;
     if (graph) (void)STRIX_DEVICE_RT(GraphDestroy)(graph);
+    if (enqueued && end != STRIX_DEVICE_RT(Success)) status_text(end);
     if (end != STRIX_DEVICE_RT(Success) && end != STRIX_DEVICE_RT(ErrorStreamCaptureInvalidated)) {
         STRIX_DEVICE_RT(StreamCaptureStatus) state{};
         check(STRIX_DEVICE_RT(StreamIsCapturing)(stream, &state), "query failed step capture");

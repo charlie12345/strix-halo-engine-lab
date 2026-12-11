@@ -143,6 +143,10 @@ SITE_TIERS = {
     # Same document: opt-in pass carry of an external block drafter (default off). A pass wider than the route's
     # widest verify window keeps its remaining ids for the next cycle. Scheduling only, as above.
     "STRIX_DFLASH_PASS_CARRY": "exact",
+    # docs/engine/speculative/block-drafter-levers.md: default-off A/B switch of the post-mix drafter's tap order
+    # (=1: a device-wide completion before every commit and a failure-word readback on every health check, the
+    # earlier order). Order and waits only: every tap and every proposal has the same value under either setting.
+    "STRIX_DFLASH_TAP_DEVICE_SYNC": "exact",
     "STRIX_BLOCK_DRAFTER_FILE": "fast",
     # Compares every device proposal of the paged lookup with the host statement (instrumentation).
     "STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE": "diagnostic",

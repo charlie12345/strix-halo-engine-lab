@@ -209,6 +209,7 @@ private:
 
 #include <memory>
 #include <new>
+#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -249,26 +250,35 @@ public:
     }
     ~ForwardGraph() { reset(); }
 
+    // cause / detail (optional): why a recording was declined. cause is record_step_graph's ("begin-capture",
+    // "work-threw", "capture-invalidated", "end-capture"), or "graph-inspection" / "instantiate" for a recorded
+    // graph that was not installed. detail is the runtime's status text or the thrown body's text.
     template <class Work>
-    bool record(Stream stream, bool& capturing, Work& work, bool allow_events = false) {
+    bool record(Stream stream, bool& capturing, Work& work, bool allow_events = false,
+                const char** cause = nullptr, std::string* detail = nullptr) {
         reset();
         const exec::GraphRecording recording;
         // STRIX_SERVE_STEP_BUDGET_GRAPH: the stage marks of the captured work become event-record nodes (step_stage_clock).
         const bool marking = step_graph_capture_begin();
         STRIX_FORWARD_GRAPH_RT(Graph_t) graph{};
         try {
-            graph = device::native::record_step_graph(stream, capturing, work);
+            graph = device::native::record_step_graph(stream, capturing, work, cause, detail);
         } catch (...) {
             (void)step_graph_capture_end(marking);
             throw;
         }
         auto marks = step_graph_capture_end(marking);
         if (!graph) return false;
-        const auto status = install(graph, allow_events || marks != nullptr);
+        bool inspected = true;
+        const auto status = install(graph, allow_events || marks != nullptr, &inspected);
         (void)STRIX_FORWARD_GRAPH_RT(GraphDestroy)(graph);
         if (status == STRIX_FORWARD_GRAPH_RT(Success)) {
             route_counter_.installed(recording);
             marks_ = std::move(marks);
+        } else {
+            if (cause) *cause = inspected ? "instantiate" : "graph-inspection";
+            if (detail && inspected)
+                *detail = device::capture_detail_text(STRIX_FORWARD_GRAPH_RT(GetErrorString)(status));
         }
         return status == STRIX_FORWARD_GRAPH_RT(Success);
     }
@@ -276,11 +286,14 @@ public:
     // Some stateful adapters retain their own recording scope and failure
     // policy. They can install its graph without taking ownership of the raw
     // recording, and use the same validated executable as the lazy cache.
-    device::native::Status install(STRIX_FORWARD_GRAPH_RT(Graph_t) graph, bool allow_events = false) noexcept {
+    device::native::Status install(STRIX_FORWARD_GRAPH_RT(Graph_t) graph, bool allow_events = false,
+                                   bool* inspected = nullptr) noexcept {
         reset();
         std::size_t count = 0U;
-        if (!device::native::inspect_raw_step_graph(graph, count, allow_events))
+        if (!device::native::inspect_raw_step_graph(graph, count, allow_events)) {
+            if (inspected) *inspected = false;
             return STRIX_FORWARD_GRAPH_RT(ErrorInvalidValue);
+        }
         const auto status = device::native::instantiate_step_graph(&executable_, graph);
         if (status == STRIX_FORWARD_GRAPH_RT(Success)) nodes_ = count;
         else reset();
@@ -317,6 +330,16 @@ private:
 // evicted together. The owner retires an in-flight replay before reusing its
 // pinned input or captured workspace. Launch failures propagate to the owner.
 struct ForwardGraphNoMetadata {};
+
+// The last recording an owner declined. Its key is not retried, so a declined
+// recording is otherwise indistinguishable from a route that never tried:
+// the owner prints this. count is the number of declined recordings.
+struct ForwardGraphRefusal {
+    unsigned count = 0U;
+    const char* cause = "none";  // ForwardGraph::record's cause, or "input-allocation"
+    std::string detail;          // the runtime's status text or the thrown body's text
+    bool null_stream = false;    // the recording stream was the legacy default stream
+};
 
 template <class Key, std::size_t Capacity, class Metadata = ForwardGraphNoMetadata>
 class ForwardGraphs {
@@ -361,7 +384,15 @@ public:
         auto& program = programs.stages[stage];
         if (program.failed) return false;
         const bool ran = exec::submit_graph(!program.graph.installed(), [&] {
-            if (!program.graph.record(recording, capturing_, work, allow_events_)) return false;
+            const char* cause = "unknown";
+            std::string detail;
+            if (!program.graph.record(recording, capturing_, work, allow_events_, &cause, &detail)) {
+                ++refusal_.count;
+                refusal_.cause = cause;
+                refusal_.detail = std::move(detail);
+                refusal_.null_stream = recording == Stream{};
+                return false;
+            }
             ++instantiations_;
             return true;
         }, publish, [&] {
@@ -414,6 +445,7 @@ public:
     [[nodiscard]] bool capturing() const noexcept { return capturing_; }
     [[nodiscard]] unsigned instantiations() const noexcept { return instantiations_; }
     [[nodiscard]] std::uint64_t runs() const noexcept { return runs_; }
+    [[nodiscard]] const ForwardGraphRefusal& capture_refusal() const noexcept { return refusal_; }
     void clear() noexcept { cache_.clear(); }
     template <class Predicate>
     std::size_t erase_if(Predicate matches) noexcept { return cache_.erase_if(matches); }
@@ -425,6 +457,7 @@ private:
     bool capturing_ = false;
     unsigned instantiations_ = 0U;
     std::uint64_t runs_ = 0U;
+    ForwardGraphRefusal refusal_;
 };
 
 // Owned by the same serial forward as its graphs. Allocation is lazy and
@@ -497,12 +530,17 @@ public:
         Descriptor* device = nullptr;
         try {
             device = input_.device_data();
-        } catch (const std::exception&) {
+        } catch (const std::exception& error) {
             (void)STRIX_FORWARD_GRAPH_RT(GetLastError)();
+            ++refusal_.count;
+            refusal_.cause = "input-allocation";
+            refusal_.detail = device::capture_detail_text(error.what());
+            refusal_.null_stream = stream == device::native::Stream{};
             return false;
         }
         auto* programs = graphs_.programs(key);
         if (!programs) return false;
+        const auto refused = graphs_.capture_refusal().count;
         const bool ran = graphs_.try_launch(*programs, 0U, stream, [&] {
             input_.enqueue(stream, 1U);
             work(device);
@@ -511,17 +549,26 @@ public:
             return true;
         });
         if (ran) submissions_.submitted(graphs_.nodes([&](const Key& candidate) { return candidate == key; }), rows);
+        else if (const auto& last = graphs_.capture_refusal(); last.count != refused) {
+            const auto count = refusal_.count + 1U;
+            refusal_ = last;
+            refusal_.count = count;
+        }
         return ran;
     }
 
     void invalidate() noexcept { graphs_.clear(); }
     [[nodiscard]] unsigned instantiations() const noexcept { return graphs_.instantiations(); }
     [[nodiscard]] const exec::StepGraphSubmissions& submissions() const noexcept { return submissions_; }
+    // Why try_launch last returned false with a new refusal (a declined recording, or a descriptor input that could
+    // not be allocated). A key that was already refused returns false without a new one: count does not grow.
+    [[nodiscard]] const ForwardGraphRefusal& capture_refusal() const noexcept { return refusal_; }
 
 private:
     ForwardGraphInput<Descriptor> input_;
     ForwardGraphs<Key, Capacity> graphs_;
     exec::StepGraphSubmissions submissions_;
+    ForwardGraphRefusal refusal_;
 };
 
 }  // namespace strix::serve

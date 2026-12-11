@@ -24,6 +24,7 @@
 // plane keeps the positions before it. Position 0 keeps its meaning as the sequence start, so a block that begins at
 // position 0 always taps that row.
 // Home: shared (strix::spec::dflash).
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -184,5 +185,40 @@ struct PrefillTapRows {
     out.sequence_start = out.first != 0U && first_position == 0U;
     return out;
 }
+
+// Stream order of the plane's producers before a drafter read, and whether its failure word must be read again.
+// Taps arrive on the target's producer streams; the drafter reads the plane on its own stream. note() records a
+// producer that enqueued a tap (or a failure-word clear); order() hands each producer noted since the last order() to
+// `wait` once (the caller makes its stream wait for the producer's queued work: a device-side event wait, no host
+// stall) and forgets them. A producer that is the reader's own stream is never handed out (stream order holds).
+// stale() is true while a tap stored since the last read of the failure word may have changed it; read() marks the
+// word read. A word read clean stays clean until the next tap, so a commit that stored nothing needs no readback.
+// Home: shared (strix::spec::dflash), host.
+template <class Stream>
+class PostMixProducerFence {
+public:
+    explicit PostMixProducerFence(Stream reader) : reader_(reader) {}
+
+    void note(Stream producer) {
+        stale_ = true;
+        if (producer == reader_) return;
+        for (const auto& known : producers_)
+            if (known == producer) return;
+        producers_.push_back(producer);
+    }
+    template <class Wait>
+    void order(Wait&& wait) {
+        for (const auto& producer : producers_) wait(producer);
+        producers_.clear();
+    }
+    [[nodiscard]] bool stale() const noexcept { return stale_; }
+    void read() noexcept { stale_ = false; }
+    [[nodiscard]] std::size_t pending() const noexcept { return producers_.size(); }
+
+private:
+    Stream reader_;
+    std::vector<Stream> producers_;
+    bool stale_ = true;  // the word is unread at construction
+};
 
 }  // namespace strix::spec::dflash

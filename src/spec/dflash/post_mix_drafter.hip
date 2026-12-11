@@ -3,6 +3,8 @@
 // its tables in their checkpoint layout and the committed tap plane. Home: shared (src/spec/dflash).
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 #include "strix/spec/dflash/post_mix_drafter.hpp"
 
 #include "spec/dflash/post_mix_target.hpp"
@@ -37,6 +39,11 @@ static_assert(requires(PostMixTarget& target, std::span<const shortlist::TailUpd
 static_assert(requires(const PostMixTarget& target) {
     { target.width_planner_policy() } -> std::convertible_to<std::optional<WidthPlannerConfig>>;
 });
+// The draft-pass graph binding (try_graph, GraphRoute::draft); graph_context_rows() 0 keeps every pass eager.
+static_assert(requires(const PostMixTarget& target) {
+    { target.graph_context_rows() } -> std::convertible_to<unsigned>;
+    { target.graph_identity() } -> std::convertible_to<std::uint64_t>;
+});
 
 // A lent table of the binding as the drafter reads it. Throws on a type or a width the drafter does not read.
 [[nodiscard]] row_ops::TableRows table(const std::uint8_t* bytes, std::uint32_t rows, std::uint32_t width,
@@ -59,6 +66,23 @@ static_assert(requires(const PostMixTarget& target) {
     // b.tier is FAST or TURBO whenever by_default holds, so the shared rule adds nothing to this binding's own.
     return profile::drafter::with_shortlist_default(
         [](const char* key) { return profile::environment(profile::Lookup{}, key); }, b.tier, by_default);
+}
+
+// Draft-pass graph replay over this target (PostMixTarget::graph_context_rows / graph_identity, GraphRoute::draft) is
+// opt-in until its same-build device identity check: an explicit STRIX_DFLASH_GRAPH=1 admits it; unset or 0 keeps
+// every pass eager (the incumbent). --no-graph publishes 0, and STRIX_DFLASH_GRAPH=0 also turns off the drafter's
+// own graph path for every other target.
+[[nodiscard]] bool draft_graph_requested() {
+    const char* const value = levers::raw("STRIX_DFLASH_GRAPH");
+    return value != nullptr && std::string_view(value) == "1";
+}
+
+// STRIX_DFLASH_TAP_DEVICE_SYNC=1 restores the incumbent tap order for A/B: a device-wide completion before every commit
+// and a failure-word readback on every health check. Off (default): the drafter's stream waits for each producer
+// stream's queued taps with an event, and the word is read back only after a new tap. Neither changes a value.
+[[nodiscard]] bool tap_device_sync() {
+    static const bool on = env_flag_default_off("STRIX_DFLASH_TAP_DEVICE_SYNC");
+    return on;
 }
 
 // The drafter's config against the target it is bound to, before any device memory is taken.
@@ -94,6 +118,7 @@ static_assert(requires(const PostMixTarget& target) {
     facts.projector = b.projector;
     facts.head = b.head;
     facts.width_planner = b.width_planner;
+    facts.draft_graph = draft_graph_requested();
     auto state = std::make_shared<PostMixState>(std::move(facts), native(b.stream));
     const auto embed = table(b.embed, b.embed_rows, b.hidden, b.embed_ggml_type, "the token embedding");
     const auto head = b.head != nullptr && b.head_table == nullptr
@@ -190,13 +215,16 @@ struct PostMixDrafter::Impl {
 };
 
 // Taps arrive on the target's producer streams (serial rows, verify windows, prompt blocks); the drafter reads the
-// plane on its own stream. The commit is a device-wide completion, so every tap of a committed row precedes the read.
+// plane on its own stream. healthy() orders the drafter's stream after every producer's queued taps (a device-side
+// event wait, no device-wide drain) and reads the failure word only when a tap was stored since its last read, so
+// every tap of a committed row precedes the read and a non-finite tap still closes the plane before a draft.
 // The plane's capacity (PostMixDrafterBinding::max_positions, 32-bit) bounds every committed position.
 bool SpeculationOps::commit_through(std::uint64_t end) {
     auto& state = *self->state;
     self->unserved_at = end;
-    device_ops::check(hipDeviceSynchronize(), "post-mix drafter: tap completion");
-    return state.commit_through(end) && state.healthy() && state.serves(end);
+    const bool drain = tap_device_sync();
+    if (drain) device_ops::check(hipDeviceSynchronize(), "post-mix drafter: tap completion");
+    return state.commit_through(end) && state.healthy(drain) && state.serves(end);
 }
 std::string SpeculationOps::closed() const { return self->state->unserved(self->unserved_at); }
 void SpeculationOps::restart(std::uint32_t anchor, std::uint64_t position) {
@@ -272,8 +300,9 @@ bool PostMixDrafter::commit_through(std::uint64_t end) {
     auto& state = *impl_->state;
     // Forward only: a target that resumed below the frontier taps the resumed row, which rewinds the plane.
     if (end <= state.committed()) return state.closed().empty();
-    // The rows were written on the target's producer streams: a device-wide completion precedes the drafter's read.
-    device_ops::check(hipDeviceSynchronize(), "post-mix drafter: tap completion");
+    // The rows were written on the target's producer streams: the drafter's stream waits for them (event order).
+    if (tap_device_sync()) device_ops::check(hipDeviceSynchronize(), "post-mix drafter: tap completion");
+    else state.order_producers();
     return state.commit_through(end);
 }
 
@@ -297,7 +326,7 @@ void PostMixDrafter::observe(std::uint32_t token, std::uint64_t position, bool g
     // that does not serve the anchor yet (its held rows do not cover the drafter's context, or it is closed until the
     // next sequence) drops the open round; the rounds resume at the first anchor it serves.
     const bool round = generated || self.shadow.open();
-    if (round && (!self.state->healthy() || !self.state->serves(position))) {
+    if (round && (!self.state->healthy(tap_device_sync()) || !self.state->serves(position))) {
         if (!self.state->closed().empty()) {
             stats.closed = self.state->closed();
         } else {

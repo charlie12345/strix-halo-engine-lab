@@ -34,6 +34,18 @@ public:
         if ((matrix.bits != 4U && matrix.bits != 6U) || matrix.rows == 0U || matrix.columns == 0U ||
             matrix.columns % 256U != 0U || matrix.tiles == nullptr || matrix.row_scale == nullptr)
             throw std::invalid_argument("rot-lut draft head: the matrix is not a resident rot-lut image of 256-blocks");
+        // The A8 pack of the widest call (max_rows() rows), so no score allocates or waits: a drafter pass recorded
+        // into a graph records none.
+        try {
+            codes_bytes_ = a8_code_words(max_rows_, matrix.columns) * sizeof(std::uint32_t);
+            check(hipMalloc(&codes_, codes_bytes_), "allocate the head's input pack");
+            scales_bytes_ = a8_scales(max_rows_, matrix.columns) * sizeof(float);
+            check(hipMalloc(&scales_, scales_bytes_), "allocate the head's input pack");
+        } catch (...) {
+            release(codes_);
+            release(scales_);
+            throw;
+        }
     }
     DraftHead(const DraftHead&) = delete;
     DraftHead& operator=(const DraftHead&) = delete;

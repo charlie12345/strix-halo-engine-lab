@@ -4,6 +4,8 @@
 //   - the windowed plane (commit_through(end, window), serves, base, generation) and the rows a tiled prompt block
 //     taps for it (prefill_tap_rows): prompts of 16 to 1,048,576 rows in blocks of 64 to 16,384 leave the plane serving
 //     the first anchor after them;
+//   - spec::dflash::PostMixProducerFence: each producer stream ordered once per fence, the reader's own stream never,
+//     and the failure word read again only after a tap was stored;
 //   - spec::dflash::BlockProposalController (strix/spec/dflash/block_proposal.hpp): synchronisation, declines,
 //     restarts, the learned row acceptance, the optional committed_ids / round operations;
 //   - greedy token identity: a host target with a recurrent state and a per-row KV history, verified by a window that
@@ -96,6 +98,30 @@ void ledger_rules() {
         check(l.capture(0U, 8U) == Capture::ignore && l.closed() == "the tap plane capacity is exhausted",
               "ledger: the capacity closes");
     }
+}
+
+void producer_fence_rules() {
+    using Fence = strix::spec::dflash::PostMixProducerFence<int>;
+    std::vector<int> waited;
+    const auto wait = [&](int producer) { waited.push_back(producer); };
+    Fence fence(7);
+    check(fence.stale() && fence.pending() == 0U, "fence: the failure word starts unread");
+    fence.order(wait);
+    check(waited.empty(), "fence: no producer, no wait");
+    fence.read();
+    check(!fence.stale(), "fence: a read word is current");
+    fence.note(7);
+    check(fence.stale() && fence.pending() == 0U, "fence: the reader's own stream is never waited on");
+    fence.read();
+    for (const int producer : {3, 5, 3, 5, 3}) fence.note(producer);
+    check(fence.stale() && fence.pending() == 2U, "fence: one wait per producer stream");
+    fence.order(wait);
+    check(waited == std::vector<int>({3, 5}) && fence.pending() == 0U, "fence: producers in first-tap order, then none");
+    fence.order(wait);
+    check(waited.size() == 2U && fence.stale(), "fence: a second order waits on nothing; the word stays unread");
+    fence.read();
+    fence.order(wait);
+    check(!fence.stale() && waited.size() == 2U, "fence: no tap since the read: no wait, no readback");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1218,6 +1244,7 @@ void adaptive_sequence_reset() {
 int main() {
     ledger_rules();
     ledger_window_rules();
+    producer_fence_rules();
     controller_rules();
     controller_hooks();
     identity_rejection_positions();

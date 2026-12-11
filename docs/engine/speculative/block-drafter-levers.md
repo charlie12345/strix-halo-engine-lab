@@ -58,6 +58,20 @@ the ids it observes on the acceptance arm, the ids of every committed cycle on t
 may turn the lever on when the switch is unset (`PostMixDrafterBinding::shortlist_default`); an explicit `0` keeps the
 full head on every pass.
 
+## `STRIX_DFLASH_GRAPH` on the post-mix adapter
+
+The post-mix adapter binds the drafter's solo draft-pass graph (`graph_context_rows()`, `graph_identity()`, route
+`draft`) only on an explicit `STRIX_DFLASH_GRAPH=1`. Unset or `0`, every pass stays eager, which is the incumbent route,
+until the same-build device check shows the graph and eager proposals are equal. The captured context tail is
+padded to the drafter's block, up to the 16-row tight-row limit. Each dense form the adapter binds keeps a live row's
+bits at any call height in that range: the BF16 tight rows and the rot-lut projector's short-row A8 schedule. Shortlist
+passes stay eager. The rot-lut head and projector allocate their short-row input packs when they are built, so a
+captured pass allocates nothing. `STRIX_DFLASH_GRAPH_TRACE=1` prints the capture count, launch count and proposal
+digest. Taps reach the drafter's stream through one event wait per producer stream, with no device-wide
+synchronization, and the failure word is read back only after a new tap. `STRIX_DFLASH_TAP_DEVICE_SYNC=1` restores the
+earlier order for A/B: a device-wide completion before every commit and a readback on every health check. Neither
+order changes a value.
+
 ## `STRIX_DFLASH_RAGGED_HEAD`
 
 When a cohort pass has lanes with different proposal counts, only their live rows are packed for the head and the

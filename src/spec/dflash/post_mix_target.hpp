@@ -22,6 +22,9 @@
 // serves(anchor) holds again once the held rows cover the anchor's window (a tiled prompt block taps its last rows
 // only, prefill_tap_rows; a restored prefix taps none). A value that does not store finite closes the plane until the
 // next sequence (closed() names the reason). A draft is never produced from taps that are not the committed ones.
+// Taps arrive on the target's producer streams and the drafter reads on its own: order_producers() makes the drafter's
+// stream wait for each producer's queued taps with an event (no device-wide drain), and healthy() reads the failure
+// word into pinned memory only when a tap was stored since its last read.
 //
 // Shortlist passes (STRIX_DFLASH_SHORTLIST_HEAD, strix/spec/dflash/shortlist_head.hpp) score the candidates into the
 // logit plane and mask every other id (score_shortlist): the static ids, the control ids and the hot-rare slots read
@@ -31,6 +34,7 @@
 // Model facts (hidden, streams, layer count, vocabulary, the two tables, the plane capacity, the shortlist policy)
 // come from the binding; nothing of one model is compiled in. HIP only.
 // Home: shared (src/spec/dflash).
+#include "core/gemv_rows.hpp"
 #include "spec/dflash/dflash_resident.hpp"
 #include "serve/resident_dense_rows.hpp"
 #include "strix/spec/dflash/draft_head.hpp"
@@ -45,6 +49,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strix::spec::dflash {
@@ -68,6 +73,9 @@ struct PostMixFacts {
     // Optional width planner policy of the model (strix/spec/dflash/width_planner.hpp); the block and the lane slots
     // are the drafter's own. Unset: the drafter binds no planner.
     std::optional<WidthPlannerConfig> width_planner;
+    // Draft-pass graph replay of the resident drafter over this target (PostMixTarget::graph_context_rows /
+    // graph_identity). False: every pass is eager (the drafter's graph path declines this target by width).
+    bool draft_graph = false;
 };
 
 class PostMixState {
@@ -77,8 +85,8 @@ public:
     PostMixState(PostMixFacts facts, Stream stream)
         : facts_(std::move(facts)),
           contract_(TargetTapContract::at(facts_.point, facts_.hidden, facts_.streams, facts_.tap_layers)),
-          stream_(stream), plane_(plane_elements(facts_, contract_)), failure_(1U),
-          ledger_(contract_.tap_count(), facts_.max_positions) {
+          stream_(stream), plane_(plane_elements(facts_, contract_)), failure_(1U), failure_host_(1U),
+          fence_(stream), ledger_(contract_.tap_count(), facts_.max_positions) {
         if (facts_.tap_layers.size() > 32U) throw std::invalid_argument("post-mix taps: more than 32 tapped layers");
         // block_input reads the layer after the tapped one: that layer must exist.
         if (facts_.point == TargetTapPoint::block_input)
@@ -86,6 +94,11 @@ public:
                 if (layer + 1U >= facts_.target_layers)
                     throw std::invalid_argument("post-mix taps: block_input taps a layer with no next layer");
         device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
+    }
+    PostMixState(const PostMixState&) = delete;
+    PostMixState& operator=(const PostMixState&) = delete;
+    ~PostMixState() {
+        for (const auto& entry : producer_events_) (void)hipEventDestroy(entry.second);
     }
 
     [[nodiscard]] const PostMixFacts& facts() const noexcept { return facts_; }
@@ -116,6 +129,7 @@ public:
             throw std::invalid_argument("post-mix taps: rows are neither BF16 nor FP32");
         const auto verdict = ledger_.capture(*index, position);
         if (verdict == PostMixTapLedger::Capture::ignore) return;
+        fence_.note(producer);
         // A new sequence: a failure of the previous one does not close this one. The clear precedes the copy on the
         // producer stream.
         if (verdict == PostMixTapLedger::Capture::restart) device_ops::gpu::clear(failure_.data(), sizeof(unsigned), producer);
@@ -136,15 +150,59 @@ public:
     // Every position below `end` is committed; positions after it are dropped. False: the plane is closed.
     bool commit_through(std::uint64_t end) { return ledger_.commit_through(end, facts_.window); }
 
-    // Reads the failure word (a synchronizing read on the drafter's stream): a tap that did not store finite closes
-    // the plane.
-    [[nodiscard]] bool healthy() {
+    // Stream order of the committed taps before a drafter read: the drafter's stream waits (a device-side event wait)
+    // for the work each producer stream queued up to now, so every tap enqueued before this call precedes every later
+    // launch on the drafter's stream. No host wait and no device-wide drain: other streams keep running.
+    void order_producers() {
+        fence_.order([&](Stream producer) {
+            hipEvent_t event = producer_event(producer);
+            device_ops::check(hipEventRecord(event, producer), "post-mix taps: record the producer's taps");
+            device_ops::check(hipStreamWaitEvent(stream_, event, 0U), "post-mix taps: order the drafter after them");
+        });
+    }
+
+    // The plane serves no draft once a tap did not store finite. Orders the producers, then reads the failure word
+    // into pinned memory on the drafter's stream when a tap was stored since its last read (a word read clean stays
+    // clean until the next tap: no readback and no wait). The wait covers the drafter's stream up to the readback.
+    // every_call: read the word on every call (the incumbent order, STRIX_DFLASH_TAP_DEVICE_SYNC=1).
+    [[nodiscard]] bool healthy(bool every_call = false) {
         if (!ledger_.closed().empty()) return false;
-        unsigned failure = 0U;
-        device_ops::gpu::copy(&failure, failure_.data(), sizeof(failure), device_ops::gpu::device_to_host, stream_);
+        order_producers();
+        if (!every_call && !fence_.stale()) return true;
+        unsigned* const word = failure_host_.span().data();
+        device_ops::gpu::copy(word, failure_.data(), sizeof(unsigned), device_ops::gpu::device_to_host, stream_);
         device_ops::gpu::synchronize(stream_);
-        if (failure != 0U) ledger_.close("a tap value does not store finite");
+        fence_.read();
+        if (*word != 0U) ledger_.close("a tap value does not store finite");
         return ledger_.closed().empty();
+    }
+
+    // Draft-pass graph binding (PostMixTarget). The drafter pads a captured context tail to its block: every dense
+    // form this target binds keeps a live row's bits at any call height up to the tight-row limit (the BF16 tight
+    // rows of serve::enqueue_resident_hip_dense with packed = false, and a PackedProjector's short-row schedule), so
+    // a padded launch stores the eager launch's bits. 0 (no graph) unless the binding admits the draft graph.
+    [[nodiscard]] unsigned graph_context_rows() const noexcept {
+        return facts_.draft_graph ? core::gemv_rows::max_rows : 0U;
+    }
+    // Every device address a captured pass reads through this target: the lent tables, the head image, the projector
+    // images and the plane. Fixed for the state's lifetime, so a recorded graph never outlives them.
+    [[nodiscard]] std::uint64_t graph_identity() const noexcept {
+        std::uint64_t hash = 14695981039346656037ULL;
+        const auto mix = [&](std::uint64_t word) {
+            for (unsigned byte = 0U; byte < 8U; ++byte) {
+                hash ^= (word >> (byte * 8U)) & 0xffU;
+                hash *= 1099511628211ULL;
+            }
+        };
+        mix(reinterpret_cast<std::uintptr_t>(embed_.bytes));
+        mix(reinterpret_cast<std::uintptr_t>(head_.bytes));
+        mix(static_cast<std::uint64_t>(embed_.format) << 32U | static_cast<std::uint64_t>(head_.format));
+        mix(reinterpret_cast<std::uintptr_t>(facts_.head));
+        mix(reinterpret_cast<std::uintptr_t>(facts_.projector));
+        mix(reinterpret_cast<std::uintptr_t>(plane_.data()));
+        mix(std::uint64_t{facts_.vocab} << 32U | facts_.hidden);
+        mix(facts_.dense_rows);
+        return hash == 0U ? 1U : hash;
     }
 
     [[nodiscard]] std::span<const std::uint16_t> committed_taps() const {
@@ -271,6 +329,15 @@ public:
     [[nodiscard]] serve::DeviceSideStream& side_stream() noexcept { return side_; }
 
 private:
+    // One reusable event per producer stream (the producers are the target's long-lived streams).
+    [[nodiscard]] hipEvent_t producer_event(Stream producer) {
+        for (const auto& entry : producer_events_)
+            if (entry.first == producer) return entry.second;
+        hipEvent_t event = nullptr;
+        device_ops::check(hipEventCreateWithFlags(&event, hipEventDisableTiming), "post-mix taps: producer event");
+        producer_events_.emplace_back(producer, event);
+        return event;
+    }
     [[nodiscard]] static std::size_t plane_elements(const PostMixFacts& facts, const TargetTapContract& contract) {
         contract.validate(facts.target_layers);
         if (facts.vocab == 0U || facts.max_positions == 0U || facts.dense_rows == 0U)
@@ -307,6 +374,9 @@ private:
     Stream stream_;
     device_ops::gpu::Buffer<std::uint16_t> plane_;
     device_ops::gpu::Buffer<unsigned> failure_;
+    resident_block_detail::PinnedRows<unsigned> failure_host_;  // the failure word's readback
+    PostMixProducerFence<Stream> fence_;
+    std::vector<std::pair<Stream, hipEvent_t>> producer_events_;
     std::unique_ptr<device_ops::gpu::Buffer<std::uint32_t>> tail_ids_;       // shortlist: tail slot -> id
     std::unique_ptr<device_ops::gpu::Buffer<shortlist::TailUpdate>> tail_updates_;
     std::unique_ptr<device_ops::gpu::Buffer<float>> static_scores_, tail_scores_;  // a head image's compact scores
@@ -367,6 +437,10 @@ public:
         return state_->facts().width_planner;
     }
     [[nodiscard]] PackedProjector* draft_projector() const noexcept { return state_->facts().projector; }
+    // Draft-pass graph binding of the resident drafter (dflash_resident.hpp try_graph, GraphRoute::draft): the padded
+    // context width (0: every pass eager) and the identity of the bindings a captured pass reads.
+    [[nodiscard]] unsigned graph_context_rows() const noexcept { return state_->graph_context_rows(); }
+    [[nodiscard]] std::uint64_t graph_identity() const noexcept { return state_->graph_identity(); }
 
 private:
     [[nodiscard]] static unsigned max_outputs(std::span<const core::Bf16RowProjection> projections) {

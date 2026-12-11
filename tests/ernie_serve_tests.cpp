@@ -160,13 +160,13 @@ void shell_tests(const std::filesystem::path& root) {
                   contains(e::rot_lut_status(bench, "").dump(), "\"status\":\"off\""),
               "the effective config reports the rot-lut route, off without a pack: " + bench_config);
         {
-            namespace family = strix::ernie::rot_lut_family;
-            family::Binding bound;
+            namespace rot_family = strix::ernie::rot_lut_family;
+            rot_family::Binding bound;
             bound.pack = std::make_shared<const strix::weight::LowbitPack>();
             bound.summary.tag = "rot-lut6-g32-v1@0123456789abcdef";
             bound.summary.first_gate = "fast";
-            bound.stage_forms = family::stage_bit(family::Stage::head);
-            bound.bound[static_cast<std::size_t>(family::Stage::head)] = 1U;
+            bound.stage_forms = rot_family::stage_bit(rot_family::Stage::head);
+            bound.bound[static_cast<std::size_t>(rot_family::Stage::head)] = 1U;
             const auto layer = e::rot_lut_status(bench, "head.pack", &bound).dump();
             const auto node = e::rot_lut_status(parse({"--world", "1"}), "head.pack", &bound).dump();
             const auto tensor = e::rot_lut_status(parse({"--pair-layout", "tensor"}), "head.pack", &bound).dump();

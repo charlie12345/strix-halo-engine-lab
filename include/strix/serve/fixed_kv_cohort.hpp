@@ -676,7 +676,8 @@ public:
         withdraw();  // a prefill call replaces the decoder's score rows: no verify window stays readable
         if constexpr (kEmbedRows) {
             if (lane < lane_embeds_.size() && lane_embeds_[lane]) {
-                const auto run = session::resolve_embed_run(tokens, lane_embeds_[lane], {Decoder::embed_width()});
+                const auto run = session::resolve_embed_run(tokens, lane_embeds_[lane],
+                                                            session::EmbedResolveRules{Decoder::embed_width()});
                 prefill_top_ = decoder_->prefill_slot_spliced(lane, run.tokens, first, scope.final, run.splice);
                 if (lease) lease->complete();
                 // Supplied rows now live in KV. Keep the table through every prompt piece, but do not

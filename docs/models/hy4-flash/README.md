@@ -152,16 +152,39 @@ place. [Pair prefill and measured regime](../../engine/prefill/pair-prefill.md#l
 
 Before the first collective the two ranks exchange their placement decision (the form and a hash of the measured
 receipt reference) and both refuse at start-up when they differ, for example when only one rank was given the
-deployment receipt. The HTTP server supports single-device and explicit layer-pair placement.
+deployment receipt. The HTTP server supports single-device, explicit layer-pair and explicit tensor-pair placement.
 `strix-serve --model hy4_flash --asset MODEL.gguf -- --ctx 4096 --slots 8` admits up to eight resident
-requests on one device. On a layer pair, pass the same `--pair-cut L --profile exact --prompt-rows 0`
+requests on one device. With more than one slot the FAST expanded-MHA prompt attention (`pf_mha`) is
+declined in the resolver, because its halo rows belong to one sequence: the exact prompt attention runs and
+the effective configuration states the reason; an explicit `STRIX_HY4_PF_MHA=1` is refused at startup.
+On a layer pair, pass the same `--pair-cut L --profile exact --prompt-rows 0`
 on both ranks, with `--rank 0|1 --transport usb4auto`. Rank 0 serves HTTP. An explicit
 `--prompt-u32 FILE --max-tokens N` on the leader runs one greedy request through that same route
 and prints the full generated IDs. Under `--profile fast|turbo`, an explicit `--prompt-rows R` or
 `STRIX_HY4_PROMPT_Q8_F16=1` (both ranks) runs each prompt in windows of `R` rows over each rank's layer range, the
 window's hidden rows crossing the link per window (the one-node window plan, so the one-node bits at the same `R`);
 the EXACT tier and the FAST default keep the verify rows. Startup prints `hy4 serve layer pair prompt=...` on stderr.
-Tensor-parallel placement is available in `strix-hy4-rank`; it refuses `STRIX_HY4_PROMPT_Q8_F16`.
+The served layer pair reads the exact head in every tier; `--head-q8 1` is refused there.
+`--prefix-cache-mb` and `--sessions` bind lane retention on the layer pair only; one node and the tensor pair refuse
+them by name.
+
+On a tensor pair, pass `--tp2 --rank 0|1 --transport usb4auto` on both ranks with the same tier word.
+It serves one slot with plain decode: the served tensor lane has no replicated drafter, so MTP and DFly2 stay
+in `strix-hy4-rank`. `--profile fast|turbo`, `--prompt-rows R` and `--head-q8 0|1` resolve the one-node cells, as
+`--tp-rank` does: each rank runs the whole prompt in windows and every decode step is a tensor-parallel step.
+Startup prints `hy4 serve tp2 ... prompt=... head=...`. Tensor-parallel ranks refuse `STRIX_HY4_PROMPT_Q8_F16`
+and a rot-lut pack that covers the head. The FAST and TURBO tensor-pair server route has host checks and a
+`gfx1151` compile only; its pair execution and timing are pending.
+
+### Rot-lut pack (explicit draft)
+
+`STRIX_ROT_LUT_PACK=PACK` (unset by default; FAST or TURBO by the pack's first gate) binds a checked rot-lut pack
+through the shared [family binding](../../engine/rot-lut-pack-binding.md). The Hy4 forward consumes the head class:
+a rank that holds the head evaluates its decode head (the step, the verify rows and the prompt's last row) from the
+pack's `output.weight` matrix through the shared launcher, in place of the BF16 head and of the Q8 head copy. The
+drafter heads keep the checkpoint rows. Dense and routed-expert classes of a pack are recorded as declines and keep
+their own images. The served execution identity carries the pack identity. This form is a draft: it has host checks
+and a `gfx1151` compile only, with no device execution, quality gate or timing yet, so it stays an explicit opt-in.
 
 ## Measured
 

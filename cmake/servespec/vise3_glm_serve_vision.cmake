@@ -7,6 +7,13 @@ if(TARGET strix_glm5_serve_entry)
             target_link_libraries(strix_glm5_serve_entry PRIVATE ${strix_glm_vision_lib})
         endif()
     endforeach()
+    # The device tower (shared HIP vision::Encoder, strix/vision/hip_tower.hpp) where the HIP runtime builds it
+    # (v4_vision_encoder.cmake: STRIX_ENABLE_HIP_RUNTIME). Without the definition the server binds the shared FP32
+    # host reference and references no symbol of the runner; the host test below never links it.
+    if(STRIX_ENABLE_HIP_RUNTIME AND TARGET strix_glm5_vision AND TARGET strix_vision_api_media AND TARGET strix_vision_encoder_hip)
+        target_link_libraries(strix_glm5_serve_entry PRIVATE strix_vision_encoder_hip)
+        target_compile_definitions(strix_glm5_serve_entry PRIVATE STRIX_GLM_VISION_HIP=1)
+    endif()
 endif()
 strix_servespec_host_test(NAME glm5-serve-vision
     SOURCES tests/glm_serve_vision_tests.cpp

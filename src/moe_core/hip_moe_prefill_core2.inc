@@ -110,8 +110,8 @@ __device__ __forceinline__ void f16_store_global(float* p,float v) {
 // plane in flight, bit 2 global epilogue stores, bit 3 128-assignment batches at every T, bits 4-5 prefetch depth: 17/33/49 = 3/4/5 steps, bit 6 256-row gate/up CTAs (tune 82: 65/81/97), bit 7 single-copy plane step (129, 145 = with depth 3), bit 8 with bit 6: 256-row CTAs for paired batches + 128-row CTAs for lone ones (321, 449 = with bit 7), bit 9 down + ordered merge fused by last arrival (513, 641 = with bit 7)); other values select 0.
 // 257 (bit 8 alone): qpf2k P1, gate/up and down in one ordered-claim launch (hip_moe_prefill_p1.inc).
 // Test hook set_prefill_core2 (-1 = environment).
-inline int& prefill_core2_override(){static int v=-1;return v;}
-inline bool& prefill_fused_flag(){static thread_local bool v=false;return v;}
+STRIX_MOE_PREFILL_SHARED_STATE(inline int& prefill_core2_override(){static int v=-1;return v;})
+STRIX_MOE_PREFILL_SHARED_STATE(inline bool& prefill_fused_flag(){static thread_local bool v=false;return v;})
 // Bit 3 (128-assignment batches below T 4916) is rejected: it changes the CSR summary words (batch count and batch-size
 // histogram, t1 gate), although every output tensor is identical.
 // qpf2k G3 core (hip_moe_prefill_g3.inc): bit 10 (1024) with bit 0; bit 1 BM 128 (else 256); bit 2 G3 gate/up only (base
@@ -171,11 +171,11 @@ struct FuseNone {};
 template<bool F> struct f16_fuse_sel { using type=FuseArgs; };
 template<> struct f16_fuse_sel<false> { using type=FuseNone; };
 template<unsigned Core> using FuseArgT=typename f16_fuse_sel<(Core&512U)!=0U>::type;
-inline unsigned* fuse_counter_pool(bool setup = false) {
+STRIX_MOE_PREFILL_SHARED_STATE(inline unsigned* fuse_counter_pool(bool setup = false) {
     static HipPrefillPool pool;
     return static_cast<unsigned*>(pool.get((static_cast<std::size_t>(prefill_pool_rows())*16U+64U)*sizeof(unsigned),
         "fused merge counters",setup));
-}
+})
 __device__ __forceinline__ float fuse_load(const float* p) {
     return __hip_atomic_load(p,__ATOMIC_RELAXED,__HIP_MEMORY_SCOPE_AGENT);
 }

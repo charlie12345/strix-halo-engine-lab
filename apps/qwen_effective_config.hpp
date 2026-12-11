@@ -17,9 +17,11 @@
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/hip_onfly_q6p.hpp"
 #include "strix/qwen_allon.hpp"
+#include "strix/weight/rot_lut_family.hpp"
 #include "strix/residual_precision_route.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
+#include "strix/family_unbound_levers.hpp"
 #include <iostream>
 #include "strix/serve/owner_admission.hpp"
 #include "hip_decode_options.hpp"
@@ -235,6 +237,17 @@ inline Environment requested_prefill_environment() {
     auto env = requested_prefill_environment([](const char* name) { return ::strix::envcfg::text(name); });
     if (const char* value = ::strix::envcfg::text("STRIX_QWEN_HC_Q4_PACK"); value && *value)
         env.emplace("STRIX_QWEN_HC_Q4_PACK", value);
+    // The shared off spellings of the switch (0 / off / false / no / none) are "no pack", not a file of that name.
+    if (const char* value = ::strix::envcfg::text("STRIX_ROT_LUT_PACK");
+        value && *value && !::strix::weight::rot_lut::family::pack_switch_off(value))
+        env.emplace("STRIX_ROT_LUT_PACK", value);
+    if (const char* value = ::strix::envcfg::text("STRIX_ROT_LUT_SOURCE"); value && *value)
+        env.emplace("STRIX_ROT_LUT_SOURCE", value);
+    // The shared multipliers this engine has no binding for (strix/family_unbound_levers.hpp): the resolver answers
+    // them from this snapshot. Their owners record the typed reads; a set value is carried as written.
+    for (const char* name : {::strix::paged_levers::kModeEnv, ::strix::paged_levers::kSinkEnv, ::strix::paged_levers::kRecentEnv,
+             ::strix::spec::multipliers::kBurstEnv})
+        if (const char* value = ::strix::envcfg::lookup_unrecorded(name); value && *value) env.emplace(name, value);
     return env;
 }
 // Launch/copy organizations only, never arithmetic. The LM-head pair schedules the virtual Q8 LM head, which is a
@@ -900,6 +913,60 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         if (!qwen_decode_q4_cli(o) || o.mtp.enabled || o.qwen_decode_q6p || o.turbo.active() || !o.qwen_decode_q4_pack.empty())
             throw std::invalid_argument("decode Q4 calibration needs native Q8_0 and eager single-request serial decode");
         o.qwen_decode_q4_tap = it->second;
+    }
+    // rot-lut pack (strix/rot_lut_manifest_plan.hpp, family sites strix/qwen_rot_lut.hpp): opt-in weights of the head,
+    // the routed and shared experts and the dense decode projections. Never a default; EXACT and quality refuse it.
+    // The route is the one the calibrated decode copies run on, with no other low-bit weight source beside it. The
+    // pack content identity enters the profile fingerprint, so caches never mix two packs or a pack and none.
+    {
+        const auto pick = [&](const std::string& cli, std::string_view name) {
+            if (!cli.empty()) return cli;
+            const auto it = request.environment.find(std::string(name));
+            return it == request.environment.end() ? std::string() : it->second;
+        };
+        const auto pack = pick(request.options.rot_lut_request.pack, strix::rot_lut_manifest::kPackEnv);
+        const auto source = pick(request.options.rot_lut_request.source, strix::rot_lut_manifest::kSourceEnv);
+        if (pack.empty()) {
+            if (!source.empty()) throw std::invalid_argument("--rot-lut-source / STRIX_ROT_LUT_SOURCE requires a rot-lut pack");
+        } else {
+            if (strix::rot_lut_manifest::tier_of(strix::profile::name(o.product_profile.profile)) == strix::weight::rot_lut::Tier::exact)
+                throw std::invalid_argument("a rot-lut pack changes bits: it binds only under --profile fast or turbo "
+                                            "(unset --rot-lut-pack / STRIX_ROT_LUT_PACK)");
+            const auto tap = result.environment.find("STRIX_IU4_TAP_DIR");
+            std::string other;
+            for (const auto& [on, name] : {std::pair<bool, const char*>{o.turbo.active(), "turbo weights"},
+                     {o.qwen_decode_q6p, "decode_q6p"}, {o.qwen_decode_iu4, "decode_iu4"}, {o.qwen_head_q4, "head_q4"},
+                     {!o.qwen_decode_q4_pack.empty(), "a decode Q4 pack"}, {!o.qwen_decode_q4_tap.empty(), "a decode Q4 tap"},
+                     {tap != result.environment.end() && !tap->second.empty(), "a calibration tap"}})
+                if (on) other += std::string(other.empty() ? "" : ", ") + name;
+            if (!other.empty())
+                throw std::invalid_argument("rot-lut pack: another low-bit weight source is on (" + other + "); turn it off");
+            if (!exact_defaults || !qwen_decode_q4_cli(o, true, true) || request.paired_prefill || resident_layer_pair(o) ||
+                !o.image_rows.empty())
+                throw std::invalid_argument("rot-lut pack requires FAST or TURBO native weights on eager HIP text decode "
+                                            "(CLI, single HTTP or shared HTTP cohorts)");
+            if (!std::filesystem::is_regular_file(pack)) throw std::invalid_argument("rot-lut pack is missing: " + pack);
+            if (!source.empty() && !std::filesystem::is_regular_file(source))
+                throw std::invalid_argument("rot-lut source checkpoint is missing: " + source);
+            o.rot_lut_pack = pack;
+            o.rot_lut_source = source.empty() ? o.model_path : source;
+            o.product_profile.rot_lut_pack_identity = model_content_identity_hex(pack_content_identity(pack));
+            if (o.product_profile.is_turbo())
+                result.environment[std::string(strix::profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
+        }
+    }
+    {   // The shared multipliers this engine does not bind (strix/family_unbound_levers.hpp), for the command line and
+        // the server alike: no launcher reads the shared paged KV pool, so a bound STRIX_PAGED_KV_MODE is refused by
+        // name; no arm takes the shared burst gear (STRIX_MTP_BURST_DEPTH is this engine's own), so
+        // STRIX_BLOCK_DRAFT_BURST=1 is a decline record. The rot-lut pack and the paged lookup are bound above and in
+        // the MTP bridge. Unset: nothing is read or written.
+        static constexpr strix::family_unbound::Route route{"qwen", "hip decode", false, true, false, true, nullptr};
+        const auto get = [&](const char* name) -> const char* {
+            const auto it = request.environment.find(name);
+            return it == request.environment.end() ? nullptr : it->second.c_str();
+        };
+        strix::family_unbound::record(strix::family_unbound::resolve(route, get, o.product_profile.profile,
+            o.baseline || env_is(request.environment, "STRIX_BASELINE", "1")), std::cerr);
     }
     if (result.options.eager_code_load && !result.environment.contains("HIP_ENABLE_DEFERRED_LOADING"))
         result.environment["HIP_ENABLE_DEFERRED_LOADING"] = "0";
@@ -3264,6 +3331,9 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     out << "\"kv\":" << o.kv.json() << ',';
     if (o.qwen_hc_q4_only)
         out << "\"hc_q4_pack_identity\":\"" << o.product_profile.decode_q4_pack_identity << "\",";
+    if (!o.rot_lut_pack.empty())
+        out << "\"rot_lut_pack\":{\"identity\":\"" << o.product_profile.rot_lut_pack_identity << "\",\"source\":\""
+            << (o.rot_lut_source == o.model_path ? "model" : "checkpoint") << "\"},";
     if (o.mtp.ngram_lookup_first) out << "\"mtp_ngram_draft_mode\":\"first\",";
     if (o.mtp.decode_policy.proposal_vocabulary_rows || o.mtp.decode_policy.confidence_cut) {
         out << "\"mtp_decode_policy\":{\"vocabulary_rows\":" << o.mtp.decode_policy.proposal_vocabulary_rows
@@ -3317,6 +3387,11 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     }
     // Default on: the record states the requested mode, admission and reason, including an explicit off.
     out << "\"mtp_history_copy\":" << mtp_history_copy_policy(o).dump() << ',';
+    // Opt-in draft sources: reported when requested, so a configuration without them prints the same text as before.
+    if (o.mtp.paged_lookup == lookup::PagedLookupMode::on)
+        out << "\"mtp_paged_lookup\":" << mtp_paged_lookup_policy(o).dump() << ',';
+    if (o.mtp.burst_depth) out << "\"mtp_burst_depth\":" << mtp_burst_depth_policy(o).dump() << ',';
+    if (!o.mtp.block_drafter.empty()) out << "\"block_drafter_file\":" << mtp_block_drafter_policy(o).dump() << ',';
     out << "\"measurement\":{\"logits_capture\":"
         << (config.environment.contains("STRIX_BITCALC_LOGITS_OUT") ? "true" : "false")
         << ",\"forced_tokens\":"

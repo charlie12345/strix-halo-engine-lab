@@ -1,7 +1,10 @@
 #pragma once
 // Image input of strix-glm5-serve, the host half (no device code):
-//   VisionStack   rank 0: the projector file, the GLM adapter on the shared FP32 host tower, the embed cache and the
-//                 shared ApiMediaBridge the API front doors call (one image part -> its interned rows);
+//   VisionStack   rank 0: the projector file, the GLM adapter on the tower backend the shared rule chose
+//                 (strix/vision/tower_backend.hpp: the device tower of the build under --profile fast | turbo, the
+//                 shared FP32 host reference under the exact profile, a baseline run, STRIX_VISION_CPU=1 or a build
+//                 without a device tower), the embed cache and the shared ApiMediaBridge the API front doors call
+//                 (one image part -> its interned rows);
 //   PromptEmbeds  every rank: the table of the prompt in prefill, the pair embed frame in both directions and the
 //                 resolution of a prompt chunk's virtual ids into vocabulary ids plus the engine's splice.
 #include "glm/vision/glm_vision.hpp"
@@ -14,6 +17,7 @@
 #include "strix/vision/embed_cache.hpp"
 #include "strix/vision/encoder.hpp"
 #include "strix/vision/gguf_weights.hpp"
+#include "strix/vision/tower_backend.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -39,18 +43,49 @@ struct VisionStack {
     VisionConfig model;
     std::unique_ptr<VisionAdapter> adapter;
     vision::EncoderWeights weights;
-    std::unique_ptr<vision::ReferenceEncoder> encoder;
+    vision::TowerChoice tower;  // where the tower runs and why
+    std::unique_ptr<vision::EncoderBackend> encoder;
     std::unique_ptr<vision::EmbedCache> cache;
     session::EmbedInterner interner;
     std::shared_ptr<vision::ApiMediaBridge> bridge;
     explicit VisionStack(vision::GgufWeights&& s) : source(std::move(s)) {}
 };
 
+// The tower placement of a projector file, judged from its bounded header before the language model loads, so rank
+// 0's load admission can hold the device tower's bytes: the FP16 panels of the tower, its workspace at the largest
+// image the adapter admits and the projector panels (two bytes per weight). Zero for the host reference.
+struct VisionTowerPlan {
+    vision::TowerChoice choice;
+    std::string arithmetic;  // the identity of the rows that placement produces (EncoderBackend::arithmetic())
+    std::uint64_t device_bytes = 0;
+};
+[[nodiscard]] inline VisionTowerPlan plan_vision_tower(const std::filesystem::path& file, const vision::TowerRequest& request) {
+    const VisionConfig model = validate_vision(gguf::read_file(file, vision_gguf_limits()));
+    require_vision_matches_language(model, kLanguageHidden, kLanguageVocab, kImageToken);
+    const VisionAdapter adapter(model, std::string(64, '0'), kImageToken);  // geometry only: no identity is read
+    const vision::EncoderConfig config = adapter.config();
+    VisionTowerPlan plan;
+    plan.choice = vision::choose_tower(config, request);
+    plan.arithmetic = plan.choice.device ? vision::Encoder::effective_arithmetic(adapter.device_options())
+                                         : vision::ReferenceEncoder::kArithmetic;
+    if (!plan.choice.device) return plan;
+    const unsigned largest = adapter.max_encoder_rows();
+    const vision::EncoderPlan tower = vision::plan(config, largest ? largest : vision::kPrepareEncoderRows, 1U, adapter.device_options());
+    const std::uint64_t cell = std::uint64_t{model.merge} * model.merge;
+    const std::uint64_t projector = std::uint64_t{model.merged_width} * model.width * cell +
+                                    std::uint64_t{model.projection} * model.merged_width +
+                                    std::uint64_t{3} * model.projector_mlp * model.projection;  // gate, up, down
+    plan.device_bytes = std::uint64_t{tower.weight_bytes} + tower.workspace_bytes() + projector * 2U;
+    return plan;
+}
+
 // encode(text) -> ids with special tokens parsed (the server's tokenizer). Throws std::invalid_argument /
 // std::runtime_error naming what the file or the tokenizer lacks.
+// tower: the caller's placement request (default: the host reference). device: the factory of the device tower the
+// binary links (strix/vision/hip_tower.hpp); without one the stack binds the host reference whatever was requested.
 [[nodiscard]] inline std::unique_ptr<VisionStack> make_vision_stack(
     const std::filesystem::path& file, const std::function<std::vector<std::uint32_t>(const std::string&)>& encode,
-    const strix::serve::media::Limits& limits) {
+    const strix::serve::media::Limits& limits, vision::TowerRequest tower = {}, const vision::DeviceTowerFactory& device = {}) {
     // Header first: schema (names, shapes, dtypes), the language-model match and the projector byte budget are judged
     // from the bounded header; only then are the file's bytes read (at exactly the length the header was judged at)
     // and hashed.
@@ -81,7 +116,8 @@ struct VisionStack {
         throw std::runtime_error("--vision: the tokenizer does not hold the image tokens of this model");
     st->adapter = std::make_unique<VisionAdapter>(st->model, strix::model_content_identity_hex(sha), kImageToken);
     st->adapter->bind(st->source, st->weights);
-    st->encoder = std::make_unique<vision::ReferenceEncoder>(st->adapter->config(), st->weights);
+    tower.device_linked = tower.device_linked && static_cast<bool>(device);
+    st->tower = vision::choose_tower(st->adapter->config(), tower);
     st->cache = std::make_unique<vision::EmbedCache>(vision::EmbedCache::budget_from_env());
     vision::ApiMediaOptions o;
     o.placeholder = kImageText;
@@ -91,6 +127,12 @@ struct VisionStack {
     o.lm_width = kLanguageHidden;
     o.limits.max_bytes = limits.max_image_bytes;
     o.limits.max_pixels = limits.max_pixels;
+    // A device tower that is not resident uploads its weights with the first image: the bridge (declared after the
+    // encoder in the stack, so destroyed before it) runs the hooks.
+    vision::TowerLazyLoad lazy;
+    st->encoder = vision::make_tower_backend(*st->adapter, st->weights, st->tower, device, lazy);
+    o.on_first_encode = std::move(lazy.load);
+    o.on_first_encode_failure = std::move(lazy.rollback);
     st->bridge = std::make_shared<vision::ApiMediaBridge>(*st->adapter, *st->encoder, st->weights, st->cache.get(), st->interner, std::move(o));
     return st;
 }

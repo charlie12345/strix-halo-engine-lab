@@ -1,6 +1,7 @@
 #include "batch_forward_impl.hpp"
 #include "xport/decode_eager.hpp"
 #include "strix/profile/decline.hpp"
+#include "strix/weight/hybrid_rot_lut_overlay.hpp"
 #include <iostream>
 
 namespace strix::deepseek41 {
@@ -225,13 +226,22 @@ TrellisBytes trellis_bytes_for(const TargetModel& model, const Plan& plan, const
     return out;
 }
 
+// The row buffer of a requested hybrid head (STRIX_HYBRID_ROT_LUT_PACK) at the configured step limit: the same
+// expression as the constructor's allocation. Reserved for the request; a pack that declines at load leaves it unused.
+std::uint64_t hybrid_head_rows_for(const TargetModel& model, const BatchForwardOptions& options) {
+    if (!strix::weight::hybrid_rot_lut::process_request().on()) return 0U;
+    const bool distributed = options.world == 2U;
+    const auto first = ds41::vocab_slice(model.config.vocab_size, 2U, distributed ? options.rank : 0U);
+    return std::uint64_t{distributed ? 1U : 2U} * BatchForward::configured_row_limit() * first.count * sizeof(float);
+}
+
 // This rank's residency ledger at the configured step limit: the footprint's terms (the step arena and the trellis
 // head rows are sized for that limit), the device bytes already held when the forward loads, and the owners the caller
 // declares it allocates afterwards.
 batch_rows::Residency residency(const TargetModel& model, const Plan& plan, const BatchForwardOptions& options, std::uint64_t held_at_load) {
     batch_rows::ForwardBytes f;
     f.weights = resident_weight_bytes(model, plan, options);
-    f.trellis = trellis_bytes_for(model, plan, options).total();
+    f.trellis = trellis_bytes_for(model, plan, options).total() + hybrid_head_rows_for(model, options);
     f.state_per_slot = slot_state_bytes(options);
     f.pool = pool_bytes_for(options);
     f.workspace = workspace_bytes_for(model, options);
@@ -687,7 +697,37 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             m.workspace += HipTokenSamplerDevice::scratch_bytes(c.vocab_size, max_rows);
         }
     }
-    if (m.headout) {
+    if (strix::weight::hybrid_rot_lut::process_request().on()) {
+        // The same binding as DeviceForward (the rank command line): the overlay's head as row windows of this
+        // process's vocabulary slices. Every refusal is a strix-decline/v1 record of the shared contract; the
+        // incumbent head then serves every lane.
+        namespace hy = strix::weight::hybrid_rot_lut;
+        const std::string regime = strix::profile::decline_regime("load", 0U, 0U, {}, options.rank);
+        m.hybrid = strix::hip_rot_lut::HybridDevice::open(ds41::hybrid_rot_lut::kFamily, hy::process_request(), regime,
+                                                          static_cast<unsigned>(W), std::cerr);
+        for (std::uint32_t r = 0; r < 2U && m.hybrid.on(); ++r) {
+            if (m.distributed() && r != options.rank) continue;
+            const auto sl = ds41::vocab_slice(c.vocab_size, 2U, r);
+            const auto window = m.hybrid.head_window(c.vocab_size, H, sl.first, sl.count, std::cerr);
+            if (!window) {  // nothing is half bound
+                m.hybrid_head.clear();
+                break;
+            }
+            m.hybrid_head.emplace_back(sl, window);
+        }
+        if (!m.hybrid_head.empty()) {
+            for (auto& s : m.plan.steps)
+                if (s.op == Op::head) s.identity = "hybrid:" + m.hybrid.tag() + ":head";
+            std::fprintf(stderr, "deepseek41 batch forward: hybrid rot-lut head on (%s, %zu vocabulary slice(s), +%.3f GiB "
+                                 "resident next to the model's head; routed experts unchanged)\n",
+                         m.hybrid.tag().c_str(), m.hybrid_head.size(), static_cast<double>(m.hybrid.device_bytes()) / 1073741824.0);
+        }
+    }
+    if (!m.hybrid_head.empty()) {
+        m.head_rows = Dev<float>(m.hybrid_head.size() * W * m.hybrid_head.front().first.count);
+        m.hybrid_head_rows_bytes = std::uint64_t{m.head_rows.n} * sizeof(float);
+        m.trellis_device += m.hybrid_head_rows_bytes;
+    } else if (m.headout) {
         m.head_rows = Dev<float>(m.trellis_head.size() * W * m.trellis_head.front().first.count);
         m.trellis_device += std::uint64_t{m.head_rows.n} * sizeof(float);
     }
@@ -814,10 +854,24 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     check(hipStreamSynchronize(m.stream), "setup");
     if (m.workspace != workspace_bytes_for(m.model, options) || m.state_bytes != slot_state_bytes(options) ||
         weight_bytes() + m.compact_saved != resident_weight_bytes(m.model, m.plan, options) || pool_bytes() != pool_bytes_for(options) ||
-        m.trellis_device != trellis_bytes_for(m.model, m.plan, options).total())
+        m.trellis_device - m.hybrid_head_rows_bytes != trellis_bytes_for(m.model, m.plan, options).total())
         throw std::logic_error("deepseek41 batch forward: footprint() disagrees with the allocations");
     m.control = Dev<std::uint8_t>(2U * control_bytes);
     if (m.distributed()) {
+        {   // Each rank binds its own vocabulary slice of the hybrid head, and the cross-slice arg-max compares the two
+            // halves: both ranks must run the same head (the same pack, or the model's own on both). Both ranks call
+            // this, with or without a pack; a disagreement refuses the pair instead of serving mixed logits.
+            const std::string mine = hybrid_head_identity();
+            std::uint64_t local = 14695981039346656037ULL, peer = 0;
+            for (const char ch : mine) local = (local ^ static_cast<unsigned char>(ch)) * 1099511628211ULL;
+            options.communicator->exchange_host(std::as_bytes(std::span<const std::uint64_t>(&local, 1U)),
+                                                std::as_writable_bytes(std::span<std::uint64_t>(&peer, 1U)),
+                                                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6879686dU, 0U});
+            if (peer != local)
+                throw std::runtime_error("deepseek41 batch forward: the ranks disagree on the hybrid rot-lut head (rank " +
+                                         std::to_string(options.rank) + " runs " + mine +
+                                         "); bind the same STRIX_HYBRID_ROT_LUT_PACK on both ranks, or on neither");
+        }
         const bool requested = strix::ds41::engram_from_lead_default();
         // Use the maximum admitted step, independent of projection TP admission.
         // No new workspace: if either scratch/transport is too small, both read locally.

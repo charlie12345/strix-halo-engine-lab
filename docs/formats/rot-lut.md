@@ -251,6 +251,31 @@ cmake --build build --target strix-rot-lut-pack-build          # host, any OS
 cmake --build build --target strix-hip-rot-lut-pack-bench      # HIP build, gfx1151
 ```
 
+### One-command build (`--auto`)
+
+```sh
+strix-rot-lut-pack-build --weights MODEL.gguf --auto 4+6 [--family generic|hy4|inkling2-mini|ernie|qwen]     [--out PACK] [--print-plan PLAN.txt] [--dflash DRAFTER.safetensors [--dflash-bits 4|6] [--dflash-out PACK]]
+```
+
+`--auto` writes the plan from a tensor naming map (`strix/weight/rot_lut_auto_plan.hpp`) and builds the
+pack in the same run. `4+6` codes routed expert banks 4-bit and dense projections and the vocabulary head
+6-bit (`rot-lut4+6-g32-v1`); `6` or `4` code every matrix at that width. `--family` selects the family's
+own naming map, so the pack names exactly what that family's binding admits; `generic` (the default)
+classes the common GGUF and safetensors layer names. A rank-3 GGUF bank is planned as its `BANK#EXPERT`
+entries. Any container the pack reader accepts works (safetensors, GGUF, a checkpoint directory or its
+index, EXL3 trellis linears). A matrix the coder cannot take (an input width that is not a multiple of
+256, a source encoding without a reader) is listed as skipped with its reason and stays on the
+checkpoint's weights. Without `--out` the pack is written as `<checkpoint stem>.rotlut-pack` beside the
+checkpoint, the first name [sibling discovery](../engine/family-multipliers.md#sibling-discovery)
+looks for. `--print-plan` saves the generated plan in the `--plan` form for editing. `--dflash` also codes
+the block drafter's checkpoint (`fc.weight` and every layer whose seven linears can all be coded,
+4-bit unless `--dflash-bits 6`) into its own pack beside the drafter, for `--dflash-rot-lut`.
+
+Progress goes to stderr (plan summary, checkpoint SHA-256, one line per coded matrix, then the
+verification of the published file: whole-file and payload SHA-256 digests and the checkpoint binding);
+stdout carries the JSON lines only. An auto plan is plain coding (no `--moments`): it is a starting
+point for the gate, not a qualified placement.
+
 ### 1. Write the plan
 
 Each line names one matrix:

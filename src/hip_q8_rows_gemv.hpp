@@ -55,6 +55,10 @@
 #include "core/gemv_rows.hpp"
 #include "core/lowprec_hip/q8_a8_geometry.hpp"
 #include "core/lowprec_hip/q8_wmma_operand.hpp"
+#if defined(STRIX_Q8_ROWS_ROT_LUT)
+#include "core/lowprec_hip/iu4r_row_dot.hpp"
+#include "strix/hip_rot_lut_binding.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1796,6 +1800,9 @@ template <class Site> void launch_dense_a8_gsq(const Site& site, const DenseA8Sl
 #include "moe_core/dense_a8_small.inc"
 // (hip_q8_rows_iu4.hpp: its core includes are at the top of this file)
 #include "core/lowprec_hip/bound_w4a16.hpp"
+#if defined(STRIX_Q8_ROWS_ROT_LUT)
+#include "core/lowprec_hip/bound_rot_lut.hpp"
+#endif
 
 template <class Site> void launch_dense_a8(const Site& site, hipStream_t stream, bool any_order) {
     static_assert(Site::rows <= 8U || (Site::rows % 16U == 0U && Site::rows <= kDenseA8WideRows));
@@ -1898,6 +1905,9 @@ template <class Site> void launch_dense_a8_quantized(const Site& site, const Den
     for (unsigned m = 0; m < site.segments.count; ++m)
         if (reinterpret_cast<std::uintptr_t>(site.segments.weights[m]) % 4U)
             throw std::invalid_argument("q8_rows: dense A8 requires dword-aligned Q8 weights");
+#if defined(STRIX_Q8_ROWS_ROT_LUT)
+    if (launch_rot_lut_rows(site, stream)) return;
+#endif
     if constexpr (Site::rows <= 8U && iu4_group_of<Site>() != 0U) {
         if (launch_iu4_rows(site, stream, false, &slot)) return;
         if constexpr (iu4_partial_segments_of<Site>()) {
@@ -2187,6 +2197,9 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
             }
         }
     }
+#endif
+#if defined(STRIX_Q8_ROWS_ROT_LUT)
+    if (launch_rot_lut_rows(site, stream)) return;
 #endif
     if constexpr (Site::rows <= 8U && iu4_group_of<Site>() != 0U) {
         if (launch_iu4_rows(site, stream, any_order, nullptr)) return;

@@ -1053,15 +1053,25 @@ void geometry_checks() {
     for (std::uint32_t layer = 40U; layer <= max_pair_layers; ++layer) require(!legal[layer]);
     require(!legal[0]);
     expect_throw([&] { (void)legal_cuts(steps, 0, 1, true, 65U); });
-    // Default cut: Flash Next keeps the measured 23; 40 layers scale it to round(23 x 40 / 48) = 19.
+    // Default cut: Flash Next keeps the measured 23; 40 layers take their measured even cut 20 (the two-node
+    // receipt); the explicit 19 (the earlier scaled default round(23 x 40 / 48)) stays available as the opt-out.
     LegalCuts all{}; all.fill(true);
     require(default_cut(all) == 23U && default_cut(all, flash) == 23U && parse_cut(nullptr, all) == 23U);
-    require(default_cut(legal, q4) == 19U && parse_cut(nullptr, legal, q4) == 19U);
+    require(default_cut(legal, q4) == 20U && parse_cut(nullptr, legal, q4) == 20U);
+    require(parse_cut("19", legal, q4) == 19U && parse_cut("20", legal, q4) == 20U);
     require(default_cut_is_measured(flash) && !default_cut_is_measured(q4));
+    require(default_whole_cut_is_measured(flash) && default_whole_cut_is_measured(q4) &&
+            !default_whole_cut_is_measured(PairGeometry::of(32U, 2048U, 4U)));
     {
-        auto gap = legal; gap[19] = false;
-        require(default_cut(gap, q4) == 18U); // nearest, ties to the lower layer
-        gap[18] = false; require(default_cut(gap, q4) == 20U);
+        // The measured 40-layer default never turns into a half cut (that is a Flash Next measurement).
+        LegalCuts half{}; half.fill(true);
+        require(resolve_stage_cut(nullptr, legal, half, true, q4) == strix::pair::StageCut(20U));
+        require(resolve_stage_cut("19", legal, half, true, q4) == strix::pair::StageCut(19U));
+        auto gap = legal; gap[20] = false;
+        require(default_cut(gap, q4) == 19U); // nearest, ties to the lower layer
+        gap[19] = false; require(default_cut(gap, q4) == 21U);
+        // Another depth keeps the scaled rule: 32 layers -> round(23 x 32 / 48) = 15.
+        require(default_cut(all, PairGeometry::of(32U, 2048U, 4U)) == 15U);
         LegalCuts none{};
         expect_throw([&] { (void)default_cut(none, q4); });
     }
@@ -1070,8 +1080,8 @@ void geometry_checks() {
     expect_throw([&] { (void)parse_cut("40", all, q4); }); // depth bound even when the table says legal
     require(parse_stage_cut("39.5", legal, legal, q4) == strix::pair::StageCut(39U, true));
     expect_throw([&] { (void)parse_stage_cut("40.5", all, all, q4); });
-    require(resolve_stage_cut(nullptr, legal, legal, true, q4) == strix::pair::StageCut(19U, false)); // half cut: Flash Next only
-    require(resolve_stage_cut(nullptr, legal, legal, false, q4) == strix::pair::StageCut(19U, false));
+    require(resolve_stage_cut(nullptr, legal, legal, true, q4) == strix::pair::StageCut(20U, false)); // half cut: Flash Next only
+    require(resolve_stage_cut(nullptr, legal, legal, false, q4) == strix::pair::StageCut(20U, false));
     require(resolve_stage_cut(nullptr, all, all, true) == strix::pair::StageCut(23U, true));
     // Cost files: one entry per model layer.
     const auto costs_json = [](unsigned layers, bool attention) {

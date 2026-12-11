@@ -32,3 +32,11 @@ if(TARGET strix_ds41_serve_entry)
         endif()
     endforeach()
 endif()
+
+# Device scratch pool rule of the per-request image buffers (include/strix/scratch_pool.hpp) on a counting device.
+strix_servespec_host_test(NAME vision-image-scratch-pool
+    SOURCES tests/scratch_pool_tests.cpp
+    LIBS Threads::Threads)
+if(TARGET vision-image-scratch-pool)
+    set_tests_properties(vision-image-scratch-pool PROPERTIES LABELS "cpu;session")
+endif()

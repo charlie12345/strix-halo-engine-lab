@@ -5,6 +5,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/round_chain.hpp"
+#include "strix/spec/draft/draft_multipliers.hpp"
 #include "strix/spec/lane/block_batch.hpp"
 
 #include <algorithm>
@@ -84,6 +85,7 @@ public:
             std::fprintf(stderr, "%s speculative round reused_drafts=%llu\n", Binding::model.data(),
                          static_cast<unsigned long long>(dflash_->round_reused_drafts()));
         resident_owner_.report(adaptive_draft_.enabled() ? "adaptive" : dflash_ && !dflash_->failed() ? "dflash" : "dspark");
+        if (multipliers_) std::fprintf(stderr, "%s\n", multipliers_->stats_line().c_str());
         if (RoundChain::requested()) std::fprintf(stderr, "%s\n", round_chain_.final_receipt().c_str());
     }
 
@@ -102,20 +104,52 @@ public:
         auto* block = dflash_ && !dflash_->failed() ? &*dflash_ : nullptr;
         if (sidecar) sidecar->start(anchor, static_cast<std::uint32_t>(position));
         if (block) block->start(anchor, static_cast<std::uint32_t>(position));
-        return Binding::chain_arms(sidecar, block, block_wins_ties_);
+        auto arms = Binding::chain_arms(sidecar, block, block_wins_ties_);
+        if (multipliers_) {
+            multipliers_->begin(anchor, position);
+            multipliers_->apply(arms, block);
+        }
+        return arms;
+    }
+    // The lone lane's stream before its chain starts or resumes: the block drafter's shortlist head takes every id
+    // (its hot-rare table and the feed its solo pass requires), as the command line reports its prompt. Ids the
+    // drafter is told again are already in the table.
+    void observe_stream([[maybe_unused]] std::uint32_t lane, std::span<const std::uint32_t> stream) override {
+        if (dflash_ && !dflash_->failed()) dflash_->observe_prompt_tokens(dflash_->solo_slot(), stream);
     }
     // One drafter (the command line's chain_drafter: the block drafter when bound, else the sidecar).
     [[nodiscard]] spec::ChainDrafter* chain_drafter(std::uint32_t lane, std::uint32_t anchor,
                                                     std::uint64_t position) override {
         resident_owner_.discard_lookahead();
         if (!restart(lane, position)) return nullptr;
+        spec::ChainDrafter* chain = nullptr;
+        bool block = false;
         if (dflash_ && !dflash_->failed()) {
             dflash_->start(anchor, static_cast<std::uint32_t>(position));
-            return &*dflash_;
+            chain = &*dflash_;
+            block = true;
+        } else if (dspark_ && !dspark_->failed()) {
+            dspark_->start(anchor, static_cast<std::uint32_t>(position));
+            chain = &*dspark_;
         }
-        if (!dspark_ || dspark_->failed()) return nullptr;
-        dspark_->start(anchor, static_cast<std::uint32_t>(position));
-        return &*dspark_;
+        if (chain == nullptr || !multipliers_) return chain;
+        multipliers_->begin(anchor, position);
+        return multipliers_->wrap(chain, block);
+    }
+    // Rows of the bound block drafter (0: only the sidecar is bound).
+    [[nodiscard]] std::uint32_t block_rows() const { return dflash_ ? dflash_->config().block : 0U; }
+    // The shared draft multipliers (strix/spec/draft/draft_multipliers.hpp) around the lane's chain arms: the burst
+    // gear on the block arm and the paged lookup in front of it. Opt-in: with both switches unset nothing is built and
+    // the arms are the incumbent's. They run on the chain route of the lone lane only; a served round or a resident
+    // device round drafts without the arms and is recorded as a decline once. The history starts at the lane's anchor
+    // (the lane hands no prompt here), so the lookup copies from the generated text.
+    void bind_draft_multipliers(const spec::multipliers::Request& request, std::ostream& log) {
+        auto& owner = multipliers_.emplace(request, log);
+        if (!owner.active()) {
+            multipliers_.reset();
+            return;
+        }
+        log << owner.describe() << '\n';
     }
     void seed(spec::BlockDrafter& drafter) const override {
         drafter.seed_verify_shape(Binding::verify_shape(decoder_.max_verify_rows()));
@@ -136,6 +170,8 @@ public:
         std::uint64_t position, std::uint32_t room, std::span<const std::uint32_t> stops, TokenSampler* sampler) override {
         if (!spec::resident_block_pass_requested(sampler, Binding::resident_sampling(tier_), served_block_) ||
             !decoder_.admits_resident_draft_verify() || !restart(lane, position)) return {};
+        if (multipliers_)
+            multipliers_->decline_route("resident-block", "the resident device round drafts without the chain arms", std::cerr);
         const auto first = static_cast<std::uint32_t>(position);
         return resident_owner_.step_with_drafters(decoder_, dflash_ && !dflash_->failed() ? &*dflash_ : nullptr,
             dspark_ && !dspark_->failed() ? &*dspark_ : nullptr, adaptive_draft_, anchor, first, room, stops, sampler,
@@ -328,6 +364,8 @@ private:
 
 public:
     void propose_round(std::span<const serve::CohortProposal> lanes) override {
+        if (multipliers_)
+            multipliers_->decline_route("served-round", "the served round drafts every lane without the chain arms", std::cerr);
         resident_sidecar_ = false;
         block_grant_lanes_ = 0U;
         resident_owner_.discard_lookahead();
@@ -633,6 +671,7 @@ private:
     std::vector<AdmittedSlot> admitted_;
     std::optional<DSpark> dspark_;
     std::optional<DFlash> dflash_;
+    std::optional<spec::multipliers::DraftMultipliers> multipliers_;  // unset: both draft multipliers off
     std::vector<typename DSpark::RoundOffer> sidecar_proposals_;
     std::vector<typename DFlash::LaneOffer> block_proposals_;
     std::vector<typename DFlash::LaneRequest> block_lanes_;

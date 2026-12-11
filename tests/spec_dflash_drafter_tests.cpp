@@ -468,15 +468,10 @@ int main() {
         check(inventory(c).size() == 81U, "inkling inventory = 81 tensors");
         const auto p = Drafter::policy(c);
         check(p.block == 8 && p.fill_token == 200056 && p.ring == 2048 && p.target_layer_count == 4, "inkling policy");
-        bool threw = false;
-        try {
-            std::string causal = kInklingConfig;
-            causal.replace(causal.find("\"is_causal\": false"), 18, "\"is_causal\": true ");
-            (void)Config::from_json_text(causal);
-        } catch (const std::invalid_argument&) {
-            threw = true;
-        }
-        check(threw, "causal block rows are refused");
+        check(!c.causal_block, "inkling config: bidirectional block rows");
+        std::string causal = kInklingConfig;
+        causal.replace(causal.find("\"is_causal\": false"), 18, "\"is_causal\": true ");
+        check(Config::from_json_text(causal).causal_block, "is_causal true binds the causal block rows");
     }
     const auto full = Config::from_json_text(tiny_config(true, true));
     TinyTarget target(full.hidden);

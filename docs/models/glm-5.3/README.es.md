@@ -15,7 +15,10 @@ en sí: [dos nodos por USB4](../../pair.es.md).
 En el par HIP, EXACT usa R1b para decode, R1 para prefill y MTP en la ruta greedy
 admisible. FAST, el perfil del modelo por defecto, habilita el prefill WMMA en
 prompts frescos admisibles de 1.024 a 8.192 tokens. TURBO hereda FAST y añade la
-ejecución CLI medida a 31.258 tokens. Consulta los [valores por nivel](README.md#tier-defaults).
+ejecución CLI medida a 31.258 tokens. De 8.193 a 131.072 tokens la banda está declarada
+como provisional, sin cualificar: solo `--allow-pending` (FAST o TURBO) ejecuta ahí el
+conjunto WMMA, marcado como no cualificado y con cualquier `--capacity` que contenga el
+prompt. Consulta los [valores por nivel](README.md#tier-defaults).
 
 ## Ejecución: el par
 

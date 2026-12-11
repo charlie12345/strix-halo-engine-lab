@@ -142,6 +142,19 @@ inline constexpr std::string_view kShortlistHeadBackendRefusal =
     return detail::resolved_on(tier, kShortlistHead, kShortlistHeadEnv, env);
 }
 
+// The lookup of a binding whose model declares the shortlist head on by default (its [drafter.policy.block_shortlist]
+// default_on): `base`, with STRIX_DFLASH_SHORTLIST_HEAD answered "1" while it is unset or empty, under FAST / TURBO,
+// when `available` (the HIP drafter with a valid geometry, miss window and head rows). An explicit value, 0 included,
+// is the user's; EXACT and the other tiers never get the default.
+[[nodiscard]] inline Lookup with_shortlist_default(Lookup base, Name tier, bool available) {
+    if (!available || (tier != Name::fast && tier != Name::turbo)) return base;
+    return [base = std::move(base)](const char* key) -> const char* {
+        const char* value = environment(base, key);
+        if ((value == nullptr || *value == '\0') && std::string_view(key) == kShortlistHeadEnv) return "1";
+        return value;
+    };
+}
+
 // True when a cohort pass packs only its live head rows. EXACT on every tier and backend.
 [[nodiscard]] inline bool ragged_head(Name tier, const Lookup& env = {}) {
     return detail::resolved_on(tier, kRaggedHead, kRaggedHeadEnv, env);

@@ -15,6 +15,7 @@
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/short_first.hpp"
 #include "strix/session/slot_rows.hpp"
+#include "strix/session/embed_rows.hpp"
 #include "strix/serve/spec_lagged_commit.hpp"
 #include "strix/serve/step_planner.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
@@ -718,6 +719,11 @@ public:
     // length, pool reservation, ...); it is the only per-request data a follower rank receives, so a backend whose
     // prefill depends on the request reads it from here. Default: no-op.
     virtual void bind_lane(std::uint32_t lane, std::uint64_t request_id, std::span<const std::uint32_t> traits);
+    // Request-owned image rows, bound before restore/prefill and released with the lane. Text requests make no call.
+    [[nodiscard]] virtual bool supports_embed_rows() const { return false; }
+    virtual void bind_lane_embeds(std::uint32_t, std::shared_ptr<const session::EmbedTable>) {
+        throw std::invalid_argument("cohort backend does not support embedding rows");
+    }
     virtual void bind_cache_conversation(std::uint32_t, std::string_view, bool) {}
     // The lane's sampler (sampled requests only). At admission, after bind_lane and before restore / prefill, the
     // decoder hands the backend the TokenSampler it owns for the request; the object lives until release(lane). A
@@ -769,6 +775,11 @@ public:
                                                                       std::uint64_t /*position*/) {
         return {};
     }
+    // The lane's token stream at a speculation start or resume: every id up to and including the anchor, in order
+    // (the prompt and what the lane committed since). Told before lane_chain_arms / lane_chain_drafter at the same
+    // points, so a drafter that keeps a view of the lane's ids (a shortlist head's hot-rare table) follows the stream
+    // on the lone-lane route as it does on the command line. Default: ignored.
+    virtual void lane_observe_stream(std::uint32_t /*lane*/, std::span<const std::uint32_t> /*stream*/) {}
     // Execute all offered model jobs synchronously. The default runs each chain on its own.
     virtual void draft_chains(std::span<const CohortChainDraft> jobs);
     // The engine's speculator data (arbiter windows, hybrid, chain seeds, clock) and cost seeds (verify walls, chain
@@ -923,6 +934,7 @@ struct CohortRequest {
     // Resident conversation policy may retain committed reply inputs. A job with incompatible lane state can opt out.
     bool retain_resident_reply = true;
     std::string cache_conversation = {}; // label for backend prefix retention of a full-history request
+    std::shared_ptr<const session::EmbedTable> embeds = {};
 };
 
 struct CohortResult {

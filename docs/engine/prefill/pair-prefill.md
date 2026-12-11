@@ -89,9 +89,13 @@ consumption ACK) is unchanged; native logit equality remains pending. Pieces of 
 host-only transport keep the host path.
 
 `transfer()` is one way on every communicator route: on a host route the sender sends and
-the receiver receives and checks the trailer; on a mixed route (the default table's choice
-above 1 MiB, so every full 16 MiB seam piece) the host head and the device tail each go one
-way at the same time. No scratch payload travels in the unused direction and no early
+the receiver receives and checks the trailer; on a mixed route the host head and the device
+tail each go one way at the same time. The default route table sends sizes from 1 MiB up to
+the communicator's host capacity over the host route, and this link's host capacity is one
+full 16 MiB seam piece: under the default table every full seam piece therefore takes the
+host route, pieces above 64 KiB and up to 1 MiB take the device rings, and the mixed route
+serves only sizes above the capacity (none on this link). `STRIX_DIST_ROUTE` (the same value
+on both ranks) selects another table, for example `gpu` for a comparison of the device route. No scratch payload travels in the unused direction and no early
 receive is posted. Only a device engine without a one-way form declines, and the piece then
 takes the symmetric fallback. Selecting `usb4gpu` alone does not establish a copy-free
 transfer (the mixed share is staged on the host); inspect the route table and actual
@@ -102,8 +106,15 @@ the unused direction). The ranks agree the mode before any piece (`agree_wire_mo
 `agree_link` for a session without a wire descriptor): one-way only when both allow it, so a
 one-sided `=0` makes both ranks exchange symmetrically. `STRIX_PAIR_LINK_DEVICE_CRC=0`
 restores the host CRC with its copies on the rank that sets it (the wire does not change, so
-the ranks may differ). The run prints one `qwen-pair link:` line with the pieces and
-the device bytes sent and received by the rank.
+the ranks may differ). The run prints one `qwen-pair link:` line. `pieces`, `one-way` and
+`device-tx-bytes` / `device-rx-bytes` count the device exchange's own operations; the
+`host-route-*`, `gpu-route-*` and `mix-route-*` fields count every routed piece by the path its
+size took in the route table (`strix/pair/piece_routes.hpp`). Zero device bytes next to
+host-route pieces is the table's choice for that size, not a link that failed to open; the
+`transport routes:` line at startup states the table and the route of a full seam piece. A
+host-route piece is staged by the communicator, and unless its CRC is computed on the device
+the pipe's own staging copies it as well; `--transport usb4auto` sends the same bytes from
+the pipe's staging alone.
 
 The link is shared (`pair::DeviceLink`, `src/xport/pair_device_link.hpp`). The Gemma 4 pair
 uses it too: its default transport stays `usb4auto` (host path, unchanged), and
@@ -134,6 +145,10 @@ The default cut is now **23** (`cut-source=measured-default`); `STRIX_QWEN_PF_PI
 restores the even split. Cut sweep (logits bitwise equal to the single-node prefill in every
 arm): 32K 24: 12.44/12.51/12.50 s, 23: 12.08, 22: 12.31, 21: 12.63/12.65, 20: 13.00;
 128K 24: 49.36/50.15 s, 23: 47.55/47.53.
+The 40-layer contract (Qwen4) defaults to the even whole cut **20** (also `cut-source=measured-default`): its
+two-node device receipt measured it faster than the depth-scaled cut 19 at 32K and 128K with tokens identical to
+one node. `STRIX_QWEN_PF_PIPE_CUT=19` restores the scaled cut. Unset, the pair transport is the USB4 host path
+(`usb4auto`); `--transport usb4gpu` selects the device exchange.
 
 Stage accounting. Stage B's host thread returns from a chunk ahead of the device, and the
 device tail of each chunk (150-170 ms with 4,096-row chunks) used to drain inside the wait for

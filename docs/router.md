@@ -60,8 +60,9 @@ another replica only when its connection was refused, before any byte was sent; 
 the client (502, or a stream that ends without its terminator) and never retried, so nothing is generated twice.
 
 KV capacity: generation requests reserve `estimated tokens x KV bytes per token` on the replica they are placed on
-until they complete, against that worker's reported `kv_bytes_free`. Reservation is opt-in: by default
-(`--kv-bytes-per-token 0`) KV capacity is left out of placement. `--kv-bytes-per-token N` sets the bytes per token;
+until they complete, against that worker's reported `kv_bytes_free`. By default (the `optimal` preset, below)
+the published worker credit is reserved while every healthy worker publishes one; `--kv-bytes-per-token 0` (and
+`--preset incumbent`) leaves KV capacity out of placement. `--kv-bytes-per-token N` sets the bytes per token;
 `--kv-bytes-per-token worker` takes the value a worker publishes in its status capacity (`kv_bytes_per_token`, the
 largest among healthy replicas) and reserves nothing while none publishes one. A worker publishes
 `kv_bytes_per_token` and `kv_bytes_total` beside `kv_bytes_free` when it serves from a shared KV pool: the pool's
@@ -72,20 +73,43 @@ worker). The estimate includes the request's `max_tokens`, so with reservation o
 worker's free KV is answered 503. A named session receives a retryable 503 while its healthy holder
 lacks room.
 
-## Opt-in policies
+## Placement policies
 
-The policies below are implemented and covered by host tests. They have no device qualification yet, so each one is
-**off by default** and has its own switch; the default placement above is the incumbent one. Enabling one of them
-changes only where and when a request is forwarded, never what a worker computes.
+The policies below are covered by host tests and by a two-node device receipt. The default preset (`optimal`)
+turns on priced work, the idle-peer guard and the slot cap; each one keeps its own off switch, and
+`--preset incumbent` restores the earlier placement as a whole. A policy changes only where and when a request is
+forwarded, never what a worker computes.
 
-| Switch | Off (default) | On |
+| Switch | Off (`--preset incumbent`) | On |
 |---|---|---|
 | `--work-aware` / `--work-aware=tokens` | count requests | sum of outstanding token estimates per replica (the earlier meaning of `--work-aware`) |
 | `--work-aware=priced` | count requests | expected milliseconds from two ledgers and two live estimators (below) |
 | `--idle-peer-guard` | a busy replica keeps a shared-prefix request | an idle replica takes it, unless the busy replica is still clearly cheaper (below) |
 | `--slot-cap` | forward past a worker's `slots_total` | never place more generation requests on a worker than its `slots_total`; the rest wait in the admission queue |
 
-`--no-work-aware`, `--no-idle-peer-guard` and `--no-slot-cap` state the defaults explicitly.
+`--no-work-aware`, `--no-idle-peer-guard` and `--no-slot-cap` turn one policy of the default preset off.
+
+### One switch: `--preset optimal` (the default)
+
+`--preset optimal` turns on the three policies above together: `--work-aware=priced --idle-peer-guard --slot-cap`.
+It also uses the KV credit that the workers publish (`--kv-bytes-per-token worker`), but only while **every**
+healthy worker publishes `kv_bytes_per_token` and `kv_bytes_free`. If any worker publishes neither, the router
+reserves no KV. This differs from an explicit `worker`, which never chooses a worker whose free KV is unknown.
+`--preset incumbent` restores the earlier placement: count requests, no guard, no slot cap, no KV reservation.
+
+An explicit switch of the same policy overrides the preset, wherever it appears on the command line.
+`--preset optimal --no-slot-cap` gives the preset without the cap.
+`--preset optimal --kv-bytes-per-token 0` gives the preset without KV reservation, and
+`--kv-bytes-per-token worker` restores the stricter explicit meaning. The preset is the default since a two-node
+device receipt qualified it; `--preset incumbent` is its off switch. `GET /router/status` and `--print-effective-config`
+report `policy_preset` and `kv_reservation` (`off`, `config`, `worker` or `worker-if-every-worker-publishes`). At
+startup the router prints the resolved policy as one `strix-router policy {...}` line.
+
+```sh
+strix-router --listen 0.0.0.0:8090 --preset optimal \
+    --replica http://NODE_A:8080 --replica http://NODE_B:8080
+strix-router --replica http://NODE_A:8080 --replica http://NODE_B:8080 --preset optimal --print-effective-config
+```
 
 ### Idle-peer guard (`--idle-peer-guard`)
 
@@ -155,13 +179,54 @@ taking a freed slot directly. The queue serves the shortest prompt first, and ev
 queue timeout, whatever the prompt lengths: a request can be overtaken only by requests that arrive in the first
 half of its timeout, so a very long prompt is not starved by a steady stream of short ones.
 
+## Launching from `strix serve --pair` and `strix-serve --pair`
+
+Both launchers start this binary with `--pair`, the model description, `--listen` (from `--host`/`--bind` and
+`--port`) and the two `--replica` endpoints. Every other router option comes from the router's own option
+table (`include/strix/serve/router_options.hpp`), so a pair launch reaches the same switches as a direct
+invocation. Pass router options before `--` (with `strix serve`) or after `--` (with either launcher).
+Options the launcher sets (`--listen`, `--replica`, `--pair`, `--description`, `--profile`,
+`--print-effective-config`) are refused there, and so are engine options. Give engine options to the workers.
+`--placement replica` selects the declared replica form of a model that does not default to it. A router option
+without `--pair` is refused by name.
+
+```sh
+# recommended two-node launch (one worker per node, started with the same pack, tier and options)
+strix serve qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --port 9000 \
+    --preset optimal
+strix-serve --model qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --port 9000 \
+    -- --preset optimal
+# inspect the command and the resolved policy without starting anything
+strix serve qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --preset optimal --dry-run
+strix serve qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --preset optimal \
+    --print-effective-config
+```
+
+## HTTP and CLI parity
+
+The router changes only where and when a request is forwarded. A worker behind it computes exactly what it
+computes when addressed directly. Generation features are therefore configured on each worker, and the worker
+resolves them with the same resolver as the single-request CLI of its family.
+
+| Feature | CLI (`strix run`, engine CLI) | HTTP worker (`strix serve`, `strix-serve`, model server) | Through `strix-router` |
+| --- | --- | --- | --- |
+| `--profile exact\|fast\|turbo` | shared `strix::profile` resolver | same resolver; `strix-serve` and `strix serve` forward the tier | router admission tier with `--description`; workers keep their own |
+| Bit-changing levers (environment and lever registry) | `strix::levers` / `envcfg` | same reader in the server process; serve/CLI parity gate `strix-serve-cli-parity-tests` | unchanged (bytes are passed through) |
+| `--kv` precision | forwarded to the engine | forwarded to the engine | unchanged; with `--preset optimal` the router reserves the published KV credit |
+| Drafters (MTP, DFlash, lookup) | on by default where the drafter is bound | same default on HTTP; per-family parity rows in the gate | unchanged |
+| `--pair-mode` | `strix run\|serve` resolver | `strix-serve` resolver (same function) | start workers with it; the router refuses it |
+| Pair exchange switches (`STRIX_*_XPORT_FMT`, run-ahead) | rank defaults resolver | the same resolver in the serve main | unchanged |
+| `--loop` / `--loop-exit` | shared loop resolver | shared resolver; forwarded on every native handoff | refused (a worker option) |
+| Prefix cache, sessions, sampling seed and temperature | not applicable or per request | per request on the worker | sessions and prefixes keep their worker (affinity) |
+| Router policies | not applicable | not applicable | `--preset optimal` or individual switches; `strix serve --pair` forwards them |
+
 ## Check
 
 - `GET /health`: 200 while at least one replica is healthy.
 - `GET /router/status`: per replica health, capacity, requests in flight, both ledgers and both estimators, and how
   requests were placed (`by_session`, `by_prefix`, `by_load`, `by_fanout` for session deletes); the active policy
-  (`work_policy`, `idle_peer_guard`,
-  `slot_cap`, `cohort_dilation`) and the queue counters (`queued`, `queued_total`, `queue_timeouts`,
+  (`policy_preset`, `work_policy`, `idle_peer_guard`,
+  `slot_cap`, `kv_reservation`, `cohort_dilation`) and the queue counters (`queued`, `queued_total`, `queue_timeouts`,
   `queue_rejected`, `unplaced`, `unmeasured_generations`).
 - Every forwarded response carries `X-Strix-Replica: <index>`; the answer to a session delete also carries
   `X-Strix-Fanout: <replicas that answered>`.
@@ -171,12 +236,16 @@ half of its timeout, so a very long prompt is not starved by a steady stream of 
 `--poll-ms` (status poll period, default 250), `--connect-timeout-ms` (2000), `--idle-timeout-s` (0 = none),
 `--block-bytes` (1024), `--affinity-entries` (4096), `--max-connections` (256), `--status-target` (`/api/status`),
 `--description` (none: no admission check), `--profile` (the model's `presets.default`),
-`--kv-bytes-per-token` (0 = no KV reservation; `worker` = the workers' published value), and the policy switches of the section above.
+`--kv-bytes-per-token` (0 = no KV reservation; `worker` = the workers' published value), `--preset`
+(`optimal`), and the policy switches of the section above. Value options also accept `--name=value`.
+`--print-effective-config` prints the resolved policy as `router` (with `--description`, beside the replica
+admission) and starts nothing.
 
 ## Roll back
 
 Stop `strix-router` and point clients at one node's server again. Nothing on the nodes was changed. To return to
-the default placement without stopping clients for long, restart the router without the opt-in switches.
+the earlier placement without stopping clients for long, restart the router with `--preset incumbent` (or with the
+`--no-*` switch of one policy).
 
 ## Limits
 

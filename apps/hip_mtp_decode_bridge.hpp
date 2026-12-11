@@ -27,6 +27,7 @@
 #include "strix/batch_service_handoff.hpp"
 #include "strix/batch_nested_prefill.hpp"
 #include "mtp_prompt_phase.hpp"
+#include "strix/spec/verify/block_proposer.hpp"
 #include "strix/execution_telemetry.hpp"
 #include "strix/known_prefill_limits.hpp"
 #include "strix/levers.hpp"
@@ -54,6 +55,8 @@
 #include "strix/spec/mtp/mtp_forward_golden_file.hpp"
 #include "strix/spec/mtp/hip_mtp_forward_replay.hpp"
 #include "strix/spec/mtp/hip_mtp_greedy_runtime.hpp"
+#include "strix/spec/mtp/hip_mtp_paged_lookup.hpp"
+#include <iostream>
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/serve/prompt_join.hpp"
 #include "strix/spec/mtp/mtp_batch_window_controller.hpp"
@@ -155,6 +158,9 @@ struct MtpServeResult {
     serve::VerifyWallByRows verify_wall;
     std::uint64_t ngram_rows = 0, ngram_accepted = 0;
     std::optional<lookup::HistoryCopyStats> history_copy;
+    // Receipts of the opt-in draft sources (empty: not bound). The paged lookup counts are the shared owner's,
+    // cumulative over its requests; the burst depth counts are this request's.
+    std::string paged_lookup, burst_depth;
     // Context-source diagnostics (batched, opt-in sources): shadow proposals made / scored / leading rows right
     // (n-gram or context drafter), and the frame drafter's cycles inside a frame / its shadow proposals.
     std::uint64_t source_shadow = 0, source_scored = 0, source_right = 0, frame_cycles = 0, frame_shadow = 0;
@@ -226,6 +232,99 @@ inline void bind_mtp_history_copy(const Options& o, HipMtpGreedyRuntime& greedy,
     std::span<const std::uint32_t> prompt, bool selection_admitted) {
     if (selection_admitted && mtp_history_copy_admission(o)==lookup::HistoryCopyAdmission::gpu)
         (void)greedy.enable_history_copy(prompt);
+}
+
+// The opt-in draft sources of a greedy MTP decode route, resolved once per route (the CLI request, the single HTTP
+// runner, the batch runner's cohort) and bound to each request the same way. Every one drafts only: the target
+// verifies each row, so the emitted ids equal the route without it. A source the run asked for and does not get is
+// one strix-decline/v1 record.
+struct MtpDraftSources {
+    std::shared_ptr<lookup::paged_engine::PagedLookupDraft> paged;  // null: not admitted
+    std::optional<spec::dflash::BurstDepthPolicy> burst;            // nullopt: not admitted
+    spec::dflash::BlockDrafterRoute block=spec::dflash::BlockDrafterRoute::off;
+};
+// `slots`: requests the route decodes at once (1: the CLI and the single HTTP runner).
+inline MtpDraftSources resolve_mtp_draft_sources(const Options& o,const ModelContract& model,std::uint32_t slots) {
+    MtpDraftSources out;
+    const std::string regime=profile::decline_regime("decode",o.context_tokens,slots);
+    if(o.mtp.paged_lookup==lookup::PagedLookupMode::on) {
+        const auto admission=mtp_paged_lookup_admission(o);
+        if(admission!=lookup::paged_engine::Admission::on) {
+            profile::record_decline({paged_levers::kLookupEnv,"1","0",profile::DeclineOrigin::resolver,regime,
+                std::string("paged trigram lookup declined (")+lookup::paged_engine::admission_name(admission)+
+                "): it binds greedy verify-window routes in FAST and TURBO"},std::cerr);
+        } else {
+            lookup::paged_engine::PagedLookupDraft::Options options;
+            options.config.slots=std::clamp<std::uint32_t>(slots,1U,lookup::paged::kMaxLanes);
+            options.config.slot_capacity_tokens=static_cast<std::uint32_t>(
+                std::clamp<std::uint64_t>(o.context_tokens,1U,lookup::paged::kMaxHistory));
+            options.config.verify_rows=o.mtp.window_rows;
+            options.vocab=static_cast<std::uint32_t>(model.vocab_size);
+            options.check_oracle=o.mtp.paged_lookup_oracle;
+            out.paged=make_hip_paged_lookup_draft(options);
+            std::fprintf(stderr,"strix-paged-lookup/v1 identity=%.*s slots=%u slot_tokens=%u verify_rows=%u device=%s "
+                "bytes=%llu oracle=%u\n",static_cast<int>(out.paged->identity().size()),out.paged->identity().data(),
+                options.config.slots,options.config.slot_capacity_tokens,options.config.verify_rows,
+                out.paged->device_live()?"live":"host",
+                static_cast<unsigned long long>(out.paged->adapter().sizing().total_bytes),options.check_oracle?1U:0U);
+        }
+    }
+    if(o.mtp.burst_depth) {
+        auto policy=qwen::drafter::burst_depth_policy(model.name);
+        const auto admission=mtp_burst_depth_admission(o,policy.has_value());
+        if(admission!=spec::dflash::BurstDepthAdmission::on) {
+            profile::record_decline({"STRIX_MTP_BURST_DEPTH","1","0",profile::DeclineOrigin::resolver,regime,
+                std::string("burst depth declined (")+spec::dflash::burst_depth_admission_name(admission)+
+                "): it binds greedy verify-window routes in FAST and TURBO of a model that declares "
+                "[drafter.policy.burst]"},std::cerr);
+        } else {
+            std::fprintf(stderr,"strix-burst-depth/v1 identity=%.*s model=%.*s max_block=%u window_rows=%u promote=%u "
+                "hold=%u b4_recover=%u\n",static_cast<int>(spec::dflash::burst_depth_identity.size()),
+                spec::dflash::burst_depth_identity.data(),static_cast<int>(model.name.size()),model.name.data(),
+                policy->max_block,o.mtp.window_rows,policy->burst.b8_to_b16_promote,policy->burst.b16_hold_min,
+                policy->burst.b4_recover_min);
+            out.burst=std::move(policy);
+        }
+    }
+    if(!o.mtp.block_drafter.empty()) {
+        using spec::dflash::BlockDrafterRoute;
+        const auto decline=[&](BlockDrafterRoute route,std::string reason) {
+            out.block=route;
+            profile::record_decline({"STRIX_BLOCK_DRAFTER_FILE",o.mtp.block_drafter,"mtp",profile::DeclineOrigin::backend,regime,
+                std::string(spec::dflash::block_drafter_route_name(route))+": "+std::move(reason)},std::cerr);
+        };
+        const auto contract=qwen::drafter::block_drafter_contract(model.name);
+        if(!paged_levers::lookup_tier_admitted(o.product_profile.profile,o.baseline) || !mtp_draft_source_window(o)) {
+            // The file is not opened: an EXACT or baseline run and a route without the verify window keep their bits.
+            decline(BlockDrafterRoute::off,"a block drafter binds greedy verify-window routes in FAST and TURBO");
+        } else if(!contract) {
+            decline(BlockDrafterRoute::no_contract,"model "+std::string(model.name)+
+                " declares no [drafter.policy.block_contract]");
+        } else {
+            const auto file=spec::dflash::inspect_block_drafter_gguf(o.mtp.block_drafter,*contract);
+            if(!file.admission.admitted()) {
+                out.block=BlockDrafterRoute::refused;
+                throw std::invalid_argument("block drafter "+o.mtp.block_drafter+" refused by the "+
+                    std::string(model.name)+" contract: "+file.admission.reason());
+            }
+            std::fprintf(stderr,"strix-block-drafter/v1 file=admitted %s\n",
+                spec::dflash::describe(*contract,file.admission).c_str());
+            decline(BlockDrafterRoute::route_unbound,"the checkpoint is admitted; the HIP decode route has no resident "
+                "block drafter binding, so the MTP drafter runs");
+        }
+    }
+    return out;
+}
+// Per request, after the incumbent sources (the same selection rule as the history copy).
+inline void bind_mtp_draft_sources(const MtpDraftSources& sources,HipMtpGreedyRuntime& greedy,
+    std::span<const std::uint32_t> prompt,bool selection_admitted) {
+    if(!selection_admitted) return;
+    if(sources.paged) (void)greedy.enable_paged_lookup(sources.paged,prompt);
+    if(sources.burst) (void)greedy.enable_burst_depth(*sources.burst);
+}
+inline void note_mtp_draft_sources(const HipMtpGreedyRuntime& greedy,MtpServeResult& result) {
+    if(const auto* owner=greedy.paged_lookup()) result.paged_lookup=owner->receipt();
+    if(const auto* burst=greedy.burst_depth()) result.burst_depth=burst->receipt();
 }
 
 inline std::string batch_service_receipt(const BatchServiceStats& s) {
@@ -302,10 +401,27 @@ struct MtpDecodeTargetParents final {
         std::shared_ptr<HipKnownPrefixWindow> group_owner;
         // STRIX_PROMPT_WINDOW=1: the request's window verifier, which runs the serial suffix as known-row windows.
         HipMtpWindowVerifier* window = nullptr;
+        // Optional further taps of the block rows (a block drafter's post-mix taps, block_draft below): the serial
+        // step indices it reads (the block observer also runs on them) and the reader of a block's rows at such a
+        // step. Unset: the block observer reads the MTP tap step only.
+        std::function<bool(std::size_t)> tap_steps;
+        std::function<void(std::size_t,const std::function<ExecutionDispatchContext(std::uint32_t)>&,std::uint32_t)> tap_rows;
         // Pair MTP handoff: the link the pair startup boundary admitted (owned by the caller; the handoff takes it for
         // its final bilateral vote and the pipe). Null or empty: the boundary agreed a solo route.
         std::unique_ptr<qwen_pp::PairTransport>* pair_link = nullptr;
     } tiled;
+    // A block drafter bound as the external proposal source of this state's greedy cycles
+    // (HipMtpGreedyRuntime::set_block_proposer; apps/qwen_dflash_binding.hpp, --dflash): the proposer and the taps
+    // of every target row of this state (serial rows of the target producer, the verify windows' rows; the tiled
+    // prompt's block rows through tiled.tap_rows). Unset: no proposer and no tap. Greedy unconstrained cycles only.
+    struct BlockDraft {
+        std::shared_ptr<spec::BlockProposer> proposer;
+        // The proposer adapts its width (block-width-adapt-v1). The window owner's width choice for these cycles
+        // follows it (HipMtpWindowVerifier::set_external_width_adapt), so --baseline restores both halves.
+        bool width_adapt = false;
+        HipMtpTargetStepObserver serial;
+        std::function<void(HipMtpWindowVerifier&)> windows;
+    } block_draft;
     // Set: serve requests after the calibration replay instead of the command-line request.
     MtpDecodeServe serve;
     // Set: batched decoding after the calibration replay. This request's state is slot 0; batch_slots are
@@ -772,6 +888,7 @@ public:
     // The step observer of a block: copies every row's wide hidden state (the MTP target tap) out of the arena.
     [[nodiscard]] HipKnownPrefixWindow::PrefillStepObserver block_observer(std::uint32_t rows) {
         return [this,rows](std::size_t step,const std::function<ExecutionDispatchContext(std::uint32_t)>& row) {
+            if(tiled_.tap_rows && tiled_.tap_steps && tiled_.tap_steps(step)) tiled_.tap_rows(step,row,rows);
             if(step!=tap_) return;
             const auto stream=hip_execution_stream();
             const struct TapTimer {double& total;std::chrono::steady_clock::time_point t0=std::chrono::steady_clock::now();
@@ -1198,7 +1315,8 @@ private:
         auto& owner=*block.owner;
         before_writer(owner.producer_stream());
         // The tap observer reads the tap step only (STRIX_QPF2K_HC prefill folds stay on for the other steps).
-        owner.set_prefill_step_observer(block_observer(block.rows),[tap=tap_](std::size_t step){return step==tap;});
+        owner.set_prefill_step_observer(block_observer(block.rows),[tap=tap_,extra=tiled_.tap_steps](std::size_t step){
+            return step==tap || (extra && extra(step));});
         const auto t0=std::chrono::steady_clock::now();
         try {
             std::vector<float> logits;
@@ -2151,6 +2269,7 @@ private:
         s.parents->tiled.reset_state();
         *s.session = s.parents->tiled.fresh;
         if (s.window) s.window->begin_session();
+        if (s.parents->block_draft.proposer) s.parents->block_draft.proposer->begin_sequence();
         s.target->replace_token_sampler({});
         // Predictor priming and cache checkpoints use the configured draft identity for every prompt.
         enable_draft_(*s.runtime, s.request.prompt, s.request.sampler);
@@ -2702,6 +2821,7 @@ private:
         if(s.parents->resources.qsa_committed_pool) s.parents->resources.qsa_committed_pool->begin_epoch();
         s.parents->tiled.reset_state();*s.session=s.parents->tiled.fresh;
         if(s.window) s.window->begin_session();
+        if(s.parents->block_draft.proposer) s.parents->block_draft.proposer->begin_sequence();
         s.runtime=std::make_shared<HipMtpRuntime>(s.native);
         s.prefilling=false;s.active=false;s.result.finish="cancelled";
         end_prefix_entries(s);
@@ -3143,6 +3263,11 @@ private:
             s.greedy = std::make_unique<HipMtpGreedyRuntime>(s.runtime, qualified_, activated_, s.target, *s.session,
                 s.parents->resources, *s.dispatcher, s.parents);
             if (s.window) s.greedy->use_window_verifier(s.window);
+            // Slot 0 carries the state the block drafter taps (parents.block_draft); the other slots draft by themselves.
+            if (s.window && !s.request.constraint && s.parents->block_draft.proposer) {
+                s.window->set_external_width_adapt(s.parents->block_draft.width_adapt);
+                s.greedy->set_block_proposer(s.parents->block_draft.proposer);
+            }
             if (m.draft_chain) {
                 s.greedy->set_draft_min_probability(mtp_draft_min_probability(m));
                 if (!s.request.constraint) s.greedy->set_draft_confidence_depth(m.confidence_depth);
@@ -3153,6 +3278,8 @@ private:
             if (s.wide_ok) enable_wide(*s.greedy, s.request.prompt);
             else if (!s.request.constraint && enable_context) enable_context(*s.greedy, s.request.prompt, s.request.sampler, s.request.ngram_draft);
             bind_mtp_history_copy(options_, *s.greedy, s.request.prompt,
+                !s.request.constraint && !s.request.sampler && s.request.ngram_draft.value_or(true));
+            bind_mtp_draft_sources(draft_sources(), *s.greedy, s.request.prompt,
                 !s.request.constraint && !s.request.sampler && s.request.ngram_draft.value_or(true));
             if (s.request.draft_depth_max) s.greedy->set_draft_depth_max(s.request.draft_depth_max);
             if (!s.request.constraint && (s.request.tool_draft.value_or(s.request.sampler
@@ -3196,6 +3323,7 @@ private:
         s.result.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s.decode_start).count();
         if (s.greedy) {
             if (const auto* stats = s.greedy->history_copy_stats()) s.result.history_copy = *stats;
+            note_mtp_draft_sources(*s.greedy, s.result);
             if (const auto* ng = s.greedy->ngram_stats()) {
                 s.result.ngram_rows = ng->extension_rows; s.result.ngram_accepted = ng->accepted_rows;
                 s.result.source_shadow = ng->cycles; s.result.source_scored = ng->scored_cycles; s.result.source_right = ng->shadow_right_rows;
@@ -3319,6 +3447,13 @@ private:
 
     const Options& options_;
     const ModelContract& model_;
+    // Resolved at the first admitted request, on the decode thread (the lookup owner allocates device images).
+    std::optional<MtpDraftSources> draft_sources_;
+    [[nodiscard]] const MtpDraftSources& draft_sources() {
+        if(!draft_sources_) draft_sources_=resolve_mtp_draft_sources(options_,model_,
+            static_cast<std::uint32_t>(std::max<std::size_t>(slots_.size(),options_.http_batch)));
+        return *draft_sources_;
+    }
     const CompiledSerialExecution& compiled_;
     const QualifiedMtpDraftPlan& qualified_;
     const ActivatedMtpDraftPlan& activated_;
@@ -3438,6 +3573,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             try {PrefixAsyncCapture::shutdown();} catch(...) {std::terminate();}
         }
     } capture_shutdown;
+    // The opt-in draft sources of this route (resolved at the first request that can bind them).
+    std::optional<MtpDraftSources> draft_sources;
     if(options.cache_activation->automatic_path)
         options.cache_activation->certification_transition=[](bool enabled) { set_prefix_batch_certification_enabled(enabled); };
     set_prefix_batch_certification_enabled(prefix_batch_cert_execution_mode(options) && !options.baseline);
@@ -3586,6 +3723,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
     if(deferred_status)d1={r.session_state_layout,&generations};
     auto target=HipMtpTargetHidden::create(model,compiled,actual.memory,actual.model,actual.allocator,
         retained_rows,m.target_capture_bytes,d1);
+    if(parents->block_draft.serial) target->set_step_observer(parents->block_draft.serial);
     if(serial_split)target->set_prompt_execution(*parents->prompt.compiled);
     // Sampled decoding: the final prompt row and every generated row select by the sampler;
     // earlier prompt rows keep first-max selection (their predictions are never emitted).
@@ -3600,6 +3738,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
     if(m.window_rows && !dump && (!options.session_mtp_fixed || options.http_serve)) {
         if(!make_window)throw std::invalid_argument("MTP requested target window has no actual prepared native factory");
         window=make_window(target);
+        if(window && parents->block_draft.windows) parents->block_draft.windows(*window);
         if(!window || window->target_owner()!=target || window->logical_rows()!=m.window_rows)
             throw std::invalid_argument("MTP target window factory returned incompatible actual owner");
     }
@@ -3921,6 +4060,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         parents->tiled.reset_state();
                         session=parents->tiled.fresh;
                         if(window)window->begin_session();
+                        if(parents->block_draft.proposer)parents->block_draft.proposer->begin_sequence();
                         target->replace_token_sampler({});
                         // Keep predictor priming/checkpoints identical under the shared cache identity.
                         if(parents->tiled.cache) parents->tiled.cache->set_retention(
@@ -3969,6 +4109,10 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(q.constraint && !route.mtp && window && window->pending_window())window->flush_pending_window();
                         if(q.constraint)q.constraint->set_execution(route.mtp?"mtp-host":"serial-host",route.fallback?route.fallback:"");
                         if((!q.constraint || route.mtp) && window)greedy.use_window_verifier(window);
+                        if(!q.constraint && window && parents->block_draft.proposer) {
+                            window->set_external_width_adapt(parents->block_draft.width_adapt);
+                            greedy.set_block_proposer(parents->block_draft.proposer);
+                        }
                         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
                         if(!q.constraint)greedy.set_draft_confidence_depth(m.confidence_depth);
                         // n-gram extension per request (D-055): the request's "ngram_draft" (true = on where admissible,
@@ -3982,6 +4126,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                                 greedy.enable_frame_draft(q.prompt,*q.frame_draft);
                         }
                         bind_mtp_history_copy(options,greedy,q.prompt,
+                            !q.constraint && !q.sampler && q.ngram_draft.value_or(true));
+                        if(!draft_sources) draft_sources=resolve_mtp_draft_sources(options,model,1U);
+                        bind_mtp_draft_sources(*draft_sources,greedy,q.prompt,
                             !q.constraint && !q.sampler && q.ngram_draft.value_or(true));
                         const auto is_stop=[&](std::uint32_t t){return std::find(q.stop_tokens.begin(),q.stop_tokens.end(),t)!=q.stop_tokens.end();};
                         const std::array<std::uint32_t,1> first{pending.predicted_token()};
@@ -4031,6 +4178,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                             if(is_stop(result.emitted_tokens.back()))out.finish="stop";
                         }
                         if(const auto* stats=greedy.history_copy_stats()) out.history_copy=*stats;
+                        note_mtp_draft_sources(greedy,out);
                         if(const auto* ng=greedy.ngram_stats()){out.ngram_rows=ng->extension_rows;out.ngram_accepted=ng->accepted_rows;}
                         if(const auto* cd=greedy.context_stats()){out.ngram_rows=cd->extension_rows;out.ngram_accepted=cd->accepted_rows;}
                         static const bool final_digest=strix::envcfg::flag("STRIX_FINAL_STATE_DIGEST", false);
@@ -4676,6 +4824,10 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             },parents->retire_prompt,allocate_window);
         HipMtpGreedyRuntime greedy(runtime,qualified,activated,target,session,r,dispatcher,parents);
         if(window && !qualify)greedy.use_window_verifier(window);
+        if(window && !qualify && parents->block_draft.proposer) {
+            window->set_external_width_adapt(parents->block_draft.width_adapt);
+            greedy.set_block_proposer(parents->block_draft.proposer);
+        }
         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
         greedy.set_draft_confidence_depth(m.confidence_depth);
         greedy.set_depth_grouping(!sampler && m.decode_policy.group_by_depth);
@@ -4687,6 +4839,10 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             if(const auto frame=mtp_tool_frame_config(*tokenizer)) greedy.enable_frame_draft(options.tokens,*frame);
         }
         if(!qualify) bind_mtp_history_copy(options,greedy,options.tokens,true);
+        if(!qualify) {
+            if(!draft_sources) draft_sources=resolve_mtp_draft_sources(options,model,1U);
+            bind_mtp_draft_sources(*draft_sources,greedy,options.tokens,!sampler);
+        }
         if(qualify){
             settle_deferred_mtp_priming(*runtime,qualified,activated,deferred_priming);
             MtpDecodeQualificationContext context{options,parents,native,target,std::move(window),session,dispatcher,generations,greedy,*runtime,std::move(pending)};
@@ -4899,6 +5055,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                 m.draft_head_iu4==HipMtpDraftHeadIu4::split?"split":"off")<<"\",\n"
             <<(m.history_copy==lookup::HistoryCopyMode::off ? std::string{} :
                 "  \"mtp_history_copy\":"+mtp_history_copy_receipt(greedy.history_copy_stats())+",\n")
+            <<(greedy.paged_lookup() ? "  \"mtp_paged_lookup\":"+greedy.paged_lookup()->receipt()+",\n" : std::string{})
+            <<(greedy.burst_depth() ? "  \"mtp_burst_depth\":"+greedy.burst_depth()->receipt()+",\n" : std::string{})
             <<"  \"mtp_ngram_draft\":"<<[&]{
                 if(const auto* c=greedy.context_stats())
                     return "{\"mode\":\""+std::string(m.ngram_lookup_first?"first":m.ngram_wide_only?"wide":m.ngram_copy_edit?"copy":"ctx")+"\",\"proposal_cycles\":"+std::to_string(c->cycles)+

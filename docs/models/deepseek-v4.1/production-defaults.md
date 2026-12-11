@@ -56,7 +56,7 @@ full-workload gate; confirmed in a combined measurement.
 | setting | default | qualification effect |
 |---|---|---|
 | `STRIX_DIST_CRC_PARALLEL`, `STRIX_DIST_HOST_CRC_OVERLAP` | on | hp: R6 -1.37 %, N8 -1.77 %, TTFT 2K/8K/32K -1.15/-1.24/-0.89 % |
-| `STRIX_DIST_HOST_CHUNK_BYTES` | 1048576 (`=0`: one piece) | part of hp |
+| `STRIX_DIST_HOST_CHUNK_BYTES` | 4194304, the shared transport default (`=1048576`: the size hp was measured with; `=0`: one piece) | part of hp |
 | `STRIX_DS41_ENGRAM_PAYLOAD_CACHE` | on (`_MIB` caps the budget) | TTFT -0.66/-1.17/-1.63 %, decode equal |
 | `STRIX_DS41_ENGRAM_F16_PF` | on for prefill Engram pieces of 32..8192 rows except 49..64 (full aligned F16 view; `=0` off, read per call) | 48 x 64 tile with next-slab register prefetch, bit-identical to enqueue_f16_rows for finite F16 weights; isolated projection 0.86x at 512-4096 rows (1024: 88.1 -> 75.8 ms), 0.87x at 8192, 0.87x / 0.94x at 128 / 256, 0.54x at 32; with the exact fused multiply-add on, every piece uses 48 x 64 (1056 / 2048 rows up to -3.8 % vs 48 x 32); separate-only pieces <= 2048 rows use a 48 x 32 512-thread tile (1056 / 2048 rows 0.998x / 0.992x of 48 x 64; `STRIX_DS41_ENGRAM_PF_TILE=48` / `=48x32` force a tile) |
 | `STRIX_DS41_ENGRAM_PF_FMA` | on for prefill Engram pieces on the 48 x 64 tile (every admitted row count; not under graph capture, on the per-thread default stream, or with `STRIX_DS41_ENGRAM_PF_TILE=24` / `=48x32`; `=0` off, read per call) | exact fused multiply-add for finite F16 weights x BF16 inputs that are zero or 2^-100 <= |x| < 2^101 (a per-call scan routes any other input to the separate form; bit-identical); isolated 8192-row projection 642.9 -> 613.6 ms (-4.5 %) |
@@ -216,10 +216,16 @@ with the pair's normal completions endpoint.
 this switch. `--import-timeout-ms` bounds the wait from enqueue to the commit vote (default 300000). The producer's
 arithmetic identity is separate from the import protocol and requires its own qualification.
 
+With `--vision`, omitted `--prefill-rows` resolves to an explicit 512 rows and prints a startup notice.
+An explicit numeric value is preserved; explicit `--prefill-rows auto` with vision is still refused.
+
 ## Product profiles
 
 Use the same `--profile exact|fast|turbo` on both ranks. `exact` (also `default`)
-keeps the production arithmetic above. FAST (the implicit model preset) selects the D1
+keeps the production arithmetic above. `strix-deepseek41-serve` with no `--profile`
+resolves FAST and says so at startup; `--profile exact`, `--baseline` or `STRIX_DS41_BASELINE=1`
+keeps the exact tier, and the rank, batch and prefill tools stay exact without a word.
+FAST (the implicit model preset) selects the D1
 prefill composition, per request, for prompts of 4,096-8,192 and 8,193-32,768 tokens on
 the gfx1151 pair with one lane, and, on top of an admitted D1 request of 8,128-8,192
 tokens, the bounded decoder replay R=512. Held-out gate v2 passed for D1 in the 8K and
@@ -230,13 +236,16 @@ prefill CLI and the HTTP server enter the same admission: the server sends a fre
 text prompt run as one piece to it whatever its slot count. Pieces cut for prefix-cache
 snapshots, continuations, image rows, group passes and a server with a disk tier
 (prefix cache or session directory) keep the previous route. For a fresh text prompt
-already planned as one piece, the native server can defer optional agent checkpoints
-with `STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS=1` on both ranks. It defers capture
-only when both ranks admit the whole-prompt profile and the prompt has neither an
-observed shared prefix nor a declared stable prefix of at least one cache block.
-Explicit capture settings keep their checkpoints. Deferral skips that prompt's
-cache writes, trading cache population for first-request latency. It is off by
-default pending served qualification.
+already planned as one piece, the native server defers optional agent checkpoints by
+default. It defers capture only when both ranks admit the whole-prompt profile and the
+prompt has neither an observed shared prefix nor a declared stable prefix of at least one
+cache block. Explicit capture settings keep their checkpoints. Deferral skips that prompt's
+cache writes, trading cache population for first-request latency.
+`STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS=0` on both ranks (or `STRIX_DS41_BASELINE=1`)
+keeps the checkpoints; served qualification of the default is pending.
+The bitwise schedules `STRIX_DS41_ATTN_A8` (attention A8 hand-off in decode) and
+`STRIX_DS41_PREFILL_JOINT_LAYER` (joint routed-MoE pass of layers with at most 1,024 rows) are
+on by default with `=0` and the baseline as off switches; their pair identity run is pending.
 TURBO inherits admitted FAST. IU4 has no TURBO cell (measured slower). Explicit arithmetic switches still opt
 into experiments. Startup inspection reports D1 and R=512 pending because the prompt is
 unknown.

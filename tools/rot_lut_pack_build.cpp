@@ -2,14 +2,28 @@
 // entries (strix/weight/rot_lut_pack.hpp), coded straight from the source values by
 // strix/weight/host_rot_lut_calib.hpp through strix/weight/rot_lut_pack_build.hpp.
 //
+//   strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6                      (one command, any family)
+//       [--family generic|hy4|inkling2-mini|ernie|qwen] [--out PACK] [--print-plan FILE]
+//       [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]
 //   strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK
 //       [--moments FILE]... [--heldout MANIFEST]... [--damp 0.005] [--sweeps 3] [--no-feedback] [--no-refit]
 //       [--no-factor-cache] [--threads N] [--report TSV]
 //   strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]
 //
+// --auto MIX writes the plan itself (strix/weight/rot_lut_auto_plan.hpp): MIX 4+6 codes the routed expert banks 4-bit
+// and the dense projections and the vocabulary head 6-bit, 6 or 4 code every matrix at that width. --family names the
+// tensor naming map (the family's own, so the pack names what that family's binding admits; generic: the common GGUF
+// and safetensors layer names). Without --out the pack is written as <checkpoint stem>.rotlut-pack beside the
+// checkpoint, where an engine's sibling discovery finds it (strix/weight/rot_lut_family.hpp). --print-plan writes
+// the generated plan (the --plan form) so it can be edited and passed back. A matrix the coder cannot take is listed
+// as skipped with its reason. --dflash also codes the block drafter's checkpoint (fc.weight and every layer whose
+// seven linears can be coded, 4-bit unless --dflash-bits 6) into its own pack beside the drafter, for
+// --dflash-rot-lut. Progress goes to stderr; stdout carries the JSON lines only.
+// An auto plan is plain coding (no --moments): a starting point for the gate, not a qualified placement.
+//
 // CHECKPOINT: a safetensors or GGUF file, a checkpoint directory or its index (strix/weight/pack_source.hpp); a
 // matrix is any source that reader decodes (BF16, Q8_0, an expert of a bank as BANK#EXPERT, ...).
-// PLAN: one matrix per line, '#' starts a comment:
+// PLAN: one matrix per line; '#' in column 0 or after white space starts a comment (BANK#EXPERT keeps its '#'):
 //       TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]
 //   BITS 4 or 6; ROLE a single-token label of the site (dense, head, expert-gate, ...); INPUT the name of the
 //   matrix's input in one of the --moments files (strix-calib-moments/v4, full layout), "-" or absent for the plain
@@ -29,14 +43,21 @@
 // order inside a file (one file resident at a time), then the others in plan order. The pack bytes depend on the
 // checkpoint, the plan, the statistics and the recipe only.
 // Prints one JSON line per matrix and a final one for the pack (identity, tag, content identity, first gate).
+// Every build ends by re-opening the published file against the checkpoint SHA-256 and verifying the whole-file digest
+// and every payload digest (the "verified" stderr line); the pack line states the checkpoint and content identities.
 // --inspect prints the pack line of an existing pack; with --weights the pack must be bound to that checkpoint.
 #include "strix/weight/calib_moments.hpp"
 #include "strix/weight/calib_provenance.hpp"
+#include "hy4/hy4_rot_lut.hpp"
+#include "inkling2/inkling2_mini_multipliers.hpp"
+#include "strix/ernie/rot_lut.hpp"
+#include "strix/qwen_rot_lut.hpp"
 #include "strix/weight/pack_source.hpp"
+#include "strix/weight/rot_lut_auto_plan.hpp"
 #include "strix/weight/rot_lut_pack_build.hpp"
 
 #include <algorithm>
-#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -58,6 +79,7 @@ namespace {
 
 namespace wei = strix::weight;
 namespace rl = strix::weight::rot_lut;
+namespace ap = strix::weight::rot_lut::auto_plan;
 
 struct PlanLine {
     std::string tensor, role, input, cone;  // cone: the pooled input of a routed expert, or empty
@@ -71,10 +93,25 @@ struct Args {
     std::vector<std::string> moments, heldout;
     rl::build::Recipe recipe;
     bool factor_cache = true;
+    // One-command mode.
+    std::optional<ap::Mix> mix;
+    std::string family = "generic", print_plan, dflash, dflash_out;
+    unsigned dflash_bits = 4U;
+};
+
+// One pack to build: the checkpoint, where its plan comes from and where it goes.
+struct Job {
+    std::string weights, plan, out, report, family;
+    std::optional<ap::Mix> mix;  // set: the plan is generated
+    std::string print_plan;
+    bool drafter = false;        // the block drafter's whole-layer rule
+    bool statistics = true;      // --moments apply (the main pack only)
 };
 
 constexpr const char* kUsage =
-    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK [--moments FILE]... "
+    "usage: strix-rot-lut-pack-build --weights CHECKPOINT --auto 4+6|6|4 [--family generic|hy4|inkling2-mini|ernie|qwen] "
+    "[--out PACK] [--print-plan FILE] [--dflash DRAFTER_CHECKPOINT [--dflash-bits 4|6] [--dflash-out PACK]]\n"
+    "       strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK [--moments FILE]... "
     "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-factor-cache] [--threads N] "
     "[--report TSV]\n"
     "       strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]\n"
@@ -111,13 +148,37 @@ Args parse(int argc, char** argv) {
         else if (key == "--no-feedback") a.recipe.options.feedback = false;
         else if (key == "--no-refit") a.recipe.options.refit = false;
         else if (key == "--no-factor-cache") a.factor_cache = false;
+        else if (key == "--auto") {
+            const auto text = value();
+            a.mix = ap::parse_mix(text);
+            if (!a.mix) usage("--auto takes 4+6, 6 or 4, not " + text);
+        } else if (key == "--family") a.family = value();
+        else if (key == "--print-plan") a.print_plan = value();
+        else if (key == "--dflash") a.dflash = value();
+        else if (key == "--dflash-out") a.dflash_out = value();
+        else if (key == "--dflash-bits") {
+            const auto text = value();
+            if (text != "4" && text != "6") usage("--dflash-bits takes 4 or 6");
+            a.dflash_bits = text == "4" ? 4U : 6U;
+        }
         else usage("unknown argument " + key);
     }
     if (!a.inspect.empty()) {
-        if (!a.plan.empty() || !a.out.empty() || !a.moments.empty()) usage("--inspect takes only --weights");
+        if (!a.plan.empty() || !a.out.empty() || !a.moments.empty() || a.mix || !a.dflash.empty())
+            usage("--inspect takes only --weights");
         return a;
     }
-    if (a.weights.empty() || a.plan.empty() || a.out.empty()) usage("--weights, --plan and --out are required");
+    if (a.mix) {
+        if (a.weights.empty()) usage("--auto requires --weights");
+        if (!a.plan.empty()) usage("--auto writes the plan: give --plan or --auto, not both");
+        if (!a.moments.empty()) usage("--auto is plain coding: calibration statistics need a --plan with INPUT names");
+        if (a.out.empty()) a.out = ap::default_output(a.weights);
+        if (!a.dflash.empty() && a.dflash_out.empty()) a.dflash_out = ap::default_output(a.dflash);
+    } else {
+        if (a.family != "generic" || !a.print_plan.empty() || !a.dflash.empty() || !a.dflash_out.empty())
+            usage("--family, --print-plan and --dflash belong to --auto");
+        if (a.weights.empty() || a.plan.empty() || a.out.empty()) usage("--weights and --plan (or --auto) and --out are required");
+    }
     if (!a.moments.empty() && a.heldout.empty()) usage("--moments requires at least one --heldout gate manifest");
     return a;
 }
@@ -135,12 +196,12 @@ std::vector<PlanLine> read_plan(const std::string& path) {
     std::set<std::string> names;
     std::string text;
     for (std::size_t number_of_line = 1; std::getline(in, text); ++number_of_line) {
-        for (std::size_t pos = 0; (pos = text.find('#', pos)) != std::string::npos; ++pos) {
-            if (pos == 0 || std::isspace(static_cast<unsigned char>(text[pos - 1]))) {
-                text.resize(pos);
+        // A comment starts at a '#' in column 0 or after white space; BANK#EXPERT keeps its '#'.
+        for (auto hash = text.find('#'); hash != std::string::npos; hash = text.find('#', hash + 1U))
+            if (hash == 0U || text[hash - 1U] == ' ' || text[hash - 1U] == '	') {
+                text.resize(hash);
                 break;
             }
-        }
         std::istringstream fields(text);
         std::vector<std::string> f;
         for (std::string field; fields >> field;) f.push_back(field);
@@ -208,6 +269,64 @@ std::string json(std::string_view s) {
     return out;
 }
 
+// The tensor naming map of --family over an open checkpoint (the family's own classifier, never a copy of it).
+rl::family::Classifier classifier_of(const std::string& family, const wei::PackCheckpoint& checkpoint) {
+    using strix::profile::Name;
+    if (family == "generic") return [](std::string_view tensor) { return ap::generic_stage(tensor); };
+    if (family == "dflash") return [](std::string_view tensor) { return ap::dflash_stage(tensor); };
+    if (family == "hy4") return strix::hy4::rot_lut_request(Name::turbo, {}).classify;
+    if (family == "inkling2-mini") return strix::inkling2::mini_rot_lut_request(Name::turbo, {}, true).classify;
+    if (family == "ernie") return strix::ernie::rot_lut_request(Name::turbo, {}).classify;
+    if (family == "qwen")
+        return [&checkpoint](std::string_view tensor) -> std::optional<rl::family::Stage> {
+            const auto* raw = checkpoint.find(tensor);
+            if (!raw) return std::nullopt;
+            strix::ManifestTensor manifest;
+            manifest.name = std::string(tensor);
+            manifest.ggml_type = raw->wire_type;
+            const auto site = strix::qwen_rot_lut_site(manifest);
+            if (!site) return std::nullopt;
+            if (site->site == rl::Site::head) return rl::family::Stage::head;
+            return rl::routed(site->site) ? rl::family::Stage::moe : rl::family::Stage::dense;
+        };
+    usage("unknown --family " + family + " (generic, hy4, inkling2-mini, ernie, qwen)");
+}
+
+std::vector<PlanLine> generate_plan(const Job& job, const wei::PackCheckpoint& checkpoint) {
+    ap::Options options;
+    options.mix = *job.mix;
+    options.whole_dflash_layers = job.drafter;
+    const auto plan = ap::make(checkpoint, classifier_of(job.family, checkpoint), options);
+    std::fprintf(stderr, "plan: family %s, mix %s: %zu head, %zu dense, %zu routed-expert matrices, %llu weights, "
+                 "%.1f MiB of pack payload; %zu skipped\n", job.family.c_str(), std::string(ap::mix_name(options.mix)).c_str(),
+                 plan.by_stage[0], plan.by_stage[1], plan.by_stage[2], static_cast<unsigned long long>(plan.weights),
+                 static_cast<double>(plan.payload_bytes) / (1024.0 * 1024.0), plan.skipped.size());
+    for (const auto& skipped : plan.skipped)
+        std::fprintf(stderr, "plan: skipped %s: %s\n", skipped.tensor.c_str(), skipped.reason.c_str());
+    if (!job.print_plan.empty()) {
+        if (std::filesystem::exists(std::filesystem::symlink_status(job.print_plan)))
+            throw std::invalid_argument("plan file already exists: " + job.print_plan);
+        std::ofstream file(job.print_plan);
+        file << ap::text(plan, job.family + " " + std::string(ap::mix_name(options.mix)));
+        file.close();
+        if (!file) throw std::runtime_error("cannot write plan " + job.print_plan);
+        std::fprintf(stderr, "plan: written to %s\n", job.print_plan.c_str());
+    }
+    if (plan.empty())
+        throw std::runtime_error("the " + job.family + " naming map finds no matrix to code in " + job.weights +
+                                 " (try another --family, or write a --plan)");
+    std::vector<PlanLine> out;
+    out.reserve(plan.lines.size());
+    for (const auto& line : plan.lines) {
+        PlanLine planned;
+        planned.tensor = line.tensor;
+        planned.role = line.role;
+        planned.bits = line.bits;
+        out.push_back(std::move(planned));
+    }
+    return out;
+}
+
 int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
     wei::LowbitPack pack;
     const auto opened = checkpoint ? wei::LowbitPack::open_host(path, *checkpoint, pack) : wei::LowbitPack::inspect(path, pack);
@@ -220,6 +339,9 @@ int print_pack(const std::string& path, const wei::Digest256* checkpoint) {
         rl::PackMatrix matrix;
         if (const auto status = rl::bind_matrix(pack, e.tensor, matrix); !status) throw std::runtime_error(status.detail);
     }
+    std::fprintf(stderr, "verified %s: whole-file SHA-256 and %zu payload SHA-256 digests match%s; identity %s\n", path.c_str(),
+                 pack.entries().size(), checkpoint ? ", bound to the checkpoint SHA-256" : " (checkpoint not checked)",
+                 summary.tag.c_str());
     std::printf("{\"pack\":\"%s\",\"identity\":\"%s\",\"tag\":\"%s\",\"content_identity\":\"%s\",\"checkpoint\":\"%s\","
                 "\"checkpoint_verified\":%s,\"first_gate\":\"%s\",\"lut4_entries\":%zu,\"lut6_entries\":%zu,\"weights\":%llu,"
                 "\"payload_bytes\":%llu,\"bits_per_weight\":%.4f}\n",
@@ -257,12 +379,18 @@ Statistics read_statistics(const std::string& path, const wei::calib::Provenance
     return out;
 }
 
-int build(const Args& a) {
-    auto plan = read_plan(a.plan);
-    if (std::filesystem::exists(std::filesystem::symlink_status(a.out))) throw std::invalid_argument("output already exists: " + a.out);
+int build(const Args& a, const Job& job) {
+    using Clock = std::chrono::steady_clock;
+    const auto seconds_since = [](Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); };
+    const auto started = Clock::now();
+    if (std::filesystem::exists(std::filesystem::symlink_status(job.out))) throw std::invalid_argument("output already exists: " + job.out);
+    std::fprintf(stderr, "indexing %s\n", job.weights.c_str());
     wei::PackCheckpoint checkpoint;
-    if (const auto status = wei::PackCheckpoint::open(a.weights, checkpoint); !status)
-        throw std::runtime_error("index " + a.weights + ": " + status.detail);
+    if (const auto status = wei::PackCheckpoint::open(job.weights, checkpoint); !status)
+        throw std::runtime_error("index " + job.weights + ": " + status.detail);
+    auto plan = job.mix ? generate_plan(job, checkpoint) : read_plan(job.plan);
+    static const std::vector<std::string> no_statistics;
+    const auto& moment_files = job.statistics ? a.moments : no_statistics;
     // Every matrix resolves and has an admitted shape before the checkpoint is hashed or anything is written.
     for (const auto& line : plan) {
         wei::PackMatrixSource source;
@@ -271,19 +399,23 @@ int build(const Args& a) {
         std::uint64_t bytes = 0;
         if (const auto status = wei::rot_lut_payload_bytes(rl::storage_of(line.bits), source.rows, source.columns, bytes); !status)
             throw std::runtime_error(line.tensor + ": " + status.detail);
-        if (!line.input.empty() && a.moments.empty()) throw std::runtime_error(line.tensor + ": input " + line.input + " needs --moments");
+        if (!line.input.empty() && moment_files.empty()) throw std::runtime_error(line.tensor + ": input " + line.input + " needs --moments");
     }
+    std::fprintf(stderr, "hashing the checkpoint (SHA-256)\n");
+    const auto hash_started = Clock::now();
     wei::Digest256 checkpoint_digest{};
     if (const auto status = checkpoint.digest(checkpoint_digest); !status)
         throw std::runtime_error("checkpoint digest: " + status.detail);
+    std::fprintf(stderr, "checkpoint SHA-256 %s (%.1f s)\n", hex(checkpoint_digest).c_str(), seconds_since(hash_started));
     std::vector<std::string_view> names;
     for (const auto& line : plan) names.push_back(line.tensor);
-    wei::LowbitPackWriter writer(checkpoint_digest, a.out, names, wei::PackVersion::checked);
+    wei::LowbitPackWriter writer(checkpoint_digest, job.out, names, wei::PackVersion::checked);
+    std::size_t coded_count = 0;
     std::ofstream report;
-    if (!a.report.empty()) {
-        if (std::filesystem::exists(std::filesystem::symlink_status(a.report))) throw std::invalid_argument("report already exists: " + a.report);
-        report.open(a.report);
-        if (!report) throw std::runtime_error("cannot open report " + a.report);
+    if (!job.report.empty()) {
+        if (std::filesystem::exists(std::filesystem::symlink_status(job.report))) throw std::invalid_argument("report already exists: " + job.report);
+        report.open(job.report);
+        if (!report) throw std::runtime_error("cannot open report " + job.report);
         report << "tensor\trole\tbits\trows\tcolumns\tinput\tbits_per_weight\trel_weight_error\trel_output_error\n";
     }
 
@@ -345,8 +477,13 @@ int build(const Args& a) {
                 calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe);
             }
         }
+        const auto code_started = Clock::now();
         auto coded = rl::build::code_matrix(w, source.rows, source.columns, factor.get(), recipe);
         factor.reset();
+        ++coded_count;
+        std::fprintf(stderr, "[%zu/%zu] %s  %u-bit %s  %zu x %zu  rel.err %.3e  (%.1f s, %.0f s elapsed)\n", coded_count,
+                     plan.size(), line.tensor.c_str(), line.bits, line.role.c_str(), coded.rows, coded.columns,
+                     coded.relative_weight_error, seconds_since(code_started), seconds_since(started));
         std::printf("{\"tensor\":\"%s\",\"role\":\"%s\",\"identity\":\"%s\",\"outputs\":%zu,\"inputs\":%zu,"
                     "\"bits_per_weight\":%.4f,\"payload_bytes\":%zu,\"table\":[",
                     json(line.tensor).c_str(), line.role.c_str(), std::string(rl::identity_of(line.bits)).c_str(), coded.rows,
@@ -372,10 +509,10 @@ int build(const Args& a) {
         line.done = true;
     };
 
-    if (!a.moments.empty()) {
+    if (!moment_files.empty()) {
         wei::calib::Provenance heldout;
         for (const auto& manifest : a.heldout) heldout.add_manifest(manifest);
-        for (const auto& path : a.moments) {
+        for (const auto& path : moment_files) {
             const Statistics statistics = read_statistics(path, heldout);
             // An input read by more than one matrix of this file keeps its factor until the last of them.
             FactorCache cache;
@@ -397,10 +534,11 @@ int build(const Args& a) {
     if (const auto status = writer.finish(); !status) throw std::runtime_error(status.detail);
     if (report.is_open()) {
         report.close();
-        if (!report) throw std::runtime_error("short write of " + a.report);
+        if (!report) throw std::runtime_error("short write of " + job.report);
     }
+    std::fprintf(stderr, "wrote %s (%zu matrices, %.0f s); verifying\n", job.out.c_str(), plan.size(), seconds_since(started));
     // Re-open what was published: the line below describes the file a loader will read.
-    return print_pack(a.out, &checkpoint_digest);
+    return print_pack(job.out, &checkpoint_digest);
 }
 
 }  // namespace
@@ -408,7 +546,13 @@ int build(const Args& a) {
 int main(int argc, char** argv) {
     try {
         const Args a = parse(argc, argv);
-        if (a.inspect.empty()) return build(a);
+        if (a.inspect.empty()) {
+            Job main_job{a.weights, a.plan, a.out, a.report, a.family, a.mix, a.print_plan, a.family == "dflash", true};
+            if (const int status = build(a, main_job); status != 0 || a.dflash.empty()) return status;
+            // The drafter's own pack, coded from the drafter's checkpoint (--dflash-rot-lut binds it).
+            Job drafter{a.dflash, {}, a.dflash_out, {}, "dflash", a.dflash_bits == 4U ? ap::Mix::lut4 : ap::Mix::lut6, {}, true, false};
+            return build(a, drafter);
+        }
         if (a.weights.empty()) return print_pack(a.inspect, nullptr);
         wei::PackCheckpoint checkpoint;
         if (const auto status = wei::PackCheckpoint::open(a.weights, checkpoint); !status)

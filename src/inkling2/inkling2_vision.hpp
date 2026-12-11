@@ -86,6 +86,7 @@ public:
     vision::EncoderConfig config() const override;
     std::string identity() const override;
     vision::ResizeRule resize() const override;
+    std::uint64_t rows_for_size(int width, int height) const override;
     vision::PatchGrid patches(const vision::Image&) const override;
     void bind(vision::WeightSource&, vision::EncoderWeights&) override;
     vision::PositionInputs positions(const vision::EncoderConfig&, const vision::EncoderWeights&,
@@ -93,6 +94,11 @@ public:
     void project(vision::EncoderOutput&, const vision::PatchGrid&, vision::DenseOps&, vision::ProjectedRows&) override;
     vision::SpanLayout layout(const vision::PatchGrid&) const override;
     std::vector<std::pair<vision::Tensor, vision::Tensor>> projector_linears() const override;
+    // The axial identity reads the hidden rows only through the packed-cell merge projector: they stay on the device
+    // when the runner's packed-cell device projector is on (vision::EncoderForms::packed_project, default off).
+    bool device_resident_hidden() const override {
+        return identity_ == VisionIdentity::axial_v1 && vision::Encoder::project_packed_device();
+    }
     unsigned max_encoder_rows() const override { return spec_.merge * spec_.merge * max_tokens_ + (identity_ == VisionIdentity::axial_v1 || legacy_.class_row ? 1U : 0U); }
 
     vision::ColorPolicy color_policy() const override;

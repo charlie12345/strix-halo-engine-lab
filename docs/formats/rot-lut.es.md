@@ -261,6 +261,22 @@ cmake --build build --target strix-rot-lut-pack-build          # host, cualquier
 cmake --build build --target strix-hip-rot-lut-pack-bench      # build HIP, gfx1151
 ```
 
+### Construcción en un solo comando (`--auto`)
+
+```sh
+strix-rot-lut-pack-build --weights MODEL.gguf --auto 4+6 [--family generic|hy4|inkling2-mini|ernie|qwen]     [--out PACK] [--print-plan PLAN.txt] [--dflash DRAFTER.safetensors [--dflash-bits 4|6] [--dflash-out PACK]]
+```
+
+`--auto` genera el plan con un mapa de nombres de tensores (`strix/weight/rot_lut_auto_plan.hpp`) y construye
+el pack en la misma ejecución. `4+6` codifica los bancos de expertos enrutados a 4 bits y las proyecciones
+densas y la cabeza de vocabulario a 6 bits (`rot-lut4+6-g32-v1`); `6` o `4` codifican toda matriz a ese ancho.
+`--family` elige el mapa de nombres de la familia; `generic` (por defecto) clasifica los nombres habituales de
+GGUF y safetensors. Una matriz que el codificador no admite se lista como omitida con su motivo. Sin `--out` el
+pack se escribe como `<raíz del checkpoint>.rotlut-pack` junto al checkpoint, el primer nombre que busca el
+descubrimiento de packs hermanos (`STRIX_ROT_LUT_PACK=auto`). `--dflash` codifica también el checkpoint del
+borrador por bloques en su propio pack, para `--dflash-rot-lut`. Un plan automático es codificación simple
+(sin `--moments`): un punto de partida para la puerta de calidad, no una colocación cualificada.
+
 ### 1. Escribir el plan
 
 Cada línea nombra una matriz:

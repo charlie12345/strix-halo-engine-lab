@@ -24,8 +24,8 @@ The interface is `strix::vision::VisionAdapter` (`include/strix/vision/adapter.h
    as a `ln_pre`, sets `embed_norm` and binds `embed_norm_w` / `embed_norm_b`; the HIP runner applies it with the
    same norm kernel as the blocks, in place, and the host reference after the addend. A tower that norms each
    head's q and k over the head dimension before the rotary step sets `qk_norm` and binds `q_norm_w` / `k_norm_w`
-   (`[head_dim]`, shared by the heads); only the host reference implements it, `hip_supported` and
-   `cuda_supported` refuse it, so such a tower runs on `ReferenceEncoder`.
+   (`[head_dim]`, shared by the heads); the host reference and the HIP runner implement it (one wave per head
+   vector, in place after the qkv linear), `cuda_supported` refuses it.
 3. **`bind()`**: map tensor names to `EncoderWeights` through a `WeightSource` (`GgufWeights` for GGUF files,
    `LookupWeights` over a `weight::TensorLookup` for safetensors: each tensor read once to owned FP32). `GgufWeights` returns a tensor
    with GGUF dimensions `(d0, ..., dn)` as the matrix `[dn][d0 * ... * d(n-1)]`, which is the source framework's
@@ -55,11 +55,34 @@ The interface is `strix::vision::VisionAdapter` (`include/strix/vision/adapter.h
 A family that needs something the interface does not carry extends the shared interface; it does not work around
 it inside the adapter.
 
-Open before a tower is served: the cache key ends with `EncoderBackend::arithmetic()`, one constant string per
-backend class. It does not state the options a device backend was built with (`EncoderOptions`, for example split
-activations), so two device backends with different options share keys today. The effective options have to become
-part of that string, and the backend has to be built from `device_options()` in one place, before any served path
-shares a cache between differently built backends.
+The cache key ends with `EncoderBackend::arithmetic()`. For the HIP runner that string states every option that
+changes its rows (`Encoder::effective_arithmetic(const EncoderOptions&)`): the attention terms, split activations
+(`-split-v1`), the key order (`-keys-v1`), the device projector (`-project-device-f64-v1`) and the packed-cell
+device projector (`-packed-v1`). The device projector suffix is present only when the device chain runs: a family
+with a packed-cell projector sets `EncoderOptions::packed_cell_projector`, and without `-packed-v1` its string is the
+one of the host projector graph. Two runners built with options that give other bits never share a key; the strings
+of the option sets without split activations are the ones recorded before.
+
+### Forms of the HIP runner
+
+`EncoderForms` (`include/strix/vision/encoder.hpp`) holds other forms of steps the runner already has. Every one is
+off by default and read once per process; the incumbent kernels are unchanged by them (same machine code). A form
+has no device receipt until `strix-vision-encoder-hip-tests --forms-gate` has passed on a node: that mode compares
+each bit-keeping form with the incumbent byte for byte and runs the other two under the reference gate.
+
+| Switch | Form | Rows |
+|---|---|---|
+| `STRIX_VISION_HILO=1` | split activations in one GEMM pass (`f16_dense_tall` hi/lo chains, unblocked merge) instead of two passes and a remainder kernel | same bits by construction |
+| `STRIX_VISION_MLP_PAIR=1` | SwiGLU in the store of the first MLP GEMM (pair store); needs `mlp_width % 16 == 0` and, with split activations, `STRIX_VISION_HILO=1` | same bits by construction |
+| `STRIX_VISION_NORM_WAVE=1` | norm kernel with the row in registers and wave-shuffle reductions (widths up to 2048) | same bits by construction |
+| `STRIX_VISION_COLUMN_FAST=1` | GEMM grid with the column blocks of a row block dispatched together | same bits (same kernel body) |
+| `STRIX_VISION_KEY_RANGE=1` | attention reads the keys in storage order (the dense flash fixed key range), K and V^T stored once instead of twice | other bits, identity `-keys-v1` |
+| `STRIX_VISION_PROJECT_PACKED=1` | packed-cell merge projector as a device chain on resident hidden rows (Qwen4, Inkling 2 axial) | other bits (device FP64 activation), identity `-packed-v1` |
+
+`STRIX_VISION_WARMUP` (default 1) runs one grey image through the tower when a server prepares it at start
+(`vision::prepare_backend`; DeepSeek V4.1 and the Qwen HIP HTTP server); `0` keeps the preparation of the projector
+panels and the workspace and skips the image. `STRIX_VISION_PROJECT_DEVICE=0` runs the merge projector as the host
+graph over the runner's linears.
 
 ## DeepSeek V4.1
 
@@ -196,12 +219,24 @@ activations. The aligner adds 22 to 83 ms.
 ## GLM-5.3 Flash
 
 `src/glm/vision/glm_vision.{hpp,cpp}`, validator `glm::validate_vision`, host tests `glm5-vision` and
-`glm5-embed-splice`, host tool `strix-glm5-vision`, gate inputs `tools/vision/glm5_ref.py`.
+`glm5-embed-splice`, host tool `strix-glm5-vision`, device tool `strix-glm5-vision-hip` (HIP builds), gate inputs
+`tools/vision/glm5_ref.py`.
 
 The tower ships as a separate GGUF projector file (`general.architecture = clip`, `clip.projector_type = glm5v`),
-stored as FP32, FP16 or BF16; a quantized file is refused. Its tower needs per-head q/k norm, which the device
-towers do not implement: it runs on the shared FP32 host reference (`ReferenceEncoder`, arithmetic
-`vision-ref-f32`), on the CPU.
+stored as FP32, FP16 or BF16; a quantized file is refused. Its serve binding takes an `EncoderBackend` from the
+shared tower rule (`include/strix/vision/tower_backend.hpp`, `choose_tower` / `make_tower_backend`): the shared FP32
+host reference (`ReferenceEncoder`, arithmetic `vision-ref-f32`, on the CPU) under the exact profile (the default),
+`--profile quality`, `--baseline`, `STRIX_VISION_CPU=1`, a build without the HIP runner or a shape the runner does
+not take; the shared HIP runner (`vision::Encoder` through `include/strix/vision/hip_tower.hpp`, which implements the
+per-head q/k norm this tower needs) under `--profile fast` and `turbo`. The CUDA tower refuses q/k norm, so a CUDA
+build keeps the host reference.
+
+The projector's merge, norm and activations are host steps of the adapter; only its five linears reach the backend
+(`DenseOps::linear`, panels prepared at start by `prepare_backend`). The adapter states that in `device_options()`
+(`EncoderOptions::host_projector`), so the runner's identity for this family is `vision-f16-v1` (`-attn2`, `-split`,
+`-keys` as selected) and never carries a device projector suffix. The device tower is class FAST: its rows are not
+bitwise the reference rows, they key their own embed cache entries, and no device receipt exists for this family yet
+(gate status below).
 
 | Stage | Shared component | Model-specific code |
 |---|---|---|
@@ -252,6 +287,14 @@ strix-glm5-vision encode FILE.gguf REF/NAME.png OUT.rows --f32 REF/NAME.f32 --pa
 python3 tools/vision/glm5_ref.py compare REF/NAME.f32 OTHER.f32 --min-cos 0.9999 --max-rel-l2 1e-2
 ```
 
+The device tower against the host reference, on a HIP build with a GPU (the two `--f32` files of one image):
+
+```
+strix-glm5-vision     encode FILE.gguf IMAGE.png HOST.rows --f32 HOST.f32
+strix-glm5-vision-hip encode FILE.gguf IMAGE.png DEV.rows  --f32 DEV.f32
+python3 tools/vision/glm5_ref.py compare HOST.f32 DEV.f32 --min-cos 0.9999 --max-rel-l2 1e-2
+```
+
 `--reference-f16-conv` is a diagnostic arm: the reference implementation of the file format rounds the inputs of its
 two convolution-shaped linears (patch embedding, 2x2 merge) to FP16; the arm models that, as another recipe with
 another identity. The default keeps every operand FP32.
@@ -266,6 +309,8 @@ storage) and the eight images of `images`, on one x86 host, CPU only.
 |---|---|
 | Strict validation of files written by the format's own writer | pass |
 | Host tests (`glm5-vision`): projector against a direct FP64 computation, fused equals separate bit for bit, canvas table, patch order and padding, refusals | pass |
+| Tower placement rule and GLM binding on a host build (`glm5-serve-vision`: rule order, fallback with reason, factory and lazy-load hooks, plan, identity without projector suffix) | written with the binding; not yet run on this tree |
+| Device tower for this family (`strix-glm5-vision-hip` against the host reference; the q/k norm case of `strix-vision-encoder-hip-tests`; served image answers under `--profile fast`) | not run: no device receipt, no timing, no memory or contention receipt |
 | The real projector file | pending on this build (qualification with a real projector on the command line and the server) |
 | Server host half (`glm5-serve-vision`): file to bridge to interned rows, embed frame lead to follower, both ranks' chunk resolution | pass: identical tokens and row bytes on both ranks for chunks that cut a span; an image's rows travel once |
 | Pair protocol on a fake engine (`strix-glm5-serve-cpu-tests --image-only`): whole prompt, chunks beside a decoding request, MTP, prefill units | pass: the same tokens in every arm, equal call logs on both ranks, no prefix cache entry, `session_id` refused |

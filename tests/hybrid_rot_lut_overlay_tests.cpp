@@ -1,0 +1,542 @@
+// Hybrid sidecar overlay (strix/weight/hybrid_rot_lut_overlay.hpp): the switches, the tier rule, the evaluation of
+// each pass, and the pack admission of the three large families (DeepSeek-V4.1, GLM-5.3, MiniMax-M3.1) on synthetic
+// checked packs: a partial pack (head + dense + drafter, routed experts left on their resident storage) is admitted
+// site by site, a pack that codes a routed bank is refused as a whole, and every refusal is one strix-decline/v1 record.
+#include "glm/load/glm_hybrid_rot_lut.hpp"
+#include "minimax/engine/mm_hybrid_rot_lut.hpp"
+#include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/weight/hybrid_rot_lut_overlay.hpp"
+#include "strix/weight/pack_source.hpp"
+#include "strix/weight/rot_lut_pack_build.hpp"
+
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <map>
+#include <random>
+#include <span>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace wei = strix::weight;
+namespace rl = strix::weight::rot_lut;
+namespace hy = strix::weight::hybrid_rot_lut;
+namespace profile = strix::profile;
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    if (ok) return;
+    ++failures;
+    std::cerr << "FAIL: " << what << '\n';
+}
+
+template <class Fn>
+bool throws_invalid(const Fn& fn) {
+    try {
+        fn();
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+// ---- environment fake ----------------------------------------------------------------------------------------------------
+using Env = std::map<std::string, std::string>;
+hy::Lookup lookup(const Env& env) {
+    return [&env](const char* name) -> const char* {
+        const auto it = env.find(name);
+        return it == env.end() ? nullptr : it->second.c_str();
+    };
+}
+
+// ---- synthetic packs -------------------------------------------------------------------------------------------------------
+struct SourceMatrix {
+    std::size_t rows = 0, columns = 0;
+    std::vector<std::uint8_t> bf16;
+    wei::PackMatrixSource source{};
+    wei::Digest256 digest{};
+    std::vector<float> values;
+};
+
+SourceMatrix make_source(std::size_t rows, std::size_t columns, std::uint32_t seed) {
+    SourceMatrix m{};  // value-initialised: the unused scale ranges of the source are zero
+    m.rows = rows;
+    m.columns = columns;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0F, 0.05F);
+    m.bf16.resize(rows * columns * 2U);
+    for (std::size_t i = 0; i < rows * columns; ++i) {
+        const float v = dist(rng);
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof bits);
+        const auto top = static_cast<std::uint16_t>(bits >> 16U);
+        m.bf16[2U * i] = static_cast<std::uint8_t>(top & 0xffU);
+        m.bf16[2U * i + 1U] = static_cast<std::uint8_t>(top >> 8U);
+    }
+    m.source.encoding = wei::PackMatrixSource::Encoding::bf16;
+    m.source.rows = rows;
+    m.source.columns = columns;
+    m.source.codes = {wei::memory_source(std::as_bytes(std::span(m.bf16))), {0, m.bf16.size()}};
+    const auto status = m.source.decode(m.values, &m.digest);
+    check(static_cast<bool>(status), "source decode: " + status.detail);
+    return m;
+}
+
+wei::Digest256 digest_of(std::string_view text) { return wei::digest_bytes(std::as_bytes(std::span(text.data(), text.size()))); }
+
+std::string hex(const wei::Digest256& d) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string s;
+    for (const auto byte : d.bytes) {
+        s.push_back(digits[byte >> 4U]);
+        s.push_back(digits[byte & 15U]);
+    }
+    return s;
+}
+
+struct Entry {
+    std::string tensor, role;
+    unsigned bits;
+    std::size_t rows = 8, columns = 256;
+};
+
+// Writes a checked pack bound to `checkpoint` and returns its content identity.
+wei::Digest256 write_pack(const std::string& path, const wei::Digest256& checkpoint, const std::vector<Entry>& entries) {
+    std::vector<std::string_view> names;
+    for (const auto& e : entries) names.push_back(e.tensor);
+    wei::LowbitPackWriter writer(checkpoint, path, names, wei::PackVersion::checked);
+    std::uint32_t seed = 11U;
+    for (const auto& e : entries) {
+        const SourceMatrix m = make_source(e.rows, e.columns, seed++);
+        std::vector<float> w = m.values;
+        rl::build::Recipe recipe;
+        recipe.bits = e.bits;
+        recipe.threads = 1;
+        rl::build::add_matrix(writer, e.tensor, e.role, m.digest, {}, rl::build::code_matrix(w, m.rows, m.columns, {}, recipe));
+    }
+    const auto status = writer.finish();
+    check(static_cast<bool>(status), "pack written: " + status.detail);
+    wei::LowbitPack pack;
+    check(static_cast<bool>(wei::LowbitPack::inspect(path, pack)), "pack inspected");
+    return pack.identity();
+}
+
+hy::Request request_for(const std::string& pack, const wei::Digest256& checkpoint, hy::Tier tier) {
+    hy::Request r;
+    r.pack = pack;
+    r.checkpoint = checkpoint;
+    r.tier = tier;
+    return r;
+}
+
+// Opens and returns (overlay, the records written to the stream).
+struct Opened {
+    hy::Overlay overlay;
+    std::string log;
+};
+Opened open(const hy::Family& family, const hy::Request& request, std::string_view regime = "phase=load") {
+    std::ostringstream log;
+    Opened out{hy::Overlay::open(family, request, regime, log), {}};
+    out.log = log.str();
+    return out;
+}
+bool declined(const Opened& o, std::string_view needle) {
+    return !o.overlay.on() && o.log.find("strix-decline/v1 lever=hybrid_rot_lut") != std::string::npos &&
+           o.log.find("effective=incumbent") != std::string::npos && o.log.find(needle) != std::string::npos;
+}
+
+// ---- tests -------------------------------------------------------------------------------------------------------------------
+void test_request() {
+    check(!hy::request_from(lookup({})).on(), "unset: off");
+    check(!hy::request_from(lookup({{hy::kPackEnv, ""}})).on() && !hy::request_from(lookup({{hy::kPackEnv, "0"}})).on(),
+          "empty and 0: off");
+    for (const char* parameter : {hy::kCheckpointEnv, hy::kPackIdEnv, hy::kRolesEnv, hy::kWideEnv, hy::kExactOptInEnv})
+        check(throws_invalid([&] { (void)hy::request_from(lookup({{parameter, "1"}})); }),
+              std::string(parameter) + " without the pack is refused by name");
+    check(hy::request_from(lookup({{hy::kTierEnv, "turbo"}})).tier == hy::Tier::turbo && !hy::request_from(lookup({{hy::kTierEnv, "fast"}})).on(),
+          "the tier word alone leaves the overlay off");
+    const std::string digest = hex(digest_of("checkpoint"));
+    const Env full{{hy::kPackEnv, "p.rotlut-pack"}, {hy::kCheckpointEnv, digest}, {hy::kPackIdEnv, digest},
+                   {hy::kRolesEnv, "head,drafter"}, {hy::kWideEnv, "f16"}, {hy::kExactOptInEnv, "1"}, {hy::kTierEnv, "fast"}};
+    const hy::Request r = hy::request_from(lookup(full));
+    check(r.on() && r.pack == "p.rotlut-pack" && r.checkpoint && r.checkpoint->bytes == digest_of("checkpoint").bytes && r.pin &&
+              r.roles == (hy::mask(hy::Role::head) | hy::mask(hy::Role::drafter)) && r.wide == hy::WideRoute::f16 &&
+              r.exact_opt_in && r.tier == hy::Tier::fast,
+          "every switch parsed");
+    const hy::Request plain = hy::request_from(lookup({{hy::kPackEnv, "p"}}));
+    check(plain.roles == hy::kOverlayRoles && plain.wide == hy::WideRoute::off && !plain.exact_opt_in && !plain.checkpoint &&
+              plain.tier == hy::Tier::exact,
+          "defaults: all four roles, wide off, no opt-in, tier exact");
+    const auto bad = [&](const char* name, const char* value) {
+        Env env = full;
+        env[name] = value;
+        return throws_invalid([&] { (void)hy::request_from(lookup(env)); });
+    };
+    check(bad(hy::kCheckpointEnv, "abc") && bad(hy::kPackIdEnv, std::string(64, 'g').c_str()), "malformed digests refused");
+    check(bad(hy::kRolesEnv, "head,routed-expert") && bad(hy::kRolesEnv, "expert") && bad(hy::kRolesEnv, "head,,dense") &&
+              bad(hy::kRolesEnv, "lm"),
+          "routed experts and unknown roles are not selectable");
+    check(bad(hy::kWideEnv, "on") && bad(hy::kExactOptInEnv, "yes") && bad(hy::kTierEnv, "quality"), "unknown values refused");
+    check(hy::roles_text(hy::kOverlayRoles) == "head,dense,shared-expert,drafter" && hy::roles_text(0) == "none", "roles text");
+    check(hy::parse_role("expert") == hy::Role::routed_expert && hy::parse_role("shared-expert") == hy::Role::shared_expert &&
+              hy::parse_role("x") == hy::Role::unknown && hy::mask(hy::Role::routed_expert) == 0U,
+          "role labels");
+}
+
+void test_route() {
+    using hy::Evaluation, hy::Pass, hy::Role, hy::WideRoute;
+    for (const Role role : {Role::head, Role::dense, Role::shared_expert}) {
+        for (const Pass pass : {Pass::decode, Pass::verify, Pass::draft, Pass::prefill})
+            for (const unsigned rows : {1U, 4U, 5U, 16U, 17U, 64U, 65U, 4096U})
+                check(hy::route(role, pass, rows, WideRoute::off) == Evaluation::integer, "wide off: integer at every row count");
+        check(hy::route(role, Pass::decode, 64U, WideRoute::f16) == Evaluation::integer &&
+                  hy::route(role, Pass::verify, 4096U, WideRoute::f16) == Evaluation::integer,
+              "decode and verify keep the integer identity under the wide route");
+        check(hy::route(role, Pass::prefill, 16U, WideRoute::f16) == Evaluation::integer &&
+                  hy::route(role, Pass::prefill, 17U, WideRoute::f16) == Evaluation::f16 &&
+                  hy::route(role, Pass::draft, 128U, WideRoute::f16) == Evaluation::f16,
+              "wide route: draft and prefill passes of 17 rows or more");
+        check(hy::route(role, Pass::decode, 0U, WideRoute::off) == Evaluation::incumbent, "no rows: nothing to launch");
+    }
+    check(hy::route(Role::drafter, Pass::draft, 8U, WideRoute::off) == Evaluation::integer &&
+              hy::route(Role::drafter, Pass::draft, 32U, WideRoute::f16) == Evaluation::f16,
+          "a drafter matrix serves draft passes");
+    for (const Pass pass : {Pass::decode, Pass::verify, Pass::prefill})
+        check(hy::route(Role::drafter, pass, 8U, WideRoute::f16) == Evaluation::incumbent,
+              "a drafter matrix leaves every target pass on the incumbent");
+    check(hy::route(Role::routed_expert, Pass::decode, 1U, WideRoute::off) == Evaluation::incumbent &&
+              hy::route(Role::unknown, Pass::prefill, 64U, WideRoute::f16) == Evaluation::incumbent,
+          "routed experts never route to the overlay");
+}
+
+void test_classify() {
+    using hy::Role;
+    namespace ds = strix::ds41::hybrid_rot_lut;
+    namespace glm = strix::glm::hybrid_rot_lut;
+    namespace mm = strix::minimax::hybrid_rot_lut;
+    const auto role = [](const hy::Family& f, std::string_view tensor) { return f.classify(tensor).role; };
+    // DeepSeek-V4.1 (GGUF names)
+    check(role(ds::kFamily, "output.weight") == Role::head, "ds41 head");
+    check(role(ds::kFamily, "blk.3.attn_q_b.weight") == Role::dense && role(ds::kFamily, "blk.40.attn_output_a.weight") == Role::dense &&
+              role(ds::kFamily, "blk.7.indexer.attn_q_b.weight") == Role::dense,
+          "ds41 attention projections are dense");
+    check(role(ds::kFamily, "blk.3.ffn_gate_shexp.weight") == Role::shared_expert && role(ds::kFamily, "blk.3.ffn_down_shexp.weight") == Role::shared_expert,
+          "ds41 shared expert");
+    for (const char* bank : {"blk.3.ffn_gate_exps.weight", "blk.3.ffn_up_exps.weight", "blk.3.ffn_down_exps.weight"})
+        check(role(ds::kFamily, bank) == Role::routed_expert, std::string("ds41 routed bank ") + bank);
+    check(role(ds::kFamily, "blk.3.ffn_gate_inp.weight") == Role::unknown && role(ds::kFamily, "blk.3.attn_norm.weight") == Role::unknown &&
+              role(ds::kFamily, "output_norm.weight") == Role::unknown && role(ds::kFamily, "token_embd.weight") == Role::unknown,
+          "ds41 router, norms and embedding are not overlay matrices");
+    // GLM-5.3 (module names, MTP layer 45)
+    check(role(glm::kFamily, "lm_head") == Role::head && role(glm::kFamily, "lm_head.weight") == Role::head, "glm head");
+    check(role(glm::kFamily, "model.language_model.layers.3.self_attn.q_proj.weight") == Role::dense &&
+              role(glm::kFamily, "model.language_model.layers.1.mlp.down_proj.weight") == Role::dense,
+          "glm attention and dense FFN");
+    check(role(glm::kFamily, "model.language_model.layers.9.mlp.shared_experts.gate_proj.weight") == Role::shared_expert, "glm shared expert");
+    check(role(glm::kFamily, "model.language_model.layers.9.mlp.experts.17.down_proj.weight") == Role::routed_expert &&
+              role(glm::kFamily, "model.language_model.layers.45.mlp.experts.3.up_proj.weight") == Role::routed_expert,
+          "glm routed experts, the MTP layer's included");
+    check(role(glm::kFamily, "model.language_model.layers.45.self_attn.q_proj.weight") == Role::drafter &&
+              role(glm::kFamily, "model.language_model.layers.45.mlp.shared_experts.up_proj.weight") == Role::drafter,
+          "glm MTP layer matrices are drafter matrices");
+    check(role(glm::kFamily, "model.language_model.layers.3.input_layernorm.weight") == Role::unknown &&
+              role(glm::kFamily, "model.language_model.embed_tokens.weight") == Role::unknown,
+          "glm norms and embedding");
+    // MiniMax-M3.1 (module names)
+    check(role(mm::kFamily, "language_model.lm_head.weight") == Role::head && role(mm::kFamily, "language_model.lm_head") == Role::head, "minimax head");
+    check(role(mm::kFamily, "language_model.model.layers.2.self_attn.o_proj.weight") == Role::dense, "minimax attention");
+    check(role(mm::kFamily, "language_model.model.layers.5.mlp.shared_experts.down_proj.weight") == Role::shared_expert, "minimax shared expert");
+    check(role(mm::kFamily, "language_model.model.layers.5.mlp.experts.200.gate_proj.weight") == Role::routed_expert, "minimax routed expert");
+    for (const hy::Family* f : {&ds::kFamily, &glm::kFamily, &mm::kFamily}) {
+        check((f->head_serves & hy::mask(Role::head)) != 0U && f->launches(Role::head, Role::head) && !f->launches(Role::dense, Role::dense), std::string(f->name) + ": the head has a launch site");
+        check(!f->launches(Role::routed_expert, Role::routed_expert) && !f->routed_storage.empty(), std::string(f->name) + ": routed banks keep their storage");
+    }
+}
+
+void test_tier(const std::string& pack6, const std::string& pack46, const wei::Digest256& checkpoint) {
+    namespace glm = strix::glm::hybrid_rot_lut;
+    // Before the pack is known.
+    hy::Request r = request_for(pack6, checkpoint, hy::Tier::exact);
+    check(!hy::tier_refusal(r).empty(), "EXACT refuses");
+    r.exact_opt_in = true;
+    check(hy::tier_refusal(r).empty(), "EXACT with the explicit opt-in admits");
+    r.tier = hy::Tier::baseline;
+    check(!hy::tier_refusal(r).empty(), "a baseline run refuses, opt-in or not");
+    r.exact_opt_in = false;
+    r.tier = hy::Tier::fast;
+    check(hy::tier_refusal(r).empty() && hy::tier_refusal(r, "fast").empty() && !hy::tier_refusal(r, "turbo").empty(),
+          "FAST admits a 6-bit pack and refuses a pack with a 4-bit entry");
+    r.tier = hy::Tier::turbo;
+    check(hy::tier_refusal(r, "fast").empty() && hy::tier_refusal(r, "turbo").empty(), "TURBO admits both");
+    check(hy::tier_refusal(hy::Request{}).empty() && hy::tier_refusal(hy::Request{}, "turbo").empty(), "off: nothing to refuse");
+    check(hy::tier_of(profile::Name::standard, false) == hy::Tier::exact && hy::tier_of(profile::Name::quality, false) == hy::Tier::exact &&
+              hy::tier_of(profile::Name::fast, false) == hy::Tier::fast && hy::tier_of(profile::Name::turbo, false) == hy::Tier::turbo &&
+              hy::tier_of(profile::Name::turbo, true) == hy::Tier::baseline,
+          "tier of a profile");
+    // Through the open pack.
+    check(open(glm::kFamily, request_for(pack6, checkpoint, hy::Tier::fast)).overlay.on(), "FAST opens the 6-bit pack");
+    check(declined(open(glm::kFamily, request_for(pack46, checkpoint, hy::Tier::fast)), "requires the TURBO profile"),
+          "FAST declines the mixed pack");
+    const auto turbo = open(glm::kFamily, request_for(pack46, checkpoint, hy::Tier::turbo));
+    check(turbo.overlay.on() && turbo.overlay.summary().identity == rl::kMixedIdentity && turbo.overlay.summary().first_gate == "turbo",
+          "TURBO opens the mixed pack");
+    check(declined(open(glm::kFamily, request_for(pack46, checkpoint, hy::Tier::exact)), "EXACT profile admits bit-exact levers only"),
+          "EXACT declines");
+    check(declined(open(glm::kFamily, request_for(pack6, checkpoint, hy::Tier::baseline)), "baseline"), "baseline declines");
+    hy::Request opted = request_for(pack46, checkpoint, hy::Tier::exact);
+    opted.exact_opt_in = true;
+    check(open(glm::kFamily, opted).overlay.on(), "EXACT with the opt-in opens the candidate arm");
+}
+
+void test_resolver() {
+    namespace ds = strix::ds41::hybrid_rot_lut;
+    namespace glm = strix::glm::hybrid_rot_lut;
+    namespace mm = strix::minimax::hybrid_rot_lut;
+    const std::string digest = hex(digest_of("checkpoint"));
+    for (const hy::Family* family : {&ds::kFamily, &glm::kFamily, &mm::kFamily}) {
+        const std::string who(family->name);
+        const hy::Resolution off = hy::resolve(*family, lookup({}), profile::Name::fast, false);
+        check(!off.request.on() && !off.decline && off.tier_export.empty(), who + ": unset resolves to nothing (no export, no record)");
+        check(hy::describe(*family, off) == "hybrid_rot_lut family=" + who + " off", who + ": effective config when off");
+        const Env on{{hy::kPackEnv, "m.rotlut-pack"}, {hy::kCheckpointEnv, digest}};
+        const hy::Resolution fast = hy::resolve(*family, lookup(on), profile::Name::fast, false);
+        check(fast.request.on() && !fast.decline && fast.tier_export == "fast" && fast.request.tier == hy::Tier::fast,
+              who + ": FAST admits and exports its tier");
+        check(hy::describe(*family, fast).find("bound_roles=head") != std::string::npos &&
+                  hy::describe(*family, fast).find("routed=" + std::string(family->routed_storage)) != std::string::npos,
+              who + ": effective config names the bound roles and the routed storage");
+        const hy::Resolution exact = hy::resolve(*family, lookup(on), profile::Name::standard, false);
+        check(!exact.request.on() && exact.decline && exact.decline->lever == hy::kLever && exact.decline->requested == "m.rotlut-pack" &&
+                  exact.decline->effective == "incumbent" && exact.decline->origin == profile::DeclineOrigin::resolver &&
+                  exact.tier_export == "exact",
+              who + ": EXACT declines with a recordable decline");
+        check(exact.decline && (profile::require_recordable(*exact.decline), true), who + ": the decline has a lever and a reason");
+        check(hy::describe(*family, exact).find("effective=incumbent") != std::string::npos, who + ": effective config states the decline");
+        const hy::Resolution quality = hy::resolve(*family, lookup(on), profile::Name::quality, false);
+        check(quality.decline.has_value(), who + ": quality is a base tier plus depth and declines like EXACT");
+        Env opt = on;
+        opt[hy::kExactOptInEnv] = "1";
+        const hy::Resolution opted = hy::resolve(*family, lookup(opt), profile::Name::standard, false);
+        check(opted.request.on() && !opted.decline && opted.request.exact_opt_in, who + ": EXACT with the explicit opt-in admits");
+        const hy::Resolution base = hy::resolve(*family, lookup(opt), profile::Name::turbo, true);
+        check(!base.request.on() && base.decline && base.tier_export == "baseline", who + ": baseline declines even with the opt-in");
+        Env preset = on;
+        preset[hy::kTierEnv] = "turbo";
+        check(throws_invalid([&] { (void)hy::resolve(*family, lookup(preset), profile::Name::fast, false); }),
+              who + ": a preset tier that is not the resolved one is refused");
+        check(hy::resolve(*family, lookup(preset), profile::Name::turbo, false).request.on(), who + ": a preset tier equal to the resolved one passes");
+        // Single rank and pair: the same resolution (the request does not depend on the world).
+        const hy::Resolution turbo = hy::resolve(*family, lookup(on), profile::Name::turbo, false);
+        check(turbo.request.on() && turbo.tier_export == "turbo", who + ": TURBO admits");
+    }
+}
+
+struct FamilyCase {
+    const hy::Family* family;
+    std::string head, dense, shared, drafter, routed, router;
+};
+
+void test_family(const FamilyCase& c, const std::string& dir, const wei::Digest256& checkpoint) {
+    const std::string who(c.family->name);
+    // The hybrid pack: head and dense at 6 bits, a shared expert and a drafter matrix. No routed bank.
+    const std::string path = dir + "/" + who + ".rotlut-pack";
+    std::vector<Entry> entries{{c.head, "head", 6U, 16U, 512U}, {c.dense, "dense", 6U}, {c.shared, "shared-expert", 6U}};
+    const bool family_drafter = !c.drafter.empty();
+    if (family_drafter) entries.push_back({c.drafter, "drafter", 6U});
+    const wei::Digest256 identity = write_pack(path, checkpoint, entries);
+
+    profile::process_declines().clear();
+    const Opened o = open(*c.family, request_for(path, checkpoint, hy::Tier::fast));
+    check(o.overlay.on() && o.overlay.sites().size() == entries.size(), who + ": the partial pack is admitted");
+    check(o.overlay.summary().identity == rl::kLut6Identity && o.overlay.summary().first_gate == "fast", who + ": pack identity and first gate");
+    const hy::AdmittedSite* head = o.overlay.head();
+    check(head && head->tensor == c.head && head->role == hy::Role::head && head->family_role == hy::Role::head && head->bound &&
+              head->rows == 16U && head->columns == 512U && head->bits == 6U,
+          who + ": the head is bound");
+    const hy::AdmittedSite* dense = o.overlay.find(c.dense);
+    const hy::AdmittedSite* shared = o.overlay.find(c.shared);
+    check(dense && dense->role == hy::Role::dense && !dense->bound && shared && shared->role == hy::Role::shared_expert && !shared->bound,
+          who + ": dense and shared-expert are admitted and stay incumbent (no launch site yet)");
+    check(o.overlay.find(c.routed) == nullptr, who + ": no routed expert is in the overlay");
+    // One record per selected role without a launch site, none for the bound head.
+    const auto rows = profile::process_declines().snapshot();
+    std::size_t role_records = 0;
+    for (const auto& row : rows) {
+        check(row.lever == hy::kLever && row.effective == "incumbent" && !row.reason.empty(), who + ": decline rows are complete");
+        if (row.reason.find("no " + who + " launch site") != std::string::npos) ++role_records;
+        check(row.requested.rfind("head@", 0) != 0, who + ": no record for the bound head");
+    }
+    const hy::AdmittedSite* drafter = family_drafter ? o.overlay.find(c.drafter) : nullptr;
+    check(!family_drafter || (drafter && drafter->role == hy::Role::drafter && !drafter->bound), who + ": a drafter-layer matrix is admitted and stays incumbent");
+    check(role_records == (family_drafter ? 3U : 2U) && o.log.find("role dense has no") != std::string::npos && o.log.find("role shared-expert has no") != std::string::npos,
+          who + ": dense and shared-expert each decline once to the incumbent");
+    check(o.overlay.describe().find("family=" + who) != std::string::npos && o.overlay.describe().find("head:" + c.head + "(6b,bound)") != std::string::npos &&
+              o.overlay.describe().find("dense:" + c.dense + "(6b,incumbent)") != std::string::npos,
+          who + ": receipt line");
+    // The bound head maps and verifies.
+    rl::PackMatrix matrix;
+    check(head && static_cast<bool>(o.overlay.bind(*head, matrix)) && matrix.rows == 16U && matrix.columns == 512U && matrix.bits == 6U &&
+              matrix.role == "head" && matrix.columns % 256U == 0U,
+          who + ": the head binds from the pack (K is a multiple of 256)");
+    // Role selection: head only leaves the other roles without a record (they were not asked for).
+    {
+        profile::process_declines().clear();
+        hy::Request r = request_for(path, checkpoint, hy::Tier::fast);
+        r.roles = hy::mask(hy::Role::head);
+        const Opened only = open(*c.family, r);
+        check(only.overlay.on() && only.log.empty() && only.overlay.head() && only.overlay.head()->bound &&
+                  !only.overlay.find(c.dense)->bound,
+              who + ": roles=head binds the head and records nothing");
+        r.roles = hy::mask(hy::Role::dense);
+        const Opened none = open(*c.family, r);
+        check(none.overlay.on() && none.overlay.head() && !none.overlay.head()->bound && none.log.find("role dense has no") != std::string::npos,
+              who + ": roles=dense leaves the head on the incumbent");
+    }
+    // Binding: checkpoint, pinned identity, missing digest, missing file.
+    check(declined(open(*c.family, request_for(path, digest_of("another checkpoint"), hy::Tier::fast)), "not bound to this checkpoint"),
+          who + ": a pack coded from another checkpoint declines");
+    {
+        hy::Request r = request_for(path, checkpoint, hy::Tier::fast);
+        r.pin = identity;
+        check(open(*c.family, r).overlay.on(), who + ": the pinned content identity admits");
+        r.pin = digest_of("another pack");
+        check(declined(open(*c.family, r), "pinned identity"), who + ": another pinned identity declines");
+        r.pin.reset();
+        r.checkpoint.reset();
+        check(declined(open(*c.family, r), "no checkpoint digest"), who + ": no checkpoint digest declines");
+    }
+    check(declined(open(*c.family, request_for(dir + "/absent.rotlut-pack", checkpoint, hy::Tier::fast)), "not an admissible rot-lut pack"),
+          who + ": a missing pack declines");
+    check(!open(*c.family, hy::Request{}).overlay.on() && open(*c.family, hy::Request{}).log.empty(), who + ": off opens nothing and records nothing");
+    // Exact role admission: a routed bank, a router, a wrong label, a second head.
+    {
+        const std::string bad = dir + "/" + who + "-routed.rotlut-pack";
+        (void)write_pack(bad, checkpoint, {{c.head, "head", 6U, 16U, 512U}, {c.routed, "expert", 6U}});
+        const Opened refused = open(*c.family, request_for(bad, checkpoint, hy::Tier::turbo));
+        check(declined(refused, "routed experts keep their") && refused.overlay.head() == nullptr && refused.overlay.sites().empty(),
+              who + ": a pack that codes a routed bank is refused as a whole (experts stay on their storage)");
+    }
+    {
+        const std::string bad = dir + "/" + who + "-routed-as-dense.rotlut-pack";
+        (void)write_pack(bad, checkpoint, {{c.routed, "dense", 6U}});
+        check(declined(open(*c.family, request_for(bad, checkpoint, hy::Tier::turbo)), "routed experts keep their"),
+              who + ": a routed bank under another label is still refused");
+    }
+    {
+        const std::string bad = dir + "/" + who + "-router.rotlut-pack";
+        (void)write_pack(bad, checkpoint, {{c.router, "dense", 6U}});
+        check(declined(open(*c.family, request_for(bad, checkpoint, hy::Tier::turbo)), "not a matrix of " + who), who + ": a router is not an overlay matrix");
+    }
+    {
+        const std::string bad = dir + "/" + who + "-label.rotlut-pack";
+        (void)write_pack(bad, checkpoint, {{c.dense, "head", 6U}});
+        check(declined(open(*c.family, request_for(bad, checkpoint, hy::Tier::turbo)), "is not the family role 'dense'"), who + ": a wrong role label declines");
+    }
+    {
+        const std::string bad = dir + "/" + who + "-heads.rotlut-pack";
+        const std::string second = c.head == "output.weight" ? std::string("lm_head.weight") : c.head + ".copy";
+        if (c.family->classify(second).role == hy::Role::head) {
+            (void)write_pack(bad, checkpoint, {{c.head, "head", 6U}, {second, "head", 6U}});
+            check(declined(open(*c.family, request_for(bad, checkpoint, hy::Tier::turbo)), "more than one vocabulary head"), who + ": two heads decline");
+        }
+    }
+    // A head coded for the drafter only: admitted under the drafter label, bound where the family has a draft pass.
+    {
+        const std::string draft = dir + "/" + who + "-draft-head.rotlut-pack";
+        (void)write_pack(draft, checkpoint, {{c.head, "drafter", 4U, 16U, 512U}});
+        profile::process_declines().clear();
+        const Opened d = open(*c.family, request_for(draft, checkpoint, hy::Tier::turbo));
+        const bool has_draft_site = c.family->launches(hy::Role::head, hy::Role::drafter);
+        check(d.overlay.on() && d.overlay.head() && d.overlay.head()->role == hy::Role::drafter && d.overlay.head()->family_role == hy::Role::head &&
+                  d.overlay.head()->bits == 4U && d.overlay.head()->bound == has_draft_site,
+              who + ": a drafter-labelled head is admitted for the draft pass");
+        check(has_draft_site ? d.log.empty() : d.log.find("role drafter has no " + who + " launch site") != std::string::npos,
+              who + ": a family without a draft head site records the drafter decline");
+        check(hy::route(d.overlay.head()->role, hy::Pass::decode, 1U, hy::WideRoute::off) == hy::Evaluation::incumbent &&
+                  hy::route(d.overlay.head()->role, hy::Pass::draft, 8U, hy::WideRoute::off) == hy::Evaluation::integer,
+              who + ": the target passes keep the incumbent head");
+    }
+}
+
+// The declared-shape rule, on a family that declares its head shape.
+hy::Site shaped(std::string_view tensor) {
+    hy::Site site = hy::classify_gguf_names(tensor);
+    if (site.role == hy::Role::head) site.rows = 32U, site.columns = 512U;
+    return site;
+}
+void test_shape(const std::string& dir, const wei::Digest256& checkpoint) {
+    const hy::Family family{"shaped", "native routed banks", shaped, hy::mask(hy::Role::head), 0};
+    const std::string bad = dir + "/shape-bad.rotlut-pack", good = dir + "/shape-good.rotlut-pack";
+    (void)write_pack(bad, checkpoint, {{"output.weight", "head", 6U, 16U, 512U}});
+    (void)write_pack(good, checkpoint, {{"output.weight", "head", 6U, 32U, 512U}});
+    check(declined(open(family, request_for(bad, checkpoint, hy::Tier::fast)), "is not the checkpoint's 32 x 512"), "a head of another shape declines");
+    check(open(family, request_for(good, checkpoint, hy::Tier::fast)).overlay.on(), "the declared shape admits");
+    const hy::Family none{"none", "native", nullptr, 0, 0};
+    check(declined(open(none, request_for(good, checkpoint, hy::Tier::fast)), "declares no tensor roles"), "a family without a naming map declines");
+}
+
+void test_decline_log(const std::string& pack6, const wei::Digest256& checkpoint) {
+    namespace mm = strix::minimax::hybrid_rot_lut;
+    profile::process_declines().clear();
+    // The resolver's tier record and the load's tier record are the same record: the process declines once.
+    const Env env{{hy::kPackEnv, pack6}, {hy::kCheckpointEnv, hex(checkpoint)}};
+    const hy::Resolution resolved = hy::resolve(mm::kFamily, lookup(env), profile::Name::standard, false);
+    std::ostringstream first, second;
+    check(resolved.decline && profile::record_decline(*resolved.decline, first), "the resolver's decline is recorded");
+    const hy::Overlay again = hy::Overlay::open(mm::kFamily, request_for(pack6, checkpoint, hy::Tier::exact), "phase=load rank=1", second);
+    check(!again.on() && second.str().empty() && profile::process_declines().snapshot().size() == 1U,
+          "the load meets the same refusal and does not record it twice");
+    check(first.str().rfind("strix-decline/v1 lever=hybrid_rot_lut requested=" + pack6 + " effective=incumbent origin=resolver", 0) == 0,
+          "strix-decline/v1 form");
+    profile::process_declines().clear();
+}
+
+}  // namespace
+
+int main() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("strix-hybrid-rot-lut-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+    const wei::Digest256 checkpoint = digest_of("hybrid rot-lut checkpoint");
+    try {
+        test_request();
+        test_route();
+        test_classify();
+        const std::string pack6 = (dir / "six.rotlut-pack").string(), pack46 = (dir / "mixed.rotlut-pack").string();
+        (void)write_pack(pack6, checkpoint, {{"lm_head.weight", "head", 6U}});
+        (void)write_pack(pack46, checkpoint, {{"lm_head.weight", "head", 6U}, {"model.language_model.layers.3.self_attn.q_proj.weight", "dense", 4U}});
+        test_tier(pack6, pack46, checkpoint);
+        test_resolver();
+        test_family({&strix::ds41::hybrid_rot_lut::kFamily, "output.weight", "blk.3.attn_q_b.weight", "blk.3.ffn_gate_shexp.weight", "",
+                     "blk.3.ffn_gate_exps.weight", "blk.3.ffn_gate_inp.weight"},
+                    dir.string(), checkpoint);
+        test_family({&strix::glm::hybrid_rot_lut::kFamily, "lm_head.weight", "model.language_model.layers.3.self_attn.q_proj.weight",
+                     "model.language_model.layers.9.mlp.shared_experts.gate_proj.weight",
+                     "model.language_model.layers.45.self_attn.q_proj.weight", "model.language_model.layers.9.mlp.experts.17.down_proj.weight",
+                     "model.language_model.layers.9.mlp.router.weight"},
+                    dir.string(), checkpoint);
+        test_family({&strix::minimax::hybrid_rot_lut::kFamily, "language_model.lm_head.weight",
+                     "language_model.model.layers.2.self_attn.o_proj.weight", "language_model.model.layers.5.mlp.shared_experts.down_proj.weight",
+                     "", "language_model.model.layers.5.mlp.experts.200.gate_proj.weight", "language_model.model.layers.5.mlp.router.weight"},
+                    dir.string(), checkpoint);
+        test_shape(dir.string(), checkpoint);
+        test_decline_log(pack6, checkpoint);
+    } catch (const std::exception& e) {
+        ++failures;
+        std::cerr << "FAIL: exception: " << e.what() << '\n';
+    }
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    if (failures != 0) {
+        std::cerr << failures << " failure(s)\n";
+        return 1;
+    }
+    std::cout << "hybrid rot-lut overlay: PASS\n";
+    return 0;
+}

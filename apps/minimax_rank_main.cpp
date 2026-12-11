@@ -77,6 +77,7 @@
 #include "../src/minimax/model_graph.hpp"
 #include "minimax/engine/mm_common.hpp"
 #include "minimax/engine/mm_defaults.hpp"
+#include "minimax/serve/minimax_dspark_policy.hpp"
 #include "strix/dist/communicator_hip.hpp"
 #include "xport/borrowed_transport.hpp"
 #include "strix/bp_codec.hpp"
@@ -788,12 +789,12 @@ std::vector<std::uint32_t> spec_session(mm::Engine& eng, ds::DeviceDrafter& dd, 
         ds::AutoRequest automatic;
         if (eng.rank() == 0) {
             ds::Features f;
-            if (g_auto_prior == ds::Prior::structural_v1 && prompt.size() < ds::long_prompt_tokens) {
+            if (g_auto_prior != ds::Prior::unqualified_v1 && prompt.size() < ds::long_prompt_tokens) {
                 if (!g_auto_tokenizer) g_auto_tokenizer = strix::minimax::serve::MinimaxTokenizer::load(g_auto_model + "/tokenizer.json");
                 f = ds::features(g_auto_tokenizer->decode(prompt, true));
             }
             automatic.admit({ds::Mode::automatic, true, 0, false, prompt.size(), prompt.size(),
-                             static_cast<std::uint64_t>(std::max(0, steps)), true, g_auto_prior, f});
+                             static_cast<std::uint64_t>(std::max(0, steps)), true, g_auto_prior, f, true});
             std::printf("rank %u %s: dspark auto %s prior %s\n", eng.rank(), name.c_str(), automatic.reason, ds::prior_name(g_auto_prior));
         }
         const auto action = eng.agree(automatic.state == ds::AutoRequest::State::active ? 1U : 0U);
@@ -2135,6 +2136,7 @@ int main(int argc, char** argv) {
     namespace kvp = strix::session::kv_precision;
     const auto kv_request = kvp::extract(argc, argv);
     const auto cut_args = cut_arguments(argc, argv);
+    (void)strix::minimax::defaults::apply_implicit_profile("rank", argc, argv);  // no --profile: the model's preset
     const bool print_config = strix::minimax::defaults::print_or_apply("rank", argc, argv);
     const auto kv = strix::minimax::defaults::rank_kv_resolution(kv_request, strix::envcfg::text);
     kvp::emit_receipt(kv);
@@ -2151,7 +2153,8 @@ int main(int argc, char** argv) {
         opt.model_dir = argv[1];
         g_auto_model = opt.model_dir;
         const auto auto_cli = strix::minimax::defaults::parse_cli("rank", std::vector<std::string>(argv + 1, argv + argc));
-        g_auto_prior = ds::parse_prior(auto_cli.dspark_prior.empty() ? ::strix::levers::raw("STRIX_MM_DSPARK_PRIOR") : auto_cli.dspark_prior.c_str());
+        g_auto_prior = ds::serve_prior(auto_cli.dspark_prior.empty() ? ::strix::levers::raw("STRIX_MM_DSPARK_PRIOR") : auto_cli.dspark_prior.c_str(),
+                                     strix::minimax::serve::serve_baseline([](const char* key) { return ::strix::levers::raw(key); }));
         opt.rank = static_cast<std::uint32_t>(std::stoul(argv[2]));
         opt.slots = 8;
         const std::string out_dir = argv[4];

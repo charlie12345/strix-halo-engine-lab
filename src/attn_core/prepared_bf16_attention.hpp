@@ -159,6 +159,17 @@ private:
     }
 };
 
+// Causal block form of a bidirectional block policy: the block's key range, tiles and loads are Base's, while row r
+// stops at its own position (mask::block_causal_row_range). A separate type: Base's kernels are unchanged.
+template <class Base>
+struct PreparedBf16CausalBlock : Base {
+    static_assert(requires(const typename Base::Args& a) { Base::key_range(a); }, "a bidirectional block policy");
+    static constexpr bool kCausalBlock = true;
+    __device__ static unsigned row_key_last(const typename Base::Args& a, unsigned row) {
+        return a.first_position + row;
+    }
+};
+
 // The relative bias projected inside the flash (dense::DenseProjectedBias) instead of read from a
 // [row][head][distance] image. Base is a PreparedBf16Policy without the image bias (WithBias false); its descriptor
 // is the incumbent one plus the projection (PreparedBf16Args and the policies that use it are unchanged). Same

@@ -33,19 +33,26 @@ struct ReplicaProxyConfig {
     std::string status_target = "/api/status";
     int connect_timeout_ms = 2000;
     int status_timeout_ms = 2000;
-    // Longest silence accepted from a replica on a forwarded request. 0 = no limit.
+    // Longest silence accepted from a replica on a forwarded request. optimal sets 60 s; explicit 0 = no limit.
     int idle_timeout_ms = 0;
     std::size_t affinity_entries = 4096;
     std::size_t block_bytes = 1024;
-    // count (default) = requests in flight; tokens = outstanding token estimates; priced = milliseconds from the
-    // prefill and decode ledgers and the live speed estimators. priced, the idle-peer guard and the slot cap are
-    // opt-in until a device run qualifies them.
+    // count = requests in flight; tokens = outstanding token estimates; priced = milliseconds from the prefill
+    // and decode ledgers and the live speed estimators. The CLI's default optimal preset enables priced, the
+    // idle-peer guard and the slot cap. Direct construction retains the incumbent settings below.
     WorkPolicy work = WorkPolicy::count;
     bool pair = false;  // use the pair capacity tie-break and report the active serving form
     // KV bytes reserved per estimated token at placement. 0 (default) = no KV is reserved, unless
     // kv_from_workers adopts the value the workers publish in their status capacity (`kv_bytes_per_token`).
     std::uint64_t kv_bytes_per_token = 0;
-    bool kv_from_workers = false;  // opt-in; a non-zero kv_bytes_per_token wins over the published value
+    bool kv_from_workers = false;  // enabled by optimal; a non-zero kv_bytes_per_token wins
+    // With kv_from_workers: adopt the published value only while every healthy worker publishes both
+    // `kv_bytes_per_token` and `kv_bytes_free`; otherwise reserve nothing, so a worker that publishes no KV is never
+    // excluded by the credit (the `--preset optimal` KV form, strix/serve/router_options.hpp).
+    bool kv_require_every_worker = false;
+    // Name of the policy preset the switches above came from (the CLI defaults to "optimal"), reported by
+    // GET /router/status. Reporting only: the switches themselves decide placement.
+    std::string policy_preset = "incumbent";
     bool idle_peer_guard = false;  // an idle replica takes a request from a busy replica that holds its prefix
     bool slot_cap = false;         // never forward more generation requests to a worker than its slots_total
     // Idle-peer guard: shortest matched prefix (estimated tokens) a busy holder keeps. 0 = by block size: one block
@@ -63,7 +70,7 @@ struct ReplicaProxyConfig {
     // workers' slots; 0 = no queue (a saturated placement is answered 503 at once).
     static constexpr std::size_t kAutoMaxQueued = static_cast<std::size_t>(-1);
     std::size_t max_queued = kAutoMaxQueued;
-    int queue_timeout_ms = 30000;      // longest wait for a slot; then 503 with Retry-After
+    int queue_timeout_ms = 180000;     // longest wait for a slot; then 503 with Retry-After
     // Shortest prompt first; each waited ms counts as this many fewer tokens. A short prompt's head start is bounded
     // by half of queue_timeout_ms.
     double queue_aging_tokens_per_ms = 8.0;
@@ -124,7 +131,7 @@ private:
     // Caller holds mutex_; returns whether the quarantine was applied.
     bool quarantine(std::size_t replica, std::uint64_t generation);
     // `turn`: the admission queue's turn of a waiting request. Its placement happens only while that turn is current.
-    Placed place(const RouteRequest& route, std::uint64_t excluded, std::optional<std::uint64_t> turn = {});
+    Placed place(RouteRequest& route, std::uint64_t excluded, std::optional<std::uint64_t> turn = {});
     void capacity_changed();  // caller holds mutex_: wakes the admission queue in step with the change
     [[nodiscard]] std::uint64_t kv_bytes_per_token() const;  // caller holds mutex_
     ReplicaState probe(std::size_t replica, const std::string& connect_host) const;

@@ -45,6 +45,28 @@ A captured graph MUST be bound to an allocation generation for every buffer whos
 
 Growing, replacing or repacking such a buffer MUST invalidate affected graph instances unless a supported graph-update path has been proven correct for the exact change.
 
+The explicit HIP serial graph prepares bound rot-lut dense and routed workspaces before
+capture, within the caller's workspace ceiling. A captured launch may reuse the reserved
+allocation but cannot grow it. The graph also records the binding registry epoch and refuses
+replay after any bind or unbind. Its trusted resource owner must retain the actual pack
+residency and exclude concurrent rebinding until graph destruction. These checks do not
+establish model qualification or enable a new graph default.
+The Qwen CLI accepts `--no-graph`: it selects eager serial execution and publishes zero
+for `STRIX_MTP_WINDOW_GRAPH`, `STRIX_MTP_COHORT_ACCEPT_GRAPH` and `STRIX_DFLASH_GRAPH` before their first read.
+The off switch wins over `--execution-mode graph` in either argument order, and drops the four
+graph memory ceilings of the command with it. A YaRN run admits the three zero values.
+
+The speculative verify-window graph and the fixed draft-chain graph (`STRIX_MTP_WINDOW_GRAPH`,
+default off) key their programs with the frontier as host scalars: the window launchers take
+row positions, state addresses and scan ranges computed on the host, and the chain launchers
+take the predictor positions. Such a program replays only at the frontier it was captured at,
+and the policy refuses any other (`mtp_window_graph_action`). Replay across an advancing
+frontier needs launchers that read the frontier from device memory at a fixed launch shape;
+naming the continuation packet in the key without those launchers would replay stale positions
+and is not admitted. A verify window that carries a step observer (the block drafter's tap
+rows) keeps the eager verifier for the same reason: its tap copies and their commit ledger run
+on the host after each step and are not part of a captured program.
+
 
 ## Buffer lifetime planning
 

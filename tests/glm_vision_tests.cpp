@@ -365,11 +365,12 @@ void test_encode_and_project() {
     CHECK(throws([&] { (void)unbound.project_f32(hidden, g, enc); }, "before bind"));
     CHECK(sep.adapter.projector_linears().size() == 5 && unbound.projector_linears().empty());
 
-    // The device towers refuse this tower: it runs on the host reference.
+    // Per-head q/k norm is no longer what keeps this tower off the HIP runner (the serve binding of this family still
+    // constructs the host reference).
     vision::EncoderConfig device_shape = ec;
     device_shape.width = 128;  // head dimension 64, a shape the device plan takes
     std::string why;
-    CHECK(!vision::hip_supported(device_shape, &why) && why.find("q/k norm") != std::string::npos);
+    CHECK(device_shape.qk_norm && (vision::hip_supported(device_shape, &why) || why.find("q/k norm") == std::string::npos));
 
     // The diagnostic FP16 arm is another recipe: other rows, another identity.
     glm::VisionRecipe f16;

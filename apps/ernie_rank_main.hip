@@ -12,9 +12,11 @@
 // Prints per chat: prefill rows, TTFT, decode tok/s, ids and the count equal to EXPECT (host ids), and the seam
 // digest (sum / sum of squares of the FP32 seam rows of the first prompt window) on both ranks.
 #include "ernie/hip/rank_device.hpp"
+#include "ernie/hip/rot_lut_device.hpp"
 #include "strix/serve/sampling_cli.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "ernie/hip/dspark/ernie_dspark_binding.hpp"
+#include "ernie/hip/tp_pair_link.hpp"
 #include "ernie/hip/tp_rank.hpp"
 #include "strix/ernie/tp_speculation.hpp"
 #include "strix/dist/open_transport.hpp"
@@ -23,6 +25,7 @@
 #include "core/sha256.hpp"
 #include "strix/ernie/inventory.hpp"
 #include "strix/ernie/pair_speculation.hpp"
+#include "strix/ernie/rot_lut.hpp"
 #include "strix/pair/link.hpp"
 
 #include <hip/hip_runtime.h>
@@ -35,6 +38,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <span>
 #include <sstream>
@@ -467,14 +471,7 @@ int decode_timing(dev::HipRank& device, const std::vector<unsigned>& lengths, un
 // With the drafter (the pair's --draft resolver, default on; --draft off / --draft-depth 0: plain rounds above): the head
 // whole on both ranks (the drafter reads the whole lm_head), DSpark on rank 0, the shared cohort on rank 0 over the shared
 // speculative pair round and pair_follow on rank 1 (include/strix/ernie/tp_speculation.hpp). Same ids as plain greedy.
-struct LateGather {  // the gather callback bound once the pair transport is open (after the load)
-    strix::xport::tp_gather::HipPairGather* gather = nullptr;
-    static void fn(void* ctx, void* stream, void* slots, std::size_t slot_bytes, std::size_t bytes) {
-        auto* self = static_cast<LateGather*>(ctx);
-        if (self->gather == nullptr) throw std::logic_error("ernie tp: gather before the pair transport opened");
-        strix::xport::tp_gather::HipPairGather::Link::fn(&self->gather->link(), stream, slots, slot_bytes, bytes);
-    }
-};
+using dev::LateGather;  // the gather callback bound once the pair transport is open (ernie/hip/tp_pair_link.hpp)
 
 int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigned generate,
            const pr::RankOptions& plan, strix::dist::OpenedTransport opened,
@@ -489,8 +486,10 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
     const bool witness = strix::envcfg::flag("STRIX_ERNIE_TP_PREFILL_WITNESS", false);
     if (witness && pair_rounds) throw std::invalid_argument("TP prefill witness requires greedy decode with --draft off");
     const auto t_load = clock_type::now();
+    const unsigned prefill_rows = dev::TpRank::prefill_rows_from_env();
     dev::TpRank device(rank, settings.model, settings.context, strix::pair::GatherFn{&late, &LateGather::fn}, stream,
-                       speculate, plan.wide_prefill, plan.split_head, settings.prompt_e4m3_f16);
+                       speculate, plan.wide_prefill, plan.split_head, settings.prompt_e4m3_f16, prefill_rows,
+                       settings.decoded_tile, settings.index_bf16);
     dev::StepClock prefill_clock;
     const bool profile_prefill = strix::env_flag_default_off("STRIX_ERNIE_PAIR_PROFILE");
     if (profile_prefill) device.profile_prefill(&prefill_clock);
@@ -501,12 +500,13 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
     std::fflush(stdout);
     if (!opened.receipt.empty()) std::printf("rank%u tp transport: %s\n", rank, opened.receipt.c_str());
     auto tpg = std::make_unique<strix::xport::tp_gather::HipPairGather>(std::move(opened), rank,
-        dev::TpRank::gather_bytes(plan.wide_prefill), stream, plan.channel);
+        dev::TpRank::gather_bytes(plan.wide_prefill, prefill_rows), stream, plan.channel);
     late.gather = tpg.get();
+    std::uint64_t control = std::uint64_t{1} << 32U;  // one control sequence for every host message of the pair
+    dev::agree_tp_prefill_rows(*tpg, control, prefill_rows);
     const strix::dist::PairAbortOnUnwind abort_on_failure(&tpg->host_transport(), rank);
     std::printf("rank%u tp route: %s draft=%s prefill=%s\n", rank, strix::pair::gather_route_name(tpg->link().route()),
                 rank == 0U ? draft_mode.c_str() : pair_rounds ? "follow" : "off", plan.wide_prefill ? "wide" : "small");
-    std::uint64_t control = std::uint64_t{1} << 32U;  // one control sequence for every host message of the pair
     const strix::spec::pair_round::Exchange exchange = [&](const std::uint8_t* mine, std::uint8_t* peer) {
         tpg->exchange_control(mine, peer, strix::spec::pair_round::kMessageBytes, control++);
     };
@@ -711,6 +711,12 @@ int run(int argc, char** argv) {
         throw std::invalid_argument("usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--kv native|bf16] [--expert-pack FILE]"
                                     " [--tp|--layer-cut] [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
 
+    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against this rank's checkpoint. The head
+    // stage binds on the rank that owns the whole head (ernie/hip/rot_lut_device.hpp); the other stage classes, and
+    // every class on the tensor-parallel pair, are declined by name (strix/ernie/rot_lut.hpp).
+    const auto rot_lut = strix::ernie::bind_rot_lut_pack(settings.model, settings.product.profile, std::cerr);
+    // The other shared multipliers (paged KV, burst gear, paged lookup) have no binding here: refused or recorded.
+    strix::ernie::require_unbound_levers(settings.product.profile, std::cerr);
     pr::resolve_settings(settings);
     for (const auto& c : chats)
         if (c.prompt.empty() || c.prompt.size() + generate > settings.context)
@@ -735,7 +741,9 @@ int run(int argc, char** argv) {
                          (settings.draft_depth != 0U && pr::draft_mode(settings) != "off"),
             .split_head = strix::envcfg::flag("STRIX_ERNIE_TP_HEAD_SPLIT", true),
             .context = settings.context,
-            .prompt_program = pr::prompt_program(settings),
+            // Prompt program, resolved prefill tiles and the bound rot-lut pack: ranks that differ refuse the hello.
+            .prompt_program = pr::pair_arithmetic(settings, rot_lut.enabled() ? std::string_view(rot_lut.summary.tag)
+                                                                              : std::string_view{}),
         };
         const char* tp_transport = layout == pr::RankLayout::tensor ? strix::envcfg::text("STRIX_TP_TRANSPORT") : nullptr;
         const auto t_link = clock_type::now();
@@ -745,9 +753,19 @@ int run(int argc, char** argv) {
         std::printf("rank%u pair layout=%s link_s=%.1f\n", rank, pr::rank_layout_name(plan.layout).data(),
                     ms_since(t_link) / 1000.0);
         if (plan.layout == pr::RankLayout::tensor) {
-            std::printf("rank%u pair arithmetic=checkpoint-order%s%s\n", rank,
-                        settings.decoded_tile ? " decoded_tile=provisional-declined" : "",
+            // The TP pair has no qualification of a prefill tile admitted as a provisional tier cell: both ranks decline
+            // the same cells (they resolved the same profile) and run the checkpoint-order rows. An explicit
+            // --prompt-e4m3-f16 1 keeps its TP binding.
+            const bool program_before = settings.prompt_e4m3_f16;
+            (void)pr::decline_provisional_prefill(settings, "the tensor-parallel pair runs the checkpoint-order rows",
+                                                  std::cerr);
+            // The line states what TpRank is handed below (the resolved cells), not the environment.
+            std::printf("rank%u pair arithmetic=%s%s%s%s\n", rank,
+                        settings.decoded_tile ? "decoded-tile" : "checkpoint-order",
+                        settings.decoded_tile && settings.index_bf16 ? " index=bf16" : "",
+                        program_before && !settings.prompt_e4m3_f16 ? " provisional_prefill=incumbent" : "",
                         settings.prompt_e4m3_f16 ? " prompt=e4m3-prompt-f16-v1" : "");
+            dev::decline_rot_lut_route(rot_lut, "the tensor-parallel pair has no rot-lut stage form", std::cerr);
             return tp_run(settings, chats, generate, plan, std::move(opened), sampling_policy);
         }
         link = std::move(opened.host);
@@ -786,6 +804,7 @@ int run(int argc, char** argv) {
     std::fprintf(stderr, "ernie prefill_program=%llu\n", static_cast<unsigned long long>(pr::prompt_program(settings)));
     const auto t_load = clock_type::now();
     dev::HipRank device(settings, std::move(probe));
+    const dev::RankRotLut rot_lut_device(device, rot_lut, std::cerr);
     std::printf("ernie rank %u expert_storage %s\n", rank, settings.expert_pack.empty() ? "checkpoint" : "sp2");
     std::printf("ernie rank %u ready layers [%u, %u) device GiB=%.2f load s=%.1f epoch_ms=%lld\n", rank, device.first(), device.last(),
                 double(device.weights().device_bytes()) / 1073741824.0, ms_since(t_load) / 1000.0,

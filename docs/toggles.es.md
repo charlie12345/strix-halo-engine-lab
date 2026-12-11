@@ -109,6 +109,7 @@ Las tablas listan los flags seleccionados. La lista completa de variables de ent
 | `--profile exact\|fast` | qwen (apps decode y spec HIP 27B) | `exact` (= `default`) | Palabra de nivel; `exact` no cambia nada. `fast` elige ventanas de prefill FAST anchas de 64 filas cuando pase su gate compuesto; hasta entonces queda pendiente (se informa, no se aplica) salvo `--allow-pending`. `--wide N` / `--prefill-rows N` mandan sobre la palabra. | App pair: sin enlazar (su `--wide 512` ya es la clase FAST). |
 | `--vision FILE` | deepseek serve (rank 0) | desactivado | Entrada de imágenes: carga el GGUF de visión y acepta partes `image_url`. Requiere `--prefill-path device`. [Entrada de imágenes](engine/vision.es.md). | - |
 | `STRIX_VISION_RESIDENT` | deepseek serve | 1 | `1`: la torre de imagen se sube al arrancar; `0`: con la primera imagen. | `0` para dejar la memoria libre hasta que llegue una imagen. |
+| `STRIX_VISION_CPU` | glm serve (rank 0), `strix-glm5-vision-hip` | 0 | `1`: la torre de imagen se ejecuta en la referencia FP32 de CPU (`vision-ref-f32`) donde se usaría la torre en dispositivo (`--profile fast` / `turbo`, clase FAST). | `1` para restaurar las filas de referencia. |
 | `STRIX_VISION_CACHE_MIB` | deepseek serve | 256 | Tamaño en MiB de la caché de embeddings de imagen; `0` desactiva el almacenamiento. | Mayor si las mismas imágenes se repiten. |
 
 ### Decode, MTP y DSpark
@@ -131,7 +132,7 @@ Las tablas listan los flags seleccionados. La lista completa de variables de ent
 |---|---|---|---|---|
 | `--transport usb4auto\|usb4gpu` (prefill: `usb4-auto`\|`usb4-gpu`) | deepseek pair | `usb4auto` | Transporte USB4. `usb4gpu` usa streams GPU-direct cuando el driver los ofrece; si no, la ruta por host. | Otras interconexiones necesitan su propio transporte. |
 | `--peer-timeout` | deepseek serve | 120 | Segundos de espera al peer. | Más alto en enlaces lentos. |
-| `--transport usb4gpu\|usb4auto\|usb4-auto\|tcp`, `STRIX_QWEN_PF_PIPE_TRANSPORT` | qwen pair prefill | `usb4gpu` | Los payloads grandes del seam usan el router del communicator; control/CRC/ACK siguen por host. `usb4auto` o `usb4-auto` fuerza host. Ambos ranks deben coincidir. Gates nativos bit a bit/TTFT pendientes. | [Evidencia de rutas](coord/transport-routing.md). |
+| `--transport usb4gpu\|usb4auto\|usb4-auto\|tcp`, `STRIX_QWEN_PF_PIPE_TRANSPORT` | qwen pair prefill | `usb4auto` | La ruta host USB4 en franjas, la del recibo de dispositivo de dos nodos (tokens idénticos a un nodo). `usb4gpu` envía los payloads grandes del seam por el router del communicator con control/CRC/ACK por host; sus gates nativos bit a bit/TTFT siguen pendientes. Ambos ranks deben coincidir. | [Evidencia de rutas](coord/transport-routing.md). |
 | `--transport usb4gpu\|usb4-auto` | minimax serve | `usb4gpu` | GPU-direct con router para mensajes grandes; host para ≤64 KiB y fallback sin streams directos. Mantiene XFER de decode; PFX solo en rank. `usb4-auto` fuerza host y conserva la ruta cualificada de caché de sesiones. | [Regímenes y límites](coord/transport-routing.md). |
 | `--tp-attention`, `--no-tp-attention` | deepseek | on | Reparte la atención entre los dos ranks. | Off cuando el enlace es lento frente al cómputo. |
 | `--engram-direct`, `--engram-mapped` | deepseek | `direct` | Acceso a la tabla engram. | `mapped` cuando falta memoria. |

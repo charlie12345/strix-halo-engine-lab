@@ -39,6 +39,7 @@ struct ReplicaState {
     // Published by the worker in its status capacity (`kv_bytes_per_token`, `kv_bytes_total`); 0 = not published.
     std::uint64_t kv_bytes_per_token = 0;
     std::uint64_t kv_bytes_total = 0;
+    std::uint64_t context_tokens = 0; // published context limit; 0 = unknown
 };
 
 struct RouteRequest {
@@ -53,7 +54,14 @@ struct RouteRequest {
     // request (model list, capabilities, a session command): it is placed by the same affinity and load rules, but
     // it neither counts toward nor waits on the slot cap, reserves no KV and enters no ledger.
     bool holds_slot = true;
+    // Media parts of the request (inline payloads and remote image parts), each priced at kRouteMediaTokenEstimate.
+    std::uint64_t media_parts = 0;
+    // Estimated credit: clamp to the selected worker's context or pool before reserving. The front end records
+    // the selected byte count in kv_bytes_required for finished(), so a later status refresh cannot change it.
+    std::uint64_t kv_bytes_per_token = 0;
 };
+
+[[nodiscard]] std::uint64_t estimated_kv_bytes(const RouteRequest& request, const ReplicaState& worker) noexcept;
 
 inline constexpr std::size_t kNoReplica = static_cast<std::size_t>(-1);
 
@@ -339,7 +347,16 @@ private:
 // nullopt when the body is not a JSON object.
 [[nodiscard]] std::optional<ReplicaState> replica_state_from_status(std::string_view status_json);
 
+// Prompt rows one media part (an image) is priced at by route_request_from_http: the router does not decode the image,
+// and a worker turns it into a few hundred to about a thousand embedding rows whatever its encoded byte size.
+inline constexpr std::uint64_t kRouteMediaTokenEstimate = 768;
+
 // The routing view of one API request. `storage` owns the bytes the returned views point into.
+// Inline media (a base64 data URL, an Anthropic base64 source, or a long string of base64 characters only) enters
+// `storage.prompt` as a digest of its bytes ("strix-media:<32 hex>:<byte count>"), not as its text: the key keeps the
+// identity of the image, so equal leading images still share a prefix, and the token estimate counts
+// kRouteMediaTokenEstimate per media part instead of a quarter of the encoded bytes. A request without media gets
+// the bytes it always had.
 struct RouteKeyStorage { std::string session, prompt; };
 [[nodiscard]] RouteRequest route_request_from_http(std::string_view path, std::string_view session_header,
     std::string_view body, RouteKeyStorage& storage);

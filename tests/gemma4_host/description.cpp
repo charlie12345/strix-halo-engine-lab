@@ -164,7 +164,7 @@ int main() {
             "x = { a = 1 }\n[x]\nb = 2", "x = 'unfinished", "x = [\n1,\n",
             "x = \"bad\\q\"", "x = \"unfinished", "x = \"a\"junk",
             "x = \"\x01\"", "x =", "= 1", "a..b = 1", "a. = 1", "[[a]]", "[a]junk", "[a", "x 1",
-            "\"key\" = 1", "x = \"\"\"multiline\"\"\"", "x = '''multiline'''"})
+            "\"\" = 1", "'x' = 1\nx = 2", "x =\"\"\"multiline\"\"\"", "x = '''multiline'''"})
             rejected<std::invalid_argument>([&] { (void)md::parse(schema + bad); }, "model description line ");
         const auto positive = md::parse(schema + "# comment\nx = \"a#b\\\"c\\\\d\\n\\r\\t\" # comment\n"
             "y = [+1, -2, 0,]\nz = [1.0, 2e0]\nb = [true, false]\ne = []\n[t]\na.b = 2\n");

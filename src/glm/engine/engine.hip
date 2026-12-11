@@ -670,6 +670,23 @@ void Engine::Impl::bind_hc_bank() {
 // attention linears. Declines to the trellis incumbent, with a receipt line, whenever the pack is absent, not the pinned
 // one, lacks a tensor in the expected geometry or the device has no room for it; nothing is half bound. Runs after the
 // planned load (its parity check covers the trellis allocations only).
+// ---- STRIX_HYBRID_ROT_LUT_PACK: this rank's vocabulary slice of the overlay's head (shared contract and launch) --------
+// Every refusal is a strix-decline/v1 record of the shared contract; the trellis head then serves every pass.
+void Engine::Impl::bind_hybrid_rot_lut() {
+    namespace hy = ::strix::weight::hybrid_rot_lut;
+    const hy::Request& request = hy::process_request();
+    if (!request.on() || head.prepared == nullptr || lib.planning()) return;
+    const std::string regime = ::strix::profile::decline_regime("load", 0U, 0U, {}, opt.rank);
+    hybrid = ::strix::hip_rot_lut::HybridDevice::open(glm::hybrid_rot_lut::kFamily, request, regime,
+                                                      hy::kIntegerRows, std::cerr);
+    hybrid_head = hybrid.head_window(kVocab, kHidden, vocab0, vocab_n, std::cerr);
+    if (!hybrid_head) return;
+    std::printf("rank %u: hybrid rot-lut head on (%s, vocabulary [%u, +%u), serves %s, +%.3f GiB resident next to the trellis "
+                "image; routed experts unchanged)\n", opt.rank, hybrid.tag().c_str(), vocab0, vocab_n,
+                std::string(hy::role_name(hybrid_head.role)).c_str(), static_cast<double>(hybrid.device_bytes()) / 1073741824.0);
+    std::fflush(stdout);
+}
+
 void Engine::Impl::bind_sp4_decode() {
     namespace sa = strix::glm::sp4attn;
     namespace w = strix::weight;
@@ -1378,6 +1395,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
     if (load_limit) monitor->set_max_gtt_used(0);
     bind_sp4_decode();
     bind_hc_bank();
+    bind_hybrid_rot_lut();
     monitor->phase("ready");
     loaded = true;
     if (make_prefill || (pf_installed && pf)) vote_prefill_install([&] {

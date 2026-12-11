@@ -1,10 +1,13 @@
 #pragma once
 #include "minimax/dspark/minimax_auto.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/minimax/model_assets.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/serve/pair_lane_spec.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -16,6 +19,26 @@ inline std::string serve_draft_dir(const std::string& model, std::string directo
     if (exl3) return model + "/dspark";
     if (mode == dspark::Mode::off) return {};
     return assets::discover_draft_dir(model).string();
+}
+
+// Baseline mode of the served routes (STRIX_MM_BASELINE / STRIX_BASELINE): the serving defaults below keep their
+// incumbent values.
+template <class Env>
+[[nodiscard]] bool serve_baseline(Env env) {
+    return envcfg::parse_flag(env("STRIX_MM_BASELINE"), false, EnvFlagMatch::exact) ||
+           envcfg::parse_flag(env("STRIX_BASELINE"), false, EnvFlagMatch::exact);
+}
+
+[[nodiscard]] inline bool serve_grouped_draft(const char* setting, bool baseline) {
+    return envcfg::parse_flag(setting, !baseline, EnvFlagMatch::exact);
+}
+
+[[nodiscard]] inline bool serve_long_prompt_contexts(const char* setting, bool baseline) {
+    return envcfg::parse_flag(setting, !baseline, EnvFlagMatch::exact);
+}
+
+[[nodiscard]] inline bool serve_append_sync(const char* setting, bool baseline) {
+    return envcfg::parse_flag(setting, baseline, EnvFlagMatch::exact);
 }
 
 struct PairDraftPolicy {
@@ -37,7 +60,16 @@ template <class Env>
         (mode == dspark::Mode::automatic && prior != dspark::Prior::unqualified_v1);
     const char* refusal = sv::pair_drafter_refusal(slots, cohort, drafter_enabled, assets_present,
                                                  !inflight || std::string_view(inflight) != "0");
-    const auto lanes = sv::opt_in_pair_lane_spec(kLaneSpecEnv, env(kLaneSpecEnv), env(sv::kPairLaneSpecRegimeEnv), refusal);
+    // The shared lane-speculation regime is the serving default: an unset STRIX_SERVE_MIXED_ROUNDS speculates where the
+    // pair can draft (cohort route, drafter and assets, context capacity) and keeps the legacy schedule elsewhere
+    // without a decline record. STRIX_SERVE_MIXED_ROUNDS=0, STRIX_MM_SERVE_LANE_SPEC=0 or baseline mode keep legacy.
+    const char* regime = env(sv::kPairLaneSpecRegimeEnv);
+    const bool regime_default = (regime == nullptr || *regime == '\0') && !serve_baseline(env);
+    const char* lane_value = env(kLaneSpecEnv);
+    auto lanes = sv::opt_in_pair_lane_spec(kLaneSpecEnv, lane_value, regime_default ? "1" : regime, refusal);
+    // A refusal is a decline of a regime the operator asked for. Under the default nobody asked: an unavailable
+    // drafter or an explicit STRIX_MM_SERVE_LANE_SPEC (0, plain or 1) is the selection itself, not a decline.
+    if (regime_default) lanes.refusal = nullptr;
     const auto configured = lanes.mode == sv::PairLaneSpec::legacy ? dspark::parse_inflight(inflight) :
         dspark::parse_inflight(inflight, sv::kPairLaneSpecSlots, slots);
     const auto cap = sv::pair_drafter_inflight_cap(env(sv::kDrafterInflightEnv));

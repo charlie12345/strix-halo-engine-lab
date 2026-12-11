@@ -193,7 +193,7 @@ int main() try {
     {Fixture f;auto a=f.submit(p);f.finish(a);auto b=f.submit(p,sv::CacheRetention::no_store);f.finish(b);
      need(b->stats().cached_tokens==8 && f.lead->runtime().cache_entries()==0,"no-store consumes but never retains descriptor");
      auto c=f.submit(p);f.finish(c);need(!c->stats().cached_tokens,"no-store leaves no new resident index");}
-    {Fixture f(true,true);auto a=f.submit(p);f.finish(a);auto b=f.submit(p);f.finish(b);
+    {Fixture f(true,true);auto a=f.submit(p,sv::CacheRetention::server_policy,3);f.finish(a);auto b=f.submit(p,sv::CacheRetention::server_policy,3);f.finish(b);
      need(!b->stats().cached_tokens && f.pair.writes==18,"unqualified drafter context cold");}
     {
         // Direct production runtime/cache/adapter seam fills two FREE slots,
@@ -238,7 +238,8 @@ int main() try {
         unsigned calls=0;
         service.execute=[&](const auto&,const auto&) {
             need(f.lead->runtime().cache_entries()==0,"admin invalidates before state work");++calls;
-            for(auto& image:f.pair.image)image.clear();for(auto& image:f.pair.other.image)image.clear();
+            for(auto& image:f.pair.image)image.clear();
+            for(auto& image:f.pair.other.image)image.clear();
             return sv::Json::object();
         };
         auto task=std::make_shared<ms::SessionTasks::Task>();task->body="{}";

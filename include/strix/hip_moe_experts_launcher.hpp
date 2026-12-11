@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/moe_routed_merge.hpp"
 #include "strix/execution_binding.hpp"
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
@@ -50,6 +51,11 @@ struct HipMoeExpertsLauncherConfig {
     // kFastPrefillMoeKQuant (FAST opt-in, unqualified): the full-T exact prefill rows step runs the K-quant FP16 WMMA
     // envelope (known_rows::enqueue_kquant_prompt) on the same rows, admission and status publication.
     bool prompt_kquant_wmma = false;
+    // PF-2 (STRIX_QPF2K_MOE_FUSED_INJECT=1, EXACT schedule): the prefill owner armed this K-quant prompt step, whose
+    // one-pass call may leave its routed merge to the folded HC inject + norm step
+    // (moe_experts_known_prefill_deferred_merge). Set per step by the owner only; a step the envelope does not run, a
+    // multi-pass step or an unadmitted geometry keeps its own merge launch.
+    bool prompt_defer_routed_merge = false;
     // The known prefill plan's A8 envelope step scope (CompiledKnownPrefixPrefill::a8_envelope_min_rows, 0 = every
     // step): an A8 envelope union step of fewer rows runs the serial A8 launcher. The launcher refuses a value that
     // differs from the process scope (q51_known_rows::a8_envelope_min_rows_requested).
@@ -156,6 +162,21 @@ void moe_experts_known_prefill_exact_rows_preflight(std::span<const ExecutionDis
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial);
 void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial);
+// PF-2 routed merge handoff (strix/moe_routed_merge.hpp). After moe_experts_known_prefill_exact_rows_launch with
+// prompt_defer_routed_merge, the step's merge may be pending: its routed rows are unwritten and its status unpublished.
+// The owner ends it before anything reads those rows: _fused after qpf2k's folded HC prologue ran it (publishes the
+// step status), _combine after the fused MoE combine ran it (below), _flush to launch the standalone merge and publish
+// (the incumbent order), _drop when the run failed.
+[[nodiscard]] const moe_merge::DeferredMerge* moe_experts_known_prefill_deferred_merge() noexcept;
+void moe_experts_known_prefill_deferred_merge_fused();
+bool moe_experts_known_prefill_deferred_merge_flush();
+// The combine step takes the pending merge: one launch of routed top-k merge + shared add writes the combined rows
+// (the bits of the standalone merge followed by the combine launch; src/moe_core/routed_merge_combine.inc) and the
+// step status is published. The views are the combine's own (shared, routed, output; row r at base + r * stride).
+// Returns nullptr when launched; otherwise the reason (static text), with nothing enqueued and the merge still pending.
+[[nodiscard]] const char* moe_experts_known_prefill_deferred_merge_combine(const void* shared, std::uint64_t shared_stride,
+    const void* routed, std::uint64_t routed_stride, void* combined, std::uint64_t combined_stride, std::uint32_t rows);
+void moe_experts_known_prefill_deferred_merge_drop() noexcept;
 // The routed rows step with the MoE-combine rows step that follows it folded into the commit
 // (STRIX_WINDOW_COMMIT_COMBINE=1): `combine_*` are the combine step's admitted views (shared, routed, output),
 // `before_commit` runs on the host just before the commit is enqueued (the window joins the shared-expert
@@ -246,5 +267,47 @@ struct Result {
 };
 [[nodiscard]] Result run(const Case& c, std::uint64_t seed);
 }  // namespace moe_wave_rows_probe
+
+// Grouped rot-lut rows probe: the rot-lut weight-operand trait of the exact window union
+// (src/moe_core/hip_moe_rot_lut_rows.inc) against the plain step of every row (the per-token rot-lut chain of the
+// routed experts), on random banks, rows and routes on the current device. Every [gate | up] slot after the
+// activation and every FP32 accumulation must agree byte for byte: one identity for a token, a window and a cohort,
+// for the grouped step's fused and separate launches, and for the plain step's fused and separate gate / up /
+// activation launches.
+namespace moe_rot_lut_rows_probe {
+struct Case {
+    std::uint32_t gate_up_bits = 4;  // 4 or 6 (rot-lut4-g32-v1 / rot-lut6-g32-v1)
+    std::uint32_t down_bits = 4;
+    std::uint32_t hidden = 0;        // multiples of 256
+    std::uint32_t intermediate = 0;
+    std::uint32_t experts = 0;
+    std::uint32_t top_k = 0;         // distinct experts per row
+    std::uint32_t rows = 0;          // rows of the step (1 .. the cohort operator's row limit)
+    bool cohort = false;             // independent row bases (the cohort address form) instead of strided rows
+    std::uint32_t up_bits = 0;       // width of the up bank when it differs from the gate bank (0: gate_up_bits)
+};
+struct Result {
+    std::uint32_t status = 0;         // the plan's status word (0 = valid routes)
+    std::uint32_t touched = 0;        // touched experts of the step
+    std::uint32_t maximum_pairs = 0;  // pairs of the most used expert
+    std::uint64_t slot_bytes = 0;
+    std::uint64_t slot_differing_bytes = 0;
+    std::uint64_t output_bytes = 0;
+    std::uint64_t output_differing_bytes = 0;
+    // The plain step's fused gate / up / activation launch (hip_rot_lut::routed_gate_up_activation) against its three
+    // separate launches (routed_gate_up, the family's activation kernel), same slots and accumulations.
+    std::uint64_t unfused_slot_differing_bytes = 0;
+    std::uint64_t unfused_output_differing_bytes = 0;
+    // The separate launches of the grouped step (the off arm of STRIX_ROT_LUT_ROWS_FUSED: gate, up, the family's
+    // activation, the row-band down) against the plain step; slot_differing_bytes / output_differing_bytes above are
+    // the fused launches (gate / up / activation in one, down by touched expert, sum and commit in one).
+    std::uint64_t separate_slot_differing_bytes = 0;
+    std::uint64_t separate_output_differing_bytes = 0;
+    // The BF16 rows of the fused sum-and-commit launch against the family's commit kernel on the separate arm.
+    std::uint64_t commit_bytes = 0;
+    std::uint64_t commit_differing_bytes = 0;
+};
+[[nodiscard]] Result run(const Case& c, std::uint64_t seed);
+}  // namespace moe_rot_lut_rows_probe
 
 }  // namespace strix

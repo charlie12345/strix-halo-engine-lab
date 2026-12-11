@@ -18,13 +18,13 @@
 // on its skip paths instead (known_moe_prefill_merge_kernel_z: header[0] or the row status set, or an invalid route), where
 // the base merge returns without a store. A successful row is overwritten by the merge in both paths, so the view holds the
 // same bytes after the merge in every case (only when clear_words == hidden, i.e. exactly the words the merge covers).
-inline bool& prefill_certificate_flag(){static thread_local bool v=false;return v;}
-inline bool& prefill_clear_skipped_flag(){static thread_local bool v=false;return v;}
-inline int& prefill_route_override(){static int v=-1;return v;}
-inline ::strix::moe_core::RoutePrune& prefill_route_prune_slot(){static thread_local ::strix::moe_core::RoutePrune v{};return v;}
+STRIX_MOE_PREFILL_SHARED_STATE(inline bool& prefill_certificate_flag(){static thread_local bool v=false;return v;})
+STRIX_MOE_PREFILL_SHARED_STATE(inline bool& prefill_clear_skipped_flag(){static thread_local bool v=false;return v;})
+STRIX_MOE_PREFILL_SHARED_STATE(inline int& prefill_route_override(){static int v=-1;return v;})
+STRIX_MOE_PREFILL_SHARED_STATE(inline ::strix::moe_core::RoutePrune& prefill_route_prune_slot(){static thread_local ::strix::moe_core::RoutePrune v{};return v;})
 inline ::strix::moe_core::RoutePrune prefill_route_prune_state(){return prefill_route_prune_slot();}
 // Per-call (this thread): bit 1 DA16, bit 2 ROUTE defaulted ON but off for this GSQ call (see enqueue_prefill).
-inline unsigned& prefill_moe_gsq_off(){static thread_local unsigned v=0U;return v;}
+STRIX_MOE_PREFILL_SHARED_STATE(inline unsigned& prefill_moe_gsq_off(){static thread_local unsigned v=0U;return v;})
 inline unsigned prefill_route() {
     static const unsigned env=[]{
         const char* v=::strix::qpf2k::raw("STRIX_QPF2K_MOE_ROUTE");
@@ -48,6 +48,7 @@ inline unsigned prefill_route() {
 // input rows, top_k <= 32 (host checks; else the base prologue runs). clear16: the clear view is 16-byte aligned and
 // clear_words % 4 == 0 (else the base clear loop, same words).
 constexpr unsigned route_prologue_chunks=(max_hidden/8U+255U)/256U;
+#if STRIX_KR_PART(0)  // not a template: both entries are defined by the part that launches them (hip_moe_q4k_a8_known_rows.hip)
 __global__ __launch_bounds__(256) void f16_prefill_prologue_v2(PrefillRows v,unsigned hidden,unsigned top_k,unsigned experts,
     unsigned clear_words,uint4* a16,unsigned clear16) {
     const unsigned r=blockIdx.x,t=threadIdx.x,n16=hidden/8U;
@@ -124,10 +125,11 @@ __global__ __launch_bounds__(256) void f16_prefill_prologue_v2_certificate(Prefi
 #pragma unroll
     for(unsigned j=0;j<route_prologue_chunks;++j){const unsigned k=t+256U*j;if(k<n16)out[k]=f16_from_bf16(x[j],scale);}
 }
+#endif
 // Scratch is a pre-reserved capacity pool. PackedPlan::scratch_bytes keeps the historical layout:
 // fail, status, repeat[512], blockcount[ceil(capacity*10/2048)][512]; only the header is cleared per call.
 inline unsigned csr_mw_blocks_max(){return PrefillCsrPlan::blocks_for(prefill_pool_rows(),PrefillCsrPolicy::kTopK);}
-inline unsigned* csr_mw_scratch(bool setup = false) {
+STRIX_MOE_PREFILL_SHARED_STATE(inline unsigned* csr_mw_scratch(bool setup = false) {
     static HipPrefillPool pool;
     return static_cast<unsigned*>(pool.get(PrefillCsrPlan::scratch_bytes(prefill_pool_rows()),"CSR scratch",setup));
-}
+})

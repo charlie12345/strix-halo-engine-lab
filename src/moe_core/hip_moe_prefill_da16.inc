@@ -12,7 +12,7 @@
 // the down keeps the base guard (summary[0] != 0 or batch >= count: return), so the image is read only when the base down
 // would have run. The image and the counters are private scratch (not a contract view).
 // MoE header reuse: STRIX_QPF2K_MOE_HDR=1 launches project_quantized_prefill_f16x_da16_mg (same bits; unset 0, decoder injects 1).
-inline int& prefill_hdr_override(){static int v=-1;return v;}
+STRIX_MOE_PREFILL_SHARED_STATE(inline int& prefill_hdr_override(){static int v=-1;return v;})
 inline bool prefill_hdr_reuse(bool gsq) {
     static const bool env=::strix::qpf2k::flag("STRIX_QPF2K_MOE_HDR", false, strix::EnvFlagMatch::exact);
     const int o=prefill_hdr_override();
@@ -22,7 +22,7 @@ inline bool prefill_hdr_reuse(bool gsq) {
 // F16Stage pitch 64 without padding: 40 KB, three 8-wave CTAs per WGP instead of two) from 3072 prompt rows; operands, WMMAs and
 // the K order of every output are tune 80's, so the bytes are identical. Below 3072 rows the third CTA does not pay (measured).
 // Same bits; unset 0, decoder injects 1.
-inline int& prefill_xor64_override(){static int v=-1;return v;}
+STRIX_MOE_PREFILL_SHARED_STATE(inline int& prefill_xor64_override(){static int v=-1;return v;})
 inline constexpr unsigned prefill_xor64_min_rows=3072U;
 inline bool prefill_xor64(bool gsq) {
     static const bool env=::strix::qpf2k::flag("STRIX_QPF2K_MOE_XOR64", false, strix::EnvFlagMatch::exact);
@@ -33,7 +33,7 @@ inline bool prefill_xor64(bool gsq) {
 // every lane issues both image loads of its part through the clamped pointer (moe_core/grouped_f16.hpp). Same operands
 // and stores for every live row. Automatic: the XOR-row tune (88, 3072 to 4914 rows for 512 experts, top-10), where the
 // down phase is 0.7 to 1.5 % shorter; tunes 80 and 82 measured no repeatable change and keep the masked issue.
-inline int& prefill_da16_issue_override(){static int v=-1;return v;}
+STRIX_MOE_PREFILL_SHARED_STATE(inline int& prefill_da16_issue_override(){static int v=-1;return v;})
 inline bool prefill_da16_uniform_issue(unsigned tune) {
     static const int env=strix::envcfg::integer("STRIX_QPF2K_MOE_DA16_ISSUE", -1);
     const int o=prefill_da16_issue_override();
@@ -42,7 +42,7 @@ inline bool prefill_da16_uniform_issue(unsigned tune) {
 }
 // The kernel of a DA16 down entry for the selected issue policy (Tune is the caller's): K<Args..., true> or K<Args..., false>.
 #define STRIX_DA16_ISSUE_KERNEL(K,...) (prefill_da16_uniform_issue(Tune)?K<__VA_ARGS__,true>:K<__VA_ARGS__,false>)
-inline int& prefill_da16_override(){static int v=-1;return v;}
+STRIX_MOE_PREFILL_SHARED_STATE(inline int& prefill_da16_override(){static int v=-1;return v;})
 inline bool prefill_da16() {
     if(prefill_moe_gsq_off()&1U)return false;
     static const bool env=::strix::qpf2k::flag("STRIX_QPF2K_MOE_DA16", false, strix::EnvFlagMatch::exact);
@@ -52,9 +52,9 @@ inline bool prefill_da16() {
 // FP16 image of every (row, slot) h in CSR order: prefill_pool_rows x max_top_k assignments x width halves, width =
 // max(max_rows, the widest expert of the reserving caller: reserve_prefill_pools(rows, image_width), e.g. the K-quant
 // envelope's I 1536; a top-16 caller already reserves pool rows = rows x 16 / 10).
-inline unsigned& da16_image_width(){static unsigned v=max_rows;return v;}
+STRIX_MOE_PREFILL_SHARED_STATE(inline unsigned& da16_image_width(){static unsigned v=max_rows;return v;})
 inline std::size_t da16_image_bytes(){return static_cast<std::size_t>(prefill_pool_rows())*max_top_k*da16_image_width()*2U;}
-HipPrefillPool& da16_image_pool(){static HipPrefillPool pool;return pool;}
+STRIX_MOE_PREFILL_SHARED_STATE(inline HipPrefillPool& da16_image_pool(){static HipPrefillPool pool;return pool;})
 inline uint4* da16_image(bool setup = false) {
     auto& pool = da16_image_pool();
     return static_cast<uint4*>(pool.get(da16_image_bytes(),"DA16 image allocation",setup));
@@ -67,14 +67,14 @@ inline bool prefill_da16_kquant() {
     return (o<0?env:o)!=0;
 }
 // Test hook state: the last enqueue_prefill of this thread took the DA16 path.
-inline bool& prefill_da16_flag(){static thread_local bool v=false;return v;}
+STRIX_MOE_PREFILL_SHARED_STATE(inline bool& prefill_da16_flag(){static thread_local bool v=false;return v;})
 // Per-batch arrival counters (cleared by one hipMemsetAsync per call); sized as the P1 pool for the largest batch bound.
 inline unsigned da16_counter_words(){return static_cast<unsigned>(prefill_pool_rows()*10U/64U+1024U);}
-inline unsigned* da16_counters(bool setup = false) {
+STRIX_MOE_PREFILL_SHARED_STATE(inline unsigned* da16_counters(bool setup = false) {
     static HipPrefillPool pool;
     return static_cast<unsigned*>(pool.get(static_cast<std::size_t>(da16_counter_words())*sizeof(unsigned),
         "DA16 counters",setup,true));
-}
+})
 // Gate/up: the base body (project_f16x_body, the same source the base kernel includes, Core 0) for (blockIdx.y, blockIdx.x),
 // then the arrival count; the last arriving tile of the batch writes the batch's FP16 image (da16_write_batch_image,
 // moe_core/hip_moe_da16_image_writer.inc, shared with the GSQ f16g gate/up).

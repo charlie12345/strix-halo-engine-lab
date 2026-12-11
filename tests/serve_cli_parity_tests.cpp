@@ -344,9 +344,11 @@ void ernie() {
 void hy4() {
     namespace h = strix::hy4;
     namespace hp = h::profile;
-    for (const auto* tier : {"exact", "fast", "turbo"}) {
-        const std::vector<std::string> args{"--profile", tier, "--prompt-rows", "2048", "--head-q8=0"};
+    for (const auto* tier : {"", "exact", "fast", "turbo"}) {
+        std::vector<std::string> args{"--prompt-rows", "2048", "--head-q8=0"};
+        if (*tier != '\0') args.insert(args.end(), {"--profile", tier});
         auto rank_args = args;
+        h::apply_model_preset(rank_args);
         ::strix::profile::Inputs cli;
         const auto rank_overrides = h::take_profile_options(rank_args, cli);
         auto http = h::serve::parse_options(args);
@@ -399,18 +401,21 @@ void glm() {
             if (const auto at = v.rfind(" ("); at != std::string::npos && !v.empty() && v.back() == ')') v.erase(at);
         return c;
     };
-    for (const char* profile : {"exact", "fast", "turbo", "quality"})
+    for (const char* profile : {"", "exact", "fast", "turbo", "quality"})
     for (const bool complete : {false, true}) for (const bool opt_out : {false, true}) {
         auto profile_request = request;
-        profile_request.insert(profile_request.end(), {"--profile", profile});
+        if (*profile != '\0') profile_request.insert(profile_request.end(), {"--profile", profile});
         rd::ModelFacts facts;
         facts.mtp_present = facts.mtp_complete = complete;
         facts.reason = complete ? "complete" : "missing mtp.safetensors";
         auto cli_args = profile_request;
         cli_args.insert(cli_args.end(), {"--decode", "64"});
         if (opt_out) cli_args.push_back("--no-mtp");
-        const auto cli = rd::resolve(rd::scan(cli_args), none, facts);
-        const auto server = rd::resolve_serve(profile_request, !opt_out, none, facts);
+        const auto cli = rd::resolve(rd::scan(rd::with_model_preset(cli_args, none)), none, facts);
+        const auto server = rd::resolve_serve(rd::with_model_preset(profile_request, none), !opt_out, none, facts);
+        if (*profile == '\0')
+            check(cli.product->profile == strix::profile::Name::fast && server.product->profile == strix::profile::Name::fast,
+                  "GLM rank and serve apply the FAST preset when no tier is given");
         const std::string expected = complete && !opt_out ? "1" : "0";
         check(cli.mtp_spec.value == expected && server.mtp_spec.value == expected &&
               cli.mtp.value == expected && server.mtp.value == expected && server.prefill == "gemv",
@@ -576,7 +581,12 @@ void glm() {
             const auto* b = serve.product->find(lever);
             check(a && b && a->value == (on ? "1" : "0") && b->value == a->value,
                   std::string("GLM measured/fallback arithmetic agrees (") + profile + " prompt " +
-                      std::to_string(work.prompt) + ") for " + lever);
+                      std::to_string(work.prompt) + ", capacity " + std::to_string(work.capacity) +
+                      ", rows " + std::to_string(work.rows) + ", lanes " + std::to_string(work.lanes) +
+                      ", pair ready " + (work.pair_ready ? "1" : "0") +
+                      ", routed scratch " + (work.routed_scratch ? "1" : "0") + ") for " + lever +
+                      ": expected " + (on ? "1" : "0") + ", CLI " + (a ? a->value : "missing") +
+                      ", serve " + (b ? b->value : "missing"));
         }
         const auto* cli_cell = cli.product->find("pf_wmma");
         const auto* server_cell = serve.product->find("pf_wmma");
@@ -652,6 +662,11 @@ void glm() {
         verify_profile("fast", {true, prompt, 36864, 8192, 1, 64}, none, false);
     verify_profile("fast", {false, 8192, 36864, 8192, 1, 64}, none, false);  // pair not voted ready
     verify_profile("fast", {true, 8192, 36864, 4096, 1, 64}, none, false);   // unmeasured chunk
+    // Historical short and 8K bands cover the measured chunk only, even when a caller constructs PrefillWork directly.
+    for (const char* profile : {"fast", "turbo"})
+        for (const unsigned rows : {1024U, 4096U, 16384U})
+            for (const std::uint64_t prompt : {2048ULL, 8192ULL})
+                verify_profile(profile, {true, prompt, 36864, rows, 1, 64}, none, false);
     verify_profile("fast", {true, 8192, 36864, 8192, 2, 64}, none, false);   // two lanes
     verify_profile("fast", {true, 8192, 36864, 8192, 1, 64}, [](const char* key) -> const char* {
         return std::string_view(key) == "STRIX_GLM_PF_WMMA" ? "0" : nullptr;
@@ -686,8 +701,11 @@ void glm() {
           "GLM serve does not select the CLI-only 32K TURBO receipt");
     // The served prompt gate is the FAST band row's own upper edge (data), not a literal: today 8,192.
     static_assert(rd::kPrefillBandMaxPrompt == 8192, "GLM FAST pf_wmma band edge (gate v2 windows of 8,192 tokens)");
-    check(rd::serve_prefill_work(true, true, rd::kPrefillBandMaxPrompt, 36864, 8192, 64, true).pair_ready &&
-              !rd::serve_prefill_work(true, true, rd::kPrefillBandMaxPrompt + 1, 36864, 8192, 64, true).pair_ready,
+    const auto at_edge = rd::serve_prefill_work(true, true, rd::kPrefillBandMaxPrompt, 36864, 8192, 64, true);
+    const auto above_edge = rd::serve_prefill_work(true, true, rd::kPrefillBandMaxPrompt + 1, 36864, 8192, 64, true);
+    check(at_edge.pair_ready && !at_edge.promotion_only && above_edge.pair_ready && above_edge.promotion_only &&
+              rd::select_prefill_wmma(c1_server, c1_serve_config, none, at_edge) &&
+              !rd::select_prefill_wmma(c1_server, c1_serve_config, none, above_edge),
           "GLM serve without a promotion scope uses the measured FAST band edge");
     const strix::profile::PromotionScope long_scope{
         "gfx1151|AMD Radeon 8060S Graphics|cu40|mem137438953472|clk2900000|hip70000000|drv70000000",
@@ -713,14 +731,44 @@ void glm() {
     namespace p = strix::profile;
     auto promoted_engine = rd::product_profile_engine;
     promoted_engine.ladder = promoted_rows;
-    auto promoted_inputs = c1_turbo.product;
-    promoted_inputs.env = none;
-    const auto promoted_execution = p::ladder_promotion_execution({"hip", long_prompt.product,
-        {31258, 36864, 1, 8192, 8192, 1, 0, 64}, rd::kTurboPrefillSettings, long_prompt.scope});
-    promoted_inputs.regime = {p::Phase::prefill, 31258, 1, rd::kTurboPrefillDevice};
-    promoted_inputs.regime.promotion_execution = promoted_execution;
-    check(p::resolve(promoted_engine, promoted_inputs).find("pf_wmma")->value == "1",
-          "GLM served key admits a matching sealed row through the shared ladder");
+    // The promotion key spells the capacity `context=request`: the row sealed from the 36,864-position capture
+    // decides the same prompt in any slot that holds it.
+    const auto promoted_at = [&](std::uint64_t capacity) {
+        auto run = long_prompt;
+        run.capacity = capacity;
+        auto promoted_inputs = c1_turbo.product;
+        promoted_inputs.env = none;
+        const auto promoted_execution = rd::prefill_promotion_execution(run, rd::kTurboPrefillSettings);
+        promoted_inputs.regime = {p::Phase::prefill, 31258, 1, rd::kTurboPrefillDevice};
+        promoted_inputs.regime.promotion_execution = promoted_execution;
+        return promoted_execution.find(" context=request ") != std::string::npos &&
+            p::resolve(promoted_engine, promoted_inputs).find("pf_wmma")->value == "1";
+    };
+    check(promoted_at(36864) && promoted_at(65536) && promoted_at(200000),
+          "GLM served key admits a matching sealed row through the shared ladder at any capacity");
+    // Provisional long band (kLongPrefill*): --allow-pending opens the bundle per prompt as the unqualified benchmark
+    // arm (the FAST cell; TURBO nests it) on both entry points, whatever the slot capacity; without it the exact cores run.
+    for (const char* profile : {"fast", "turbo"})
+    for (const std::uint64_t prompt : {8193ULL, 16384ULL, 32768ULL, 65536ULL, 131072ULL})
+        for (const std::uint64_t capacity : {135168ULL, 200000ULL}) {
+            const auto pending_request = rd::scan(rd::serve_request_args({"--world", "2", "--profile", profile, "--allow-pending"}, true));
+            const auto pending_config = rd::resolve(pending_request, none, complete);
+            const auto cli_work = rd::single_lane_prefill(true, prompt, capacity, 8192, 64);
+            const auto serve_work = rd::serve_prefill_work(true, true, prompt, capacity, 8192, 64, true);
+            const auto cli_cell = rd::resolve_product(pending_request, none, false, cli_work);
+            const auto serve_cell = rd::resolve_product(pending_request, none, false, serve_work);
+            check(rd::select_prefill_wmma(pending_request, pending_config, none, cli_work) &&
+                      rd::select_prefill_wmma(pending_request, pending_config, none, serve_work) &&
+                      cli_cell->find("pf_wmma")->status == p::Status::unqualified &&
+                      serve_cell->find("pf_wmma")->status == p::Status::unqualified,
+                  std::string("GLM provisional long band: CLI == serve under --allow-pending (") + profile + " prompt " +
+                      std::to_string(prompt) + ", capacity " + std::to_string(capacity) + ")");
+            check(!rd::select_prefill_wmma(c1_rank, c1_cli_config, none, cli_work) &&
+                      !rd::select_prefill_wmma(c1_server, c1_serve_config, none, serve_work) &&
+                      !rd::select_prefill_wmma(pending_request, pending_config, none,
+                                               rd::serve_prefill_work(true, false, prompt, capacity, 8192, 64, true)),
+                  "GLM provisional long band stays on the exact cores without --allow-pending and for a continuation");
+        }
     const auto continuation = rd::serve_prefill_work(true, false, 31258, 36864, 8192, 64, true,
                                                      rd::kMeasuredPrefillLayouts[0], long_scope);
     check(!continuation.pair_ready && !rd::select_prefill_wmma(c1_turbo, c1_turbo_config, none, continuation),
@@ -883,8 +931,22 @@ void minimax() {
               std::string("MiniMax serving-only switch ") + control.name);
     }
 
-    check(cli.at("transport_capabilities") == "0" && server.at("transport_capabilities") == "0",
-          "MiniMax's unqualified transport capabilities stay off by default for both entry points");
+    check(cli.at("transport_capabilities") == "127" && server.at("transport_capabilities") == "127",
+          "MiniMax rank and serve default to the shared negotiated USB4 capability mask");
+    for (const auto* setting : {"none", "", "0"}) {
+        const md::Lookup caps_off = [setting](const char* key) -> const char* {
+            return std::string_view(key) == "STRIX_MM_USB4_CAPS" ? setting : nullptr;
+        };
+        check(md::transport_capabilities("usb4-auto", caps_off) == 0U,
+              "MiniMax USB4 capabilities retain explicit opt-outs");
+    }
+    for (const auto* key : {"STRIX_MM_BASELINE", "STRIX_BASELINE"}) {
+        const md::Lookup baseline_caps = [key](const char* name) -> const char* {
+            return std::string_view(name) == key ? "1" : nullptr;
+        };
+        check(md::transport_capabilities("usb4-auto", baseline_caps) == 0U,
+              "MiniMax baseline restores the capability-free pairing");
+    }
     const md::Lookup caps = [](const char* key) -> const char* {
         return std::string_view(key) == "STRIX_MM_USB4_CAPS" ? "streams,joint" : nullptr;
     };

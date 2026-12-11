@@ -302,6 +302,12 @@ vision::ResizeRule VisionAdapter::resize() const {
     return r;
 }
 
+vision::EncoderOptions VisionAdapter::device_options() const {
+    vision::EncoderOptions options;
+    options.host_projector = true;
+    return options;
+}
+
 unsigned VisionAdapter::max_encoder_rows() const {
     const std::uint64_t rows = std::uint64_t{config_.max_image_tokens()} * config_.merge * config_.merge;
     return rows > 0x7FFFFFFFULL ? 0U : static_cast<unsigned>(rows);

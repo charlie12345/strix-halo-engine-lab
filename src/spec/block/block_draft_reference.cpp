@@ -132,6 +132,7 @@ Matrix forward(const weight::BlockDraftConfig& c, const Weights& w, const Matrix
                 const auto qp = features.rows + r;
                 const auto distance = qp > j ? qp-j : j-qp;
                 if (distance >= c.window) continue; // bidirectional within the draft block
+                if (c.causal && j > qp) continue;   // is_causal: a block row stops at its own position
                 double dot = 0;
                 for (std::uint32_t d = 0; d < c.head_dim; ++d)
                     dot += q(r, h*c.head_dim+d) * k(j, (h/(c.heads/c.kv_heads))*c.head_dim+d);
@@ -163,19 +164,21 @@ Candidates select(const weight::BlockDraftConfig& c, const Weights& w, const Mat
     valid(hidden); valid(logits);
     require(hidden.rows == logits.rows && hidden.cols == c.hidden && logits.cols <= c.vocab &&
             anchor < logits.cols && c.top_k > 0 && c.top_k <= logits.cols && c.rank > 0 &&
-            c.softcap > 0 && std::isfinite(c.softcap) && temperature >= 0 && std::isfinite(temperature) &&
+            c.softcap >= 0 && std::isfinite(c.softcap) && temperature >= 0 && std::isfinite(temperature) &&
             (temperature == 0 || uniforms.size() == logits.rows), "block selector: geometry/sampling");
     const auto code = linear(hidden, w("candidate_selector.hidden_projection.weight"), c.rank);
     const auto pred = w("candidate_selector.predecessor_codebook");
     const auto succ = w("candidate_selector.successor_codebook");
     require(pred.size() == std::size_t(c.vocab)*c.rank && succ.size() == pred.size(), "block selector: codebook shape");
+    // softcap 0 (final_logit_softcapping null): no cap, in either mode.
+    const auto cap = [&](double x) { return c.softcap > 0 ? c.softcap * std::tanh(x / c.softcap) : x; };
     Candidates result;
     auto previous = anchor;
     for (std::size_t row = 0; row < logits.rows; ++row) {
         std::vector<std::uint32_t> ids(logits.cols);
         std::iota(ids.begin(), ids.end(), 0U);
         const auto unary_score = [&](std::uint32_t id) {
-            return c.post_softcap ? logits(row, id) : c.softcap * std::tanh(logits(row, id)/c.softcap);
+            return c.post_softcap ? logits(row, id) : cap(logits(row, id));
         };
         std::partial_sort(ids.begin(), ids.begin()+c.top_k, ids.end(), [&](auto a, auto b) {
             return unary_score(a) != unary_score(b) ? unary_score(a) > unary_score(b) : a < b;
@@ -187,8 +190,7 @@ Candidates select(const weight::BlockDraftConfig& c, const Weights& w, const Mat
             for (std::uint32_t d = 0; d < c.rank; ++d)
                 correction += pred[std::size_t(previous)*c.rank+d] * code(row, d) * succ[std::size_t(ids[j])*c.rank+d];
             const auto unary = logits(row, ids[j]);
-            scores[j] = c.post_softcap ? c.softcap * std::tanh((unary+correction)/c.softcap) :
-                c.softcap * std::tanh(unary/c.softcap) + correction;
+            scores[j] = c.post_softcap ? cap(unary+correction) : cap(unary) + correction;
             require(std::isfinite(scores[j]), "block selector: nonfinite score");
         }
         std::size_t chosen = 0;

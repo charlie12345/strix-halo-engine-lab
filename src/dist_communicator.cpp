@@ -381,13 +381,14 @@ using link::errno_text;  // the stream errors read the same on the raw and the i
 bool usb4_integrity_wanted() {
     return strix::envcfg::flag("STRIX_DIST_USB4_INTEGRITY", true, strix::EnvFlagMatch::exact);
 }
-// STRIX_DIST_SINGLE_CRC=1 (opt-in; unset: the two-pass payload CRC, the incumbent): the chunked host pipeline takes
-// the CRC-32C of each chunk from the links' piece CRCs and closes a collective with a seal (Communicator::Pipeline).
-// Both ranks must set it the same: the USB4 pairing refuses a mismatch by name, and the first chunk does where there
-// was no pairing.
-bool single_crc_wanted() { return strix::envcfg::flag("STRIX_DIST_SINGLE_CRC", false); }
-// STRIX_DIST_HOST_PIPELINED=1 (opt-in; unset: every chunk is an acknowledged exchange, the incumbent).
-bool host_pipelined_wanted() { return strix::envcfg::flag("STRIX_DIST_HOST_PIPELINED", false); }
+// STRIX_DIST_SINGLE_CRC (default 1 since the two-node device receipt; =0: the two-pass payload CRC, the earlier
+// default): the chunked host pipeline takes the CRC-32C of each chunk from the links' piece CRCs and closes a
+// collective with a seal (Communicator::Pipeline). Both ranks must set it the same: the USB4 pairing refuses a
+// mismatch by name, and the first chunk does where there was no pairing.
+bool single_crc_wanted() { return strix::envcfg::flag("STRIX_DIST_SINGLE_CRC", true); }
+// STRIX_DIST_HOST_PIPELINED (default 1 since the two-node device receipt; =0: every chunk is an acknowledged
+// exchange, the earlier default).
+bool host_pipelined_wanted() { return strix::envcfg::flag("STRIX_DIST_HOST_PIPELINED", true); }
 constexpr const char* single_crc_mismatch = "the ranks disagree on the single-CRC contract (STRIX_DIST_SINGLE_CRC must match on both ranks)";
 
 link::Options usb4_link_options(std::chrono::milliseconds timeout) {
@@ -934,17 +935,18 @@ private:
     }
     // The eager path over the integrity links: the same single-thread loop, in units. No acknowledgement wait: a small
     // message is copied, handed to the driver and the call returns; its ACK is read by a later call (Link::service).
-    // `resendable`: this message is kept (a copy) until acknowledged even with STRIX_DIST_USB4_SMALL_RESEND=0.
+    // `resendable`: this message is kept (a copy) until acknowledged even without the small-message copy
+    // (STRIX_DIST_USB4_SMALL_RESEND=0, the default).
     void eager_links(const std::span<const std::byte>* out, const std::span<std::byte>* in, std::size_t used, void (*on_wire)(void*),
                      void* context, bool small_ordered, bool resendable = false) {
         std::array<bool, 8> wbusy{}, rbusy{};
         std::size_t open = 0, wopen = 0;
         const bool keep = small_resend_ || resendable;
         // The service thread keeps off these links until the call returns (no heap: the guards live in this frame).
-        // STRIX_DIST_USB4_EAGER_OWN=1 (opt-in): an exchange is this thread sending and receiving, so it is each link's
+        // STRIX_DIST_USB4_EAGER_OWN (default 1; =0 off): an exchange is this thread sending and receiving, so it is each link's
         // only data thread: it takes the link outright (Link::Exclusive) and then moves the message without taking a
         // lock again. A one-way call may run beside the opposite direction's thread (a mux reader and its senders): it
-        // stays a plain user, and so does every call with the switch unset (the incumbent: every step takes the locks).
+        // stays a plain user, and so does every call with the switch at 0 (the earlier default: every step takes the locks).
         const bool own_links = eager_own_ && out != nullptr && in != nullptr;
         std::array<std::optional<link::Link::Exclusive>, 8> own;
         const auto release_all = [&]() noexcept {
@@ -1231,13 +1233,14 @@ private:
     std::chrono::milliseconds timeout_;
     bool integrity_ = true;
     std::vector<std::unique_ptr<link::Link>> links_;
-    // STRIX_DIST_USB4_SMALL_RESEND=0 (opt-in; default 1, the incumbent): eager (small) messages go without a copy.
+    // STRIX_DIST_USB4_SMALL_RESEND (default 0 since the two-node device receipt; =1: the earlier default, every small
+    // message kept until acknowledged). At 0 eager (small) messages go without a copy.
     // Damage to them is then detected (header CRC, sequence, payload CRC-32C) and fails the transport by name instead
     // of being repaired; each one saves a heap copy of at most the eager limit and an ACK unit. A small message behind
     // unacknowledged resendable pieces (a pipelined chunk) is kept with a copy whatever this says (Link::begin_send).
-    const bool small_resend_ = strix::envcfg::flag("STRIX_DIST_USB4_SMALL_RESEND", true);
-    // STRIX_DIST_USB4_EAGER_OWN=1 (opt-in; default 0, the incumbent): see eager_links().
-    const bool eager_own_ = strix::envcfg::flag("STRIX_DIST_USB4_EAGER_OWN", false);
+    const bool small_resend_ = strix::envcfg::flag("STRIX_DIST_USB4_SMALL_RESEND", false);
+    // STRIX_DIST_USB4_EAGER_OWN (default 1; =0: the earlier default): see eager_links().
+    const bool eager_own_ = strix::envcfg::flag("STRIX_DIST_USB4_EAGER_OWN", true);
     std::thread servicer_;
     std::mutex servicer_mutex_;
     std::atomic<bool> servicer_stop_{false};
@@ -2165,12 +2168,12 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
         plan.version = hs.version;
         std::size_t plan_stream = accepted[0];
         if (hs.role == 0U) {
-            // STRIX_DIST_USB4_FAST_CABLE_FIRST=1 (opt-in; unset: rank 0's stream order, the incumbent): fastest cable
+            // STRIX_DIST_USB4_FAST_CABLE_FIRST (default 1; =0: rank 0's stream order, the earlier default): fastest cable
             // first. The striping order below starts with the first cable of this order, so a message on one stream (and
             // the first of every k-stream subset) takes the cable with the higher link rate (sysfs, rank 0's view). Rank 1
             // keeps the order of this plan, so both ranks agree whatever their own sysfs says. Equal rates keep the
             // index order (rules::fastest_cable_first).
-            if (strix::envcfg::flag("STRIX_DIST_USB4_FAST_CABLE_FIRST", false)) {
+            if (strix::envcfg::flag("STRIX_DIST_USB4_FAST_CABLE_FIRST", true)) {
                 std::vector<std::string> cable;
                 std::vector<double> gbps;
                 for (const auto i : accepted) {
@@ -2467,9 +2470,9 @@ public:
 // carries the unchanged payload CRC plus the complete collective identity and its
 // offset/total/version; a failed chunk never becomes visible to a consumer kernel.
 //
-// Over a transport whose links verify every piece in place (link::VerifiedExchange, verifies_delivery()), two opt-in
-// forms (both off unless set: the incumbent reads every chunk payload for its CRC on both ranks and acknowledges
-// every chunk):
+// Over a transport whose links verify every piece in place (link::VerifiedExchange, verifies_delivery()), two forms
+// (both on by default; =0 restores the earlier contract, which reads every chunk payload for its CRC on both ranks
+// and acknowledges every chunk):
 //  - single CRC (STRIX_DIST_SINGLE_CRC=1): the chunk payloads are not read a second time. The links already
 //    computed the CRC-32C of every piece over these same staging buffers and delivered only pieces whose CRC and
 //    sequence matched; their folded digests give the CRC-32C of each whole chunk message, and the collective ends with
@@ -2648,9 +2651,9 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
     // A deferred CRC hands the payload over before it is checked: only over a transport that verified the bytes
     // already (both ranks agree, the integrity mode is in the pairing plan). Otherwise each payload is checked first.
     if (!transport_->verifies_delivery()) crc_defer_ = false;
-    {  // default 1 MiB chunks (w5); =0: one piece
+    {  // default 4 MiB chunks (two-node device receipt; 1048576 = the earlier default); =0: one piece
         const char* v = strix::envcfg::text("STRIX_DIST_HOST_CHUNK_BYTES");
-        const auto chunk = v && *v ? static_cast<std::size_t>(std::stoull(v)) : (transport_has(group_.transport_capabilities, host_chunk_default) ? std::size_t{1048576} : std::size_t{0});
+        const auto chunk = v && *v ? static_cast<std::size_t>(std::stoull(v)) : (transport_has(group_.transport_capabilities, host_chunk_default) ? std::size_t{4194304} : std::size_t{0});
         if (chunk && (chunk < 65536U || chunk > (16U << 20U) || chunk % 64U))
             throw std::invalid_argument("STRIX_DIST_HOST_CHUNK_BYTES: 0 or a multiple of 64 in [65536,16777216]");
         if (chunk && max_bytes_ > chunk) pipeline_ = std::make_unique<Pipeline>(max_bytes_, chunk, transport_has(group_.transport_capabilities, host_crc_overlap_default), transport_.get());
@@ -2699,11 +2702,7 @@ void Communicator::resize_bytes(std::size_t bytes, bool grow_pipeline) {
     for (auto& r : routes_) if (!r.direct && r.up_to == old_bytes) r.up_to = bytes;
 }
 
-const Route& Communicator::route(std::size_t bytes) const {
-    for (const auto& r : routes_)
-        if (bytes <= r.up_to) return r;
-    return routes_.back();
-}
+const Route& Communicator::route(std::size_t bytes) const { return routes_[route_index(routes_, bytes)]; }
 std::string Communicator::route_text() const {
     std::ostringstream out;
     for (std::size_t i = 0; i < routes_.size(); ++i) {

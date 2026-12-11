@@ -77,6 +77,10 @@ std::uint64_t row_bytes(ds41::WeightFormat f, std::uint32_t width) {
 std::string BatchForward::trellis_identity() const { return impl_->trellis_announced; }
 std::uint64_t BatchForward::trellis_bytes() const noexcept { return impl_->trellis_device; }
 std::uint64_t BatchForward::trellis_library_bytes() const noexcept { return impl_->trellis_library; }
+std::string BatchForward::hybrid_head_identity() const {
+    if (!impl_->hybrid_head.empty()) return impl_->hybrid.tag();
+    return strix::weight::hybrid_rot_lut::process_request().on() ? "declined" : "none";
+}
 
 std::string BatchForward::overlay_description() const {
     if (!impl_->overlay) return {};
@@ -766,12 +770,14 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     static const bool hc_site_flag = strix::envcfg::flag("STRIX_DS41_HC_SITE", true);
     // QA_KV is OFF in BatchForward: with it every request generated one repeated token in P12 (57328), while the
     // in-batch gate compared two wrong runs. Only STRIX_DS41_BATCH_QA_KV=1 enables it,
-    // for investigating the fix; DeviceForward keeps QA_KV on (gated against the CPU host forward).
+    // for investigating the fix; DeviceForward also keeps QA_KV off after P15 timing.
+    // The Q8 pair already excludes trellis KV sites below; that guard alone does not close the P12 finding.
     static const bool qa_kv_flag = strix::envcfg::flag("STRIX_DS41_BATCH_QA_KV", false);
     const bool fuse_hc = hc_site_flag && !m.options.layer_timing;
     const bool fuse_qa_kv = qa_kv_flag;
-    // STRIX_DS41_ATTN_A8=1: the attention combine writes o_a's input A8 and o_a's product kernel o_b's, same bits.
-    static const bool attn_a8 = strix::envcfg::flag("STRIX_DS41_ATTN_A8", false);
+    // STRIX_DS41_ATTN_A8 (default on; =0 or STRIX_DS41_BASELINE=1 off): the attention combine writes o_a's input A8
+    // and o_a's product kernel o_b's, same bits.
+    static const bool attn_a8 = strix::envcfg::flag("STRIX_DS41_ATTN_A8", true);
     // STRIX_DS41_BATCH_SEGMENTS (default on since P17.2, =0 off): the stateful attention kernels of every request segment
     // in one launch per kernel (enqueue_*_segments), each segment's blocks unchanged, same bits. The segment views below
     // hold one view per request of the configured step limit (8, or 16 with STRIX_DS41_BATCH_ROWS16=1); the device side
@@ -1966,7 +1972,19 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             break;
         }
         case Op::head: {
-            m.head_rows_valid = !m.trellis_head.empty() && m.headout && R > 1U;
+            const bool hybrid_head = !m.hybrid_head.empty();
+            m.head_rows_valid = ds41::head_rows_form(hybrid_head, !m.trellis_head.empty() && m.headout, R);
+            // gate runs (gather) and world-1 kept logits read [row][vocab]: rows projected to head_rows go to logits too
+            const auto head_rows_to_logits = [&] {
+                if (!m.head_rows_valid || !(m.options.gather_logits || (m.options.slice_logits && !m.distributed()))) return;
+                for (std::size_t k = 0; k < m.head_row_slices(); ++k) {
+                    const auto& sl = m.head_row_slice(k);
+                    const auto [rp, rs] = m.logits_rows(sl.first, V);
+                    check(hipMemcpy2DAsync(m.logits.p + sl.first, std::size_t{V} * 4U, rp, rs * 4U, std::size_t{sl.count} * 4U, R,
+                                           hipMemcpyDeviceToDevice, st),
+                          "head rows");
+                }
+            };
             const Impl::HeadBinding key{stream_now(), post.on ? post.residual : nullptr, post.on ? post.sub : nullptr,
                 post.on ? post.sub_low : nullptr, post.on ? post.sub_high : nullptr, post.on ? post.mixes : nullptr,
                 R, fuse_hc};
@@ -1979,20 +1997,21 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     ds41::enqueue_rms_norm(m.h.p, m.devf("output_norm.weight"), R, H, H, 1e-20F, m.h.p, st);
                     ds41::enqueue_quantize_a8(m.h.p, H, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
                 }
-                if (!m.trellis_head.empty() && m.headout) {  // same rows and bits, no staging (R1 in place, R > 1 to head_rows)
+                if (hybrid_head) {  // the overlay's head, as DeviceForward: integer evaluation of the final-normed FP32 rows
+                    for (std::size_t k = 0; k < m.hybrid_head.size(); ++k) {
+                        const auto& [sl, slice_head] = m.hybrid_head[k];
+                        float* y = m.head_rows_valid ? m.head_rows.p + ds41::head_rows_offset(k, W, sl.count) : m.logits.p + sl.first;
+                        if (!m.hybrid.launch(slice_head.view, slice_head.role, strix::weight::hybrid_rot_lut::Pass::decode, m.h.p, R, y, st))
+                            throw std::logic_error("deepseek41 batch forward: the bound hybrid head declined a target pass");
+                    }
+                    head_rows_to_logits();
+                } else if (!m.trellis_head.empty() && m.headout) {  // same rows and bits, no staging (R1 in place, R > 1 to head_rows)
                     for (std::size_t k = 0; k < m.trellis_head.size(); ++k) {
                         const auto& [sl, site] = m.trellis_head[k];
                         float* y = m.head_rows_valid ? m.head_rows.p + k * W * sl.count : m.logits.p + sl.first;
                         ds41::enqueue_trellis_linear_rows(*site, m.h.p, y, R, H, m.head_rows_valid ? sl.count : V, W, 5U, st);
                     }
-                    // gate runs (gather) and world-1 kept logits read [row][vocab]: the rows go to logits too
-                    if (m.head_rows_valid && (m.options.gather_logits || (m.options.slice_logits && !m.distributed())))
-                        for (const auto& [sl, site] : m.trellis_head) {
-                            const auto [rp, rs] = m.logits_rows(sl.first, V);
-                            check(hipMemcpy2DAsync(m.logits.p + sl.first, std::size_t{V} * 4U, rp, rs * 4U, std::size_t{sl.count} * 4U, R,
-                                                   hipMemcpyDeviceToDevice, st),
-                                  "head rows");
-                        }
+                    head_rows_to_logits();
                 } else if (!m.trellis_head.empty()) {  // trellis head (ds41-trellis-k5-v1:head): logits[row][slice] from F32 h
                     for (const auto& [sl, site] : m.trellis_head) ds41::enqueue_trellis_linear(*site, m.h.p, m.logits.p + sl.first, R, H, V, false, st);
                 } else {
@@ -2011,7 +2030,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     ds41::enqueue_q8_0_a8(v, st);
                 }
             };
-            auto* programs = ::strix::serve::capture_eligible({
+            // The overlay's launch schedules its own pieces on one scratch (HybridDevice): eager, as in DeviceForward.
+            auto* programs = !hybrid_head && ::strix::serve::capture_eligible({
                 .profiling = m.options.layer_timing, .tracing = static_cast<bool>(tr), .layer_dump = capture_at >= 0})
                 ? m.head_graphs.programs(key) : nullptr;
             m.head_graphs.run(programs, 0U, st, enqueue_head);
@@ -2035,9 +2055,9 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         case Op::argmax: {
             if (sampled_rows != 0U) {
                 const auto indices = std::span(sample_indices).first(sample_count);
-                if (m.head_rows_valid) {  // HEADOUT writes contiguous slices, not the full-row head buffer.
-                    for (const auto& [sl, site] : m.trellis_head) {
-                        (void)site;
+                if (m.head_rows_valid) {  // HEADOUT and the hybrid head write contiguous slices, not the full-row head buffer.
+                    for (std::size_t k = 0; k < m.head_row_slices(); ++k) {
+                        const auto& sl = m.head_row_slice(k);
                         const auto [lp, ls] = m.logits_rows(sl.first, V);
                         for (const auto row : indices)
                             check(hipMemcpyAsync(m.logits.p + std::size_t{row} * V + sl.first, lp + std::size_t{row} * ls,

@@ -5,7 +5,10 @@
 #include "strix/spec/lookup/mtp_ngram_draft.hpp"
 #include "strix/spec/lookup/mtp_frame_draft.hpp"
 #include "strix/spec/mtp/mtp_shared_execution_witness.hpp"
+#include "strix/spec/verify/block_proposer.hpp"
 #include "strix/spec/lookup/history_copy.hpp"
+#include "strix/spec/lookup/paged_lookup_draft.hpp"
+#include "strix/spec/dflash/burst_depth.hpp"
 namespace strix {
 class HipMtpWindowVerifier;
 class HipKnownPrefixWindow;
@@ -71,7 +74,39 @@ public:
     void enable_frame_draft(std::span<const std::uint32_t> prompt,MtpFrameDraftConfig config);
     [[nodiscard]] const MtpFrameDraftStats* frame_stats() const noexcept;
     [[nodiscard]] bool enable_history_copy(std::span<const std::uint32_t> prompt);
+    // External block proposals (strix/spec/verify/block_proposer.hpp): before each greedy cycle with the window
+    // verifier, `proposer` may supply the candidates (up to the cycle's draft depth). A non-empty proposal replaces
+    // the cycle's predictor chain and context sources, as a gated context span does (no predictor forward; the
+    // predictor reconciles from the committed rows); the window verifies every row, so each emitted id is the
+    // target's selection. The proposer hears every committed cycle and every failed one. Null unbinds; idle only.
+    void set_block_proposer(std::shared_ptr<spec::BlockProposer> proposer);
+    // The open (or last) cycle's candidates came from the block proposer.
+    [[nodiscard]] bool block_proposed_cycle() const noexcept;
     [[nodiscard]] const lookup::HistoryCopyStats* history_copy_stats() const noexcept;
+    // Opt-in paged-history trigram lookup drafter (strix/spec/lookup/paged_lookup_draft.hpp, STRIX_PAGED_TRIGRAM_LOOKUP):
+    // the request takes one slot of the shared owner with `prompt` as its history and asks it before the history-copy
+    // drafter and the predictor chain; a hit drafts the cycle without a predictor forward. Same prerequisites as
+    // enable_history_copy; false (nothing bound) when they do not hold or the owner has no free slot. The slot is
+    // returned when the runtime is destroyed. The target verifies every row, so emitted tokens never depend on it.
+    [[nodiscard]] bool enable_paged_lookup(std::shared_ptr<lookup::paged_engine::PagedLookupDraft> owner,
+        std::span<const std::uint32_t> prompt);
+    // The bound owner and slot (null / no value: not bound).
+    [[nodiscard]] lookup::paged_engine::PagedLookupDraft* paged_lookup() const noexcept;
+    [[nodiscard]] std::optional<std::uint32_t> paged_lookup_slot() const noexcept;
+    // The lane a cohort round prefetches for this request (one device query for every lane before the members'
+    // draft_begin): the slot, the pending token of `initial` and the copy room of a `rows`-row verify window.
+    // nullopt: not bound, or the pending token is one of `eos`.
+    [[nodiscard]] std::optional<lookup::paged_engine::Lane> paged_lookup_lane(const HipMtpTargetHiddenTicket& initial,
+        std::uint32_t rows,std::uint32_t token_budget,std::span<const std::uint32_t> eos_tokens) const;
+    // Set by hip_mtp_paged_lookup_prefetch: the lanes of the cohort query that holds this request's row, so the
+    // next draft_begin reads it at that width's copy cap. One cycle only.
+    void note_paged_lookup_round(std::uint32_t lanes) noexcept;
+    // Opt-in burst depth selector (strix/spec/dflash/burst_depth.hpp): the lane's burst gear bounds the predictor
+    // drafts of a cycle and, in a cost-model cycle, the logistic-survival Dinkelbach cut keeps the leading drafts
+    // worth their verify rows. Needs the window verifier, the draft head, greedy selection and an adaptive depth
+    // policy; false (nothing bound) otherwise. Set before the first cycle. Drafts only.
+    [[nodiscard]] bool enable_burst_depth(const spec::dflash::BurstDepthPolicy& policy);
+    [[nodiscard]] const spec::dflash::BurstDepthSelector* burst_depth() const noexcept;
     // Prime source positions in order with actual next prompt tokens. The last
     // prompt row is reserved for begin/cycle with its actual target prediction.
     void prime_prompt(std::span<const HipMtpReplayRow>);
@@ -197,6 +232,9 @@ class MtpBatchWindowController;
 // The finish phase of such a cycle: finish_cycle of every member (initial = its pending row before the window) with
 // its rows from HipMtpWindowVerifier::commit_cohort, under the cycle-pack reconciliation of hip_mtp_greedy_cohort_cycle
 // (members drafted as one packed cohort settle their predictor reconciliation together).
+// One device query of the paged lookup for every bound lane of a cohort round, before the members' draft_begin
+// (the cohort cycles here call it). rows: each member's verify rows this round (one value: every member's).
+void hip_mtp_paged_lookup_prefetch(std::span<const HipMtpGreedyCohortMember> members,std::span<const std::uint32_t> rows);
 [[nodiscard]] std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_finish(
     std::span<const HipMtpGreedyCohortMember> members,std::vector<HipMtpVerifiedTargetRows> verified);
 [[nodiscard]] std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_cycle(

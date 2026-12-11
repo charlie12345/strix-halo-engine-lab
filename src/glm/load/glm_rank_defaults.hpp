@@ -12,10 +12,13 @@
 #include <strix/weight/family.hpp>
 
 #include "glm_model_facts.hpp"
+#include "glm_hybrid_rot_lut.hpp"
+#include <iostream>
 #include "glm/engine/glm_kvshard_layout.hpp"
 #include "glm/prefill/glm_pf_variants.hpp"
 #include "glm/prefill/glm_pf_capacity_policy.hpp"
 #include "strix/engine_profile.hpp"
+#include "strix/family_unbound_levers.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hc/hc_coeff_bank.hpp"
@@ -43,6 +46,9 @@
 namespace strix::glm::rank_defaults {
 // KV precision (--kv, strix/session/kv_precision.hpp): the BF16 MLA latent cache is the only KV path of this engine.
 inline constexpr ::strix::session::kv_precision::Caps kKvCaps{"glm-pair", ::strix::session::kv_precision::Precision::bf16, 0U, "bf16 (MLA latent)", {}, {}};
+// This engine binds none of the shared family multipliers: its rot-lut matrices come from the hybrid overlay.
+inline constexpr ::strix::family_unbound::Route kUnboundLevers{"glm", "rank engine", false, false, false, false,
+                                                             ::strix::weight::hybrid_rot_lut::kPackEnv};
 
 using EnvGet = std::function<const char*(const char*)>;
 
@@ -243,6 +249,25 @@ inline bool baseline_requested(const Request& r, const EnvGet& env) {
     return r.baseline_flag || env_is(env, "STRIX_GLM_BASELINE", "1");
 }
 
+// The tier of a product launch that names none: the model preset (models/glm-5.3-flash.toml presets.default), as
+// `strix run` resolves it. strix-glm5-rank and strix-glm5-serve apply it at their argument boundary, before scan();
+// scan() and the shared resolver keep their own default column, so a request built in code resolves as written.
+// Kept as written: an explicit tier word (a bare --profile is the kernel-timing switch, not a tier), --baseline /
+// STRIX_GLM_BASELINE=1 (the old path of every item) and the gate / measurement modes, which own their reference path.
+inline constexpr std::string_view kImplicitProfile = "fast";
+inline std::vector<std::string> with_model_preset(std::vector<std::string> args, const EnvGet& env) {
+    if (env_is(env, "STRIX_GLM_BASELINE", "1")) return args;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string_view a = args[i];
+        if (a == "--baseline" || a == "--g3" || a == "--idcheck" || is_reference_gate(args[i])) return args;
+        if (a == "--profile" && i + 1 < args.size() && strix::profile::is_name(args[i + 1])) return args;
+        if (a.starts_with("--profile=") && strix::profile::is_name(a.substr(10U))) return args;
+    }
+    args.emplace_back("--profile");
+    args.emplace_back(kImplicitProfile);
+    return args;
+}
+
 // Exact chunked prefill is also available with MTP fill for normal self-speculation. Gate and legacy MTP-only modes
 // keep reference prefill; r1b-all, G3/smoke and --idcheck retain their existing exclusions.
 inline std::string resolve_prefill_auto(bool mtp, bool spec, bool g3_only, bool smoke_head, bool /*mem_plan*/, bool r1b_all,
@@ -303,6 +328,13 @@ struct Effective {
     // for CLI and serve. Both defaults are the incumbent path; the wire identity is empty at f32.
     strix::xport::PairWire decode_wire;
     strix::xport::PairRunAhead pair_run_ahead;
+    // Hybrid sidecar overlay (STRIX_HYBRID_ROT_LUT_PACK, strix/weight/hybrid_rot_lut_overlay.hpp): opt-in, off when
+    // unset. The shared resolver applies the tier rule for one rank and for the pair alike; the engine opens the pack.
+    strix::weight::hybrid_rot_lut::Resolution hybrid_rot_lut;
+    // The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): a set
+    // STRIX_PAGED_KV_MODE or STRIX_ROT_LUT_PACK is refused by name in resolve(); a set STRIX_BLOCK_DRAFT_BURST or
+    // STRIX_PAGED_TRIGRAM_LOOKUP is a decline record here. Empty when none is set.
+    strix::family_unbound::Resolution unbound_levers;
     ModelFacts head;
     bool mtp_spec_candidate = false;
     unsigned kmax = 3;
@@ -384,8 +416,7 @@ inline void apply_promotion_scope(PrefillWork& work, const strix::profile::Promo
     work.scope = scope.scope();
 }
 
-// Rank runs its prompt loop serially. Serve calls this for a fresh whole prompt
-// with no decoding cohort. The reserved slot capacity is not a workload lane.
+// One prompt's prefill lane; reserved slot capacity is not a workload lane.
 inline PrefillWork single_lane_prefill(bool ready, std::uint64_t prompt, std::uint64_t capacity,
                                        unsigned rows, unsigned generated, bool routed_scratch = true,
                                        std::string_view link = kMeasuredPrefillLayouts[0]) {
@@ -397,10 +428,11 @@ inline PrefillWork single_lane_prefill(bool ready, std::uint64_t prompt, std::ui
 inline PrefillWork serve_prefill_work(bool pair_ready, bool fresh, std::uint64_t prompt, std::uint64_t capacity,
                                       unsigned rows, unsigned generated, bool routed_scratch,
                                       std::string_view link = kMeasuredPrefillLayouts[0],
-                                      const strix::profile::PromotionScope& promotion = {}) {
-    const bool promotion_only = prompt > kPrefillBandMaxPrompt;
-    auto work = single_lane_prefill(pair_ready && fresh && (!promotion_only || promotion.known()),
+                                      const strix::profile::PromotionScope& promotion = {}, unsigned lanes = 1U) {
+    const bool promotion_only = prompt > kPrefillBandMaxPrompt || lanes != 1U || rows != kTurboPrefillRows;
+    auto work = single_lane_prefill(pair_ready && fresh,
                                     prompt, capacity, rows, generated, routed_scratch, link);
+    work.lanes = lanes;
     apply_promotion_scope(work, promotion);
     work.promotion_only = promotion_only;
     return work;
@@ -410,9 +442,22 @@ inline strix::profile::JointWorkload prefill_workload(const PrefillWork& work) {
     return {work.prompt, work.capacity, work.lanes, work.rows, work.rows, 1, 0, work.generated};
 }
 
+// The slot capacity is storage this adapter reserves for the request (the prompt and its generation budget): it
+// changes no prefill arithmetic, and the scratch layout it admits is part of `settings`. The promotion key therefore
+// spells it `context=request`, and a sealed band decides every capacity that holds the prompt.
 inline std::string prefill_promotion_execution(const PrefillWork& work, std::string_view settings) {
     return strix::profile::ladder_promotion_execution(
-        {"hip", work.product, prefill_workload(work), settings, work.scope});
+        {"hip", work.product, prefill_workload(work), settings, work.scope},
+        strix::profile::PromotionCapacity::request_sized);
+}
+
+// The declared provisional long band of pf_wmma (glm_pair_profile_table.hpp): one prompt of the band on the measured
+// chunk and lane count of a voted pair, under --allow-pending of a lossy profile (the benchmark arm is the FAST cell;
+// TURBO nests it). The capacity is not a coordinate.
+inline bool provisional_prefill_band(const Request& r, const PrefillWork& work) {
+    return r.product.allow_pending &&
+        (r.product.profile == strix::profile::Name::fast || r.product.profile == strix::profile::Name::turbo) &&
+        work.pair_ready && work.lanes == 1U && work.rows == kTurboPrefillRows && long_prefill_band(work.prompt);
 }
 
 inline std::optional<strix::profile::Resolution> resolve_product(const Request& r, const EnvGet& env, bool baseline,
@@ -430,7 +475,10 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
     inputs.env = profile_env;
     const auto settings = prefill_settings(work.link, work.routed_scratch);
     const auto workload = prefill_workload(work);
-    const auto execution = work.pair_ready && !work.promotion_only
+    // Historical band receipts bind a compatibility key for this execution. Only supply that key for the measured
+    // chunk; otherwise binding it would qualify an unmeasured chunk merely because its prompt lies in the band.
+    // Scoped promotions keep their own execution key, and explicit/provisional admission is resolved separately.
+    const auto execution = work.pair_ready && !work.promotion_only && work.rows == kTurboPrefillRows
         ? p::ladder_execution({"hip", kTurboPrefillDevice, workload, settings}) : std::string{};
     const auto promotion = work.pair_ready
         ? prefill_promotion_execution(work, settings) : std::string{};
@@ -450,13 +498,15 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
         }
     }
     // pf_wmma is profile-owned per prompt (select_prefill_wmma opens the bundle in a ProfileScope; the switch is never
-    // exported), and that selection admits no --allow-pending run. The shared benchmark opt-in of an unmeasured regime
-    // would only rename the cell in the receipt: report the exact cores that run. STRIX_GLM_PF_WMMA=1 forces the bundle.
+    // exported). The shared benchmark opt-in does not know the regime, so it opens the cell only inside the declared
+    // provisional band, where the bundle then runs stamped unqualified. Anywhere else it would only rename the cell in
+    // the receipt: report the exact cores that run. STRIX_GLM_PF_WMMA=1 forces the bundle.
+    const bool provisional = provisional_prefill_band(r, work);
     for (auto& entry : product.entries) {
-        if (entry.lever->name != "pf_wmma" || entry.status != strix::profile::Status::unqualified) continue;
+        if (entry.lever->name != "pf_wmma" || entry.status != strix::profile::Status::unqualified || provisional) continue;
         entry.value = std::string(entry.lever->builtin);
         entry.status = strix::profile::Status::builtin;
-        entry.reason = "per-prompt cell: the benchmark opt-in does not open it";
+        entry.reason = "per-prompt cell: the benchmark opt-in opens it only in the provisional long band";
         entry.ladder.clear();
         entry.ladder_lowered = false;
     }
@@ -492,9 +542,11 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
 
 // The ordinary pair workload of a lossy profile (FAST or TURBO): the only requests whose prefill the ladder rows of
 // pf_wmma can decide per prompt. Anything else keeps the startup resolution (the exact cores unless switched explicitly).
+// --allow-pending keeps that workload: the shared benchmark arm opens FAST cells only, and the FAST column proposes no
+// other prefill arithmetic (fast_column_prefill_is_bundle), so the rows still decide each prompt and the provisional
+// long band opens the same bundle (resolve_product keeps the benchmark cell there and nowhere else).
 inline bool ordinary_lossy_prefill(const Request& r, const Effective& e) {
     return (r.product.profile == strix::profile::Name::fast || r.product.profile == strix::profile::Name::turbo) &&
-        !r.product.allow_pending &&
         !e.baseline && r.world == 2 && r.xch == "comm" && r.decode && !r.reference_gate &&
         !r.mem_plan && r.idcheck == 0 && e.prefill == "gemv" && e.identity.value == "r1b" &&
         e.mtp_spec.value == "1" && e.decode_xch.value == "xfer" && e.kmax == 3 && e.adaptive &&
@@ -528,15 +580,19 @@ inline bool measured_prefill_switches(const Effective& e, const EnvGet& env) {
 }
 
 // Called for a whole prompt, after pair agreement and the final chunk/layout admission. The composition, the chunk and
-// the lane count are the measured ones of every pf_wmma row; the shared ladder then decides the prompt: the TURBO rows
-// are literal keys (prompt, capacity, generated), the FAST row a band receipt bound to this execution.
+// the lane count are part of the receipt key. Structural admission does not impose the old 8K/single-lane ceiling;
+// automatic selection still needs a matching receipt. Explicit 1 can exercise unqualified regimes, and so can
+// --allow-pending of a lossy profile inside the provisional long band (stamped unqualified); 0 always wins.
 inline bool select_prefill_wmma(const Request& r, const Effective& e, const EnvGet& env, const PrefillWork& work) {
     if (!work.pair_ready || !ordinary_lossy_prefill(r, e) || !measured_prefill_switches(e, env) ||
-        work.rows != kTurboPrefillRows || work.lanes != 1)
+        work.prompt < kPrefillMinPrompt || work.rows == 0U || work.lanes == 0U)
         return false;
     const auto product = resolve_product(r, env, e.baseline, work);
     const auto* wmma = product->find("pf_wmma");
-    return wmma->status == strix::profile::Status::set && wmma->value == "1" &&
+    using strix::profile::Status;
+    const bool admitted = wmma->status == Status::set || wmma->status == Status::explicit_env ||
+        (wmma->status == Status::unqualified && provisional_prefill_band(r, work));
+    return admitted && wmma->value == "1" &&
         product->find("mla_wmma")->value == "1" && product->find("kda_wmma")->value == "1" &&
         product->find("attn_wmma")->value == "1";
 }
@@ -624,6 +680,10 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
         route.replicated_check = env_is(env, strix::pair::kReplicatedStateEnv, "1");
         e.pair_run_ahead = strix::xport::resolve_pair_run_ahead(kRunAhead, env(kRunAhead.env.data()), route);
     }
+    e.hybrid_rot_lut = strix::weight::hybrid_rot_lut::resolve(hybrid_rot_lut::kFamily, env,
+        e.product ? e.product->profile : strix::profile::Name::standard, e.baseline);
+    e.unbound_levers = strix::family_unbound::resolve(kUnboundLevers, env,
+        e.product ? e.product->profile : strix::profile::Name::standard, e.baseline);
     e.xch = r.xch;
     const bool g3_only = r.g3 && !r.decode_or_batch && r.idcheck == 0;
     const bool smoke_head = env_is(env, "STRIX_GLM_SMOKE_HEAD", "1");
@@ -777,6 +837,11 @@ inline void apply_env(const Effective& e, const std::function<void(const char*, 
         if (v.source == "explicit") continue;
         if (v.source == "baseline" || it.app_sets) setenv_if_unset(it.env, v.value.c_str());
     }
+    // The engine reads the overlay switches at load; the tier it gates them with is the one resolved here.
+    if (!e.hybrid_rot_lut.tier_export.empty())
+        setenv_if_unset(strix::weight::hybrid_rot_lut::kTierEnv, e.hybrid_rot_lut.tier_export.c_str());
+    if (e.hybrid_rot_lut.decline) (void)strix::profile::record_decline(*e.hybrid_rot_lut.decline, std::cerr);
+    strix::family_unbound::record(e.unbound_levers, std::cerr);
     if (e.product) strix::profile::apply(*e.product, [&](const char* key, const char* value) {
         // Profile-owned WMMA lives on the request's submission thread only.
         if (std::string_view(key) != "STRIX_GLM_PF_WMMA") setenv_if_unset(key, value);
@@ -847,6 +912,10 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
     s += std::string("effective decode-wire=") + e.decode_wire.name() + " (" + e.decode_wire.reason +
          (e.decode_wire.packed() ? "; identity " + e.decode_wire.identity : std::string()) + ")\n";
     s += std::string("effective pair-run-ahead=") + (e.pair_run_ahead.on ? "1" : "0") + " (" + e.pair_run_ahead.reason + ")\n";
+    if (e.hybrid_rot_lut.request.on() || e.hybrid_rot_lut.decline)  // unset: the effective text is unchanged
+        s += "effective " + strix::weight::hybrid_rot_lut::describe(hybrid_rot_lut::kFamily, e.hybrid_rot_lut) + "\n";
+    for (const auto& decline : e.unbound_levers.declines)  // unset: the effective text is unchanged
+        s += "effective " + strix::profile::decline_line(decline) + "\n";
     line("max-rows", e.max_rows);
     if (max_rows_auto(e)) s += "effective max-rows-admission=startup-admission-and-rank-min (8192 candidate, 4096 fallback)\n";
     s += "effective xch=" + e.xch + "\n";

@@ -12,6 +12,8 @@
 // absolute below; bounds in attn_core/two_term_model.hpp; 3x the attention WMMA); attention_terms
 // 1 is the one-term form. Norms, activations, rotary rotation, residual and the softmax stay FP32.
 // Buffers: encoder_layout.hpp (the same numbers plan() reports). Input pads of the GEMM (in % 128) are zero columns.
+// EncoderForms (strix/vision/encoder.hpp) selects other forms of the same steps, each off by default: their kernels
+// stand next to the incumbent ones, which they leave unchanged.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/vision/encoder.hpp"
@@ -186,6 +188,101 @@ template <unsigned TC> __global__ __launch_bounds__(256) void gemm_kernel(GemmAr
     tall::core<TC>(a.x, a.in, a.rows, GemmCols{a}, lds, GemmStore{a}, (a.flags & kSkipIdle) != 0U);
 }
 
+// ---- EncoderForms: column-fast grid, one-pass split operand, pair epilogue ------------------------------------------
+
+// The low operand of a split activation, as split_lo_kernel + the core's cast produce it: fp16(x - fp32(fp16(x))),
+// 0 when the high part overflows.
+__device__ __forceinline__ tall::Half16 lo_fragment(const float* x, unsigned in, unsigned row, unsigned unit) {
+    const auto raw = tall::detail::row_raw(reinterpret_cast<const unsigned char*>(tall::detail::uniform(x)), row * in * 4U + unit * 64U);
+    tall::Half16 h;
+#pragma unroll
+    for (unsigned i = 0; i < 16U; ++i) {
+        const float v = raw.f[i / 4U][i % 4U], hi = static_cast<float>(static_cast<_Float16>(v));
+        h[i] = static_cast<_Float16>(__builtin_isfinite(hi) ? v - hi : 0.0F);
+    }
+    return h;
+}
+// GemmCols on a column-fast grid (grid.x = column block): same tiles, same chains.
+struct GemmFastCols {
+    static constexpr bool kColumnFast = true;
+    const GemmArgs& a;
+    __device__ __forceinline__ tall::ColumnTile tile(unsigned i) const { return GemmCols{a}.tile(i); }
+};
+// Split activations in one pass: the core runs a chain on the high operand (its own cast of x) and one on the low
+// operand per column tile and stores hi + lo * 1 = the sum the two-pass form stores with kSum (unblocked merge).
+struct GemmHiLoCols : GemmFastCols {
+    static constexpr unsigned kHiLoBlockUnits = 0U;
+    static constexpr float kHiLoUnscale = 1.0F;
+    __device__ __forceinline__ tall::Half16 fragment_lo(unsigned row, unsigned unit) const { return lo_fragment(a.x, a.in, row, unit); }
+};
+template <unsigned TC, bool HiLo> __global__ __launch_bounds__(256) void gemm_form_kernel(GemmArgs a) {
+    __shared__ tall::Storage<TC> lds;
+    if constexpr (HiLo) tall::core<TC>(a.x, a.in, a.rows, GemmHiLoCols{{a}}, lds, GemmStore{a}, (a.flags & kSkipIdle) != 0U);
+    else tall::core<TC>(a.x, a.in, a.rows, GemmFastCols{a}, lds, GemmStore{a}, (a.flags & kSkipIdle) != 0U);
+}
+
+// SwiGLU in the store of the first MLP GEMM. The panel holds 2 m outputs (m % 16 == 0): rows [0, m) and [m, 2 m) are
+// the two products of output j (gate | up or up | gate). A work-group of TC column tiles covers TC / 2 output tiles:
+// tile t < TC / 2 is the first product, tile t + TC / 2 the second product of the same outputs.
+struct PairArgs {
+    const float* x;      // [rows][in]
+    const _Float16* w;   // [2 * tiles * 16][in]
+    float* out;          // [rows][ostride], columns < tiles * 16 written
+    const float* bias;   // [2 * tiles * 16]
+    unsigned* failure;
+    unsigned in, rows, ostride, tiles, tile0, gate_first, skip;  // tiles = m / 16 output tiles, tile0 = first of the launch
+    float scale, limit;
+};
+template <unsigned TC> struct PairCols {
+    static constexpr bool kColumnFast = true;
+    const PairArgs& a;
+    __device__ __forceinline__ tall::ColumnTile tile(unsigned i) const {
+        const unsigned t = i % TC, ot = a.tile0 + i / TC * (TC / 2U) + t % (TC / 2U);
+        const bool live = ot < a.tiles;
+        const unsigned o = live ? ot : a.tiles - 1U, u = o + (t >= TC / 2U ? a.tiles : 0U);
+        return {a.w + static_cast<std::size_t>(u) * 16U * a.in, a.out + o * 16U, a.ostride, live};
+    }
+};
+template <unsigned TC> struct PairHiLoCols : PairCols<TC> {
+    static constexpr unsigned kHiLoBlockUnits = 0U;
+    static constexpr float kHiLoUnscale = 1.0F;
+    __device__ __forceinline__ tall::Half16 fragment_lo(unsigned row, unsigned unit) const {
+        return lo_fragment(this->a.x, this->a.in, row, unit);
+    }
+};
+// The arithmetic of act_kernel mode 2, in its order, on the two sums of one output.
+template <unsigned TC> struct PairStore {
+    const PairArgs& a;
+    unsigned bad = 0U;
+    struct Tile {
+        float* out;
+        float gate_bias, up_bias;
+    };
+    __device__ __forceinline__ Tile open(unsigned i, const tall::ColumnTile& ct, unsigned c) const {
+        const unsigned col = (a.tile0 + i / TC * (TC / 2U) + i % TC) * 16U + c, other = a.tiles * 16U + col;
+        return {tall::detail::uniform(ct.y) + c, a.bias[a.gate_first ? col : other], a.bias[a.gate_first ? other : col]};
+    }
+    __device__ __forceinline__ void put_pair(const Tile& t, unsigned r, float first, float second) {
+        float g = (a.gate_first ? first : second) * a.scale + t.gate_bias, u = (a.gate_first ? second : first) * a.scale + t.up_bias;
+        if (a.limit > 0.0F) {
+            g = fminf(g, a.limit);
+            u = fminf(fmaxf(u, -a.limit), a.limit);
+        }
+        const float y = g / (1.0F + expf(-g)) * u;
+        if (!__builtin_isfinite(y)) bad = 1U;
+        t.out[static_cast<std::size_t>(r) * a.ostride] = y;
+    }
+    __device__ __forceinline__ void close() const {
+        if (bad) atomicOr(a.failure, kNonfinite);
+    }
+    template <class F> __device__ __forceinline__ void run(F&& f) { f(*this); }
+};
+template <unsigned TC, bool HiLo> __global__ __launch_bounds__(256) void pair_kernel(PairArgs a) {
+    __shared__ tall::Storage<TC> lds;
+    if constexpr (HiLo) tall::core<TC>(a.x, a.in, a.rows, PairHiLoCols<TC>{{a}}, lds, PairStore<TC>{a}, a.skip != 0U);
+    else tall::core<TC>(a.x, a.in, a.rows, PairCols<TC>{a}, lds, PairStore<TC>{a}, a.skip != 0U);
+}
+
 // dst[r][c] = (add ? dst[r][c] : 0) + src[r][c] * scale + bias[c]
 __global__ __launch_bounds__(256) void affine_kernel(float* dst, unsigned dstride, const float* src, unsigned sstride, unsigned n,
                                                      unsigned rows, const float* bias, float scale, unsigned add, unsigned* failure) {
@@ -255,6 +352,108 @@ __global__ __launch_bounds__(256) void norm_kernel(const float* x, unsigned xstr
     for (unsigned i = tid; i < n; i += 256U) yr[i] = (xr[i] - mean) * inv * w[i] + b[i];
 }
 
+// Sum of the work-group's 256 partial sums in the order of the LDS tree of norm_kernel: the levels of step 128, 64 and
+// 32 as one expression of wave 0 (lane t: ((p[t] + p[t+128]) + (p[t+64] + p[t+192])) + ((p[t+32] + p[t+160]) +
+// (p[t+96] + p[t+224]))), the levels of step 16 .. 1 as wave shuffles (lane t < step gets v[t] + v[t + step]).
+// Two barriers instead of nine; every thread gets the total.
+__device__ __forceinline__ float tree_sum(float* part, float s) {
+    const unsigned tid = threadIdx.x;
+    part[tid] = s;
+    __syncthreads();
+    if (tid < 32U) {
+        float v = ((part[tid] + part[tid + 128U]) + (part[tid + 64U] + part[tid + 192U])) +
+                  ((part[tid + 32U] + part[tid + 160U]) + (part[tid + 96U] + part[tid + 224U]));
+        for (int step = 16; step; step >>= 1) v = v + __shfl_xor(v, step, 32);
+        if (tid == 0U) part[0] = v;
+    }
+    __syncthreads();
+    return part[0];
+}
+// norm_kernel for n <= 2048 (EncoderForms::norm_wave): each thread keeps its (at most 8) elements of the row in
+// registers for the three passes and the reductions are tree_sum. Same sums in the same order, same formula.
+inline constexpr unsigned kNormWaveWidth = 2048;
+__global__ __launch_bounds__(256) void norm_wave_kernel(const float* x, unsigned xstride, float* y, unsigned ystride, unsigned n,
+                                                        const float* w, const float* b, float eps, unsigned layer) {
+    __shared__ float part[256];
+    const unsigned tid = threadIdx.x;
+    const float* xr = x + static_cast<std::size_t>(blockIdx.x) * xstride;
+    float v[8];
+#pragma unroll
+    for (unsigned k = 0; k < 8U; ++k) {
+        const unsigned i = tid + 256U * k;
+        v[k] = i < n ? xr[i] : 0.0F;
+    }
+    float mean = 0.0F;
+    if (layer) {
+        float s = 0.0F;
+#pragma unroll
+        for (unsigned k = 0; k < 8U; ++k)
+            if (tid + 256U * k < n) s += v[k];
+        mean = tree_sum(part, s) / static_cast<float>(n);
+        __syncthreads();  // every thread has read the total before the slots are written again
+    }
+    float s = 0.0F;
+#pragma unroll
+    for (unsigned k = 0; k < 8U; ++k)
+        if (tid + 256U * k < n) {
+            const float d = v[k] - mean;
+            s += d * d;
+        }
+    const float inv = 1.0F / sqrtf(tree_sum(part, s) / static_cast<float>(n) + eps);
+    float* yr = y + static_cast<std::size_t>(blockIdx.x) * ystride;
+#pragma unroll
+    for (unsigned k = 0; k < 8U; ++k) {
+        const unsigned i = tid + 256U * k;
+        if (i < n) yr[i] = (v[k] - mean) * inv * w[i] + b[i];
+    }
+}
+
+// EncoderConfig::qk_norm: every head's q and k vector of a row is normed over head_dim, in place, before the rotary
+// step (the tower's norm kind and eps; w, b of head_dim shared by the heads). One wave per vector: grid (rows,
+// ceil(2 heads / 8)), vector v = 8 blockIdx.y + wave: q of head v for v < heads, k of head v - heads after. A lane
+// holds elements lane, lane + 32, lane + 64 (d <= 80); the sums are wave reductions, the formula is norm_kernel's.
+__global__ __launch_bounds__(256) void qk_norm_kernel(float* qkv, unsigned qstride, unsigned heads, unsigned d, unsigned w,
+                                                      const float* qw, const float* qb, const float* kw, const float* kb, float eps,
+                                                      unsigned layer) {
+    const unsigned lane = threadIdx.x & 31U, vec = blockIdx.y * 8U + (threadIdx.x >> 5U);
+    if (vec >= 2U * heads) return;
+    const bool key = vec >= heads;
+    float* const p = qkv + static_cast<std::size_t>(blockIdx.x) * qstride + (key ? w : 0U) + (key ? vec - heads : vec) * d;
+    const float* const nw = key ? kw : qw;
+    const float* const nb = key ? kb : qb;
+    float v[3];
+#pragma unroll
+    for (unsigned k = 0; k < 3U; ++k) {
+        const unsigned e = lane + 32U * k;
+        v[k] = e < d ? p[e] : 0.0F;
+    }
+    const auto wave_sum = [](float s) __attribute__((always_inline)) {
+        for (int step = 16; step; step >>= 1) s = s + __shfl_xor(s, step, 32);
+        return s;
+    };
+    float mean = 0.0F;
+    if (layer) {
+        float s = 0.0F;
+#pragma unroll
+        for (unsigned k = 0; k < 3U; ++k)
+            if (lane + 32U * k < d) s += v[k];
+        mean = wave_sum(s) / static_cast<float>(d);
+    }
+    float s = 0.0F;
+#pragma unroll
+    for (unsigned k = 0; k < 3U; ++k)
+        if (lane + 32U * k < d) {
+            const float c = v[k] - mean;
+            s += c * c;
+        }
+    const float inv = 1.0F / sqrtf(wave_sum(s) / static_cast<float>(d) + eps);
+#pragma unroll
+    for (unsigned k = 0; k < 3U; ++k) {
+        const unsigned e = lane + 32U * k;
+        if (e < d) p[e] = (v[k] - mean) * inv * nw[e] + nb[e];
+    }
+}
+
 struct ActArgs {
     const float* mid;   // [rows][mstride] raw GEMM sums
     float* out;         // [rows][ostride]
@@ -301,14 +500,16 @@ struct PackArgs {
     unsigned* failure;
     unsigned qstride, row0, n, slot0, heads, d, dp, w, vstride, half;
 };
-__global__ __launch_bounds__(256) void pack_kernel(PackArgs a) {
-    const unsigned slot = blockIdx.x, src = a.row0 + mask::bidir_key(slot, a.n), hw = a.heads * a.dp, hd = a.d / 2U;
+// pack_storage_kernel is the same body for keys in storage order (EncoderForms::key_range): slot s < n holds row s
+// once, slots n .. round16(n) hold zero keys (the fixed key range never reads past key n - 1).
+template <bool Storage> __device__ __forceinline__ void pack_body(PackArgs a) {
+    const unsigned slot = blockIdx.x, src = a.row0 + (Storage ? (slot < a.n ? slot : 0U) : mask::bidir_key(slot, a.n)), hw = a.heads * a.dp, hd = a.d / 2U;
     const float* row = a.qkv + static_cast<std::size_t>(src) * a.qstride;
     bool bad = false;
     for (unsigned e = threadIdx.x; e < hw; e += 256U) {
         const unsigned h = e / a.dp, d = e % a.dp;
         float qv = 0.0F, kv = 0.0F, vv = 0.0F;
-        if (d < a.d) {
+        if (d < a.d && (!Storage || slot < a.n)) {
             const unsigned at = h * a.d + d;
             qv = row[at];
             kv = row[a.w + at];
@@ -338,6 +539,8 @@ __global__ __launch_bounds__(256) void pack_kernel(PackArgs a) {
     }
     if (bad) atomicOr(a.failure, kOperandRange);
 }
+__global__ __launch_bounds__(256) void pack_kernel(PackArgs a) { pack_body<false>(a); }
+__global__ __launch_bounds__(256) void pack_storage_kernel(PackArgs a) { pack_body<true>(a); }
 
 // Attention output [row][head][dp] -> GEMM input [row][heads * d] (pitch ostride).
 __global__ __launch_bounds__(256) void compact_kernel(const float* ao, float* out, unsigned ostride, unsigned heads, unsigned d,
@@ -403,6 +606,15 @@ struct BidirPolicy {
     }
     __device__ static unsigned* failure(const Args& a) { return a.failure; }
 };
+// EncoderForms::key_range: every row reads the keys 0 .. n - 1 in storage order (the core's fixed key range) instead
+// of its rotated causal window, so each key is stored once. Same operands and accessors.
+template <unsigned D, unsigned DP, unsigned Terms>
+struct StoragePolicy : BidirPolicy<D, DP, Terms> {
+    using Args = AttnArgs;
+    __device__ static unsigned position(const Args&) { return 0U; }
+    __device__ static unsigned window(const Args&) { return 0U; }
+    __host__ __device__ static mask::Range key_range(const Args& a) { return mask::all_keys(a.n); }
+};
 
 unsigned blocks_of(std::size_t count) { return static_cast<unsigned>((count + 255U) / 256U); }
 
@@ -439,22 +651,22 @@ Panel make_panel(const Tensor& w, const Tensor& bias, EncoderLoadStats* st = nul
     std::atomic<bool> nonfinite{false};
     layout::parallel_ranges(p.n, p.in, [&](std::size_t o0, std::size_t o1) {
         for (std::size_t o = o0; o < o1; ++o) {
-            float t = 0.0F;
+            float most = 0.0F;
             for (std::size_t c = 0; c < p.in; ++c) {
                 const float v = w.at(o * p.in + c);
                 if (!std::isfinite(v)) {
                     nonfinite = true;
                     return;
                 }
-                t = std::max(t, std::fabs(v));
+                most = std::max(most, std::fabs(v));
             }
-            row_top[o] = t;
+            row_top[o] = most;
         }
     });
     if (nonfinite) throw std::invalid_argument("vision encoder: nonfinite weight");
     ls.scan_ms += ms_from(t);
     float top = 0.0F;
-    for (const float t : row_top) top = std::max(top, t);
+    for (const float row : row_top) top = std::max(top, row);
     // Largest magnitude lands in [2^13, 2^14): far from the FP16 overflow, small entries far from the subnormals.
     const int k = top > 0.0F ? std::clamp(13 - std::ilogb(top), -60, 60) : 0;
     p.inv = std::ldexp(1.0F, -k);
@@ -532,6 +744,16 @@ __global__ __launch_bounds__(256) void unshuffle_kernel(const float* hid, unsign
     }
     x[i] = v;
 }
+// Packed cells (MergeProjector::Layout::packed_cells): token t is the concatenation of its ratio^2 consecutive hidden
+// rows. x[t][inp], zeros in the pads.
+__global__ __launch_bounds__(256) void pack_cells_kernel(const float* hid, unsigned pitch, float* x, unsigned inp, unsigned in,
+                                                         unsigned width, std::size_t count) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * 256U + threadIdx.x;
+    if (i >= count) return;
+    const std::size_t t = i / inp;
+    const unsigned j = static_cast<unsigned>(i % inp);
+    x[i] = j < in ? hid[(t * (in / width) + j / width) * pitch + j % width] : 0.0F;
+}
 // The host activate() formula (src/vision/projector.cpp) in FP64, same operation order; this file is built without
 // contraction, so no step is fused.
 __device__ float activate_f64(unsigned act, float v) {
@@ -553,6 +775,8 @@ __global__ __launch_bounds__(256) void project_act_kernel(const float* y, unsign
 struct Block {
     Panel qkv, out, mlp1, mlp2;
     Dev n1w, n1b, n2w, n2b;
+    Dev qnw, qnb, knw, knb;  // EncoderConfig::qk_norm: [head_dim]
+    std::size_t vector_bytes() const { return n1w.n + n1b.n + n2w.n + n2b.n + qnw.n + qnb.n + knw.n + knb.n; }
 };
 
 }  // namespace
@@ -600,6 +824,10 @@ struct Encoder::Impl {
             const unsigned nr = std::min(cap, rows - r0);
             const float* xs = x + static_cast<std::size_t>(r0) * p.inp;
             float* ys = y + static_cast<std::size_t>(r0) * p.n16;
+            if (lo && opt.forms.hilo) {  // both operands in one pass
+                launch_hilo(p, xs, nr, ys);
+                continue;
+            }
             launch(p, xs, nr, ys);
             if (lo) {
                 const std::size_t count = static_cast<std::size_t>(nr) * p.inp, sums = static_cast<std::size_t>(nr) * p.n16;
@@ -620,6 +848,18 @@ struct Encoder::Impl {
                    dstride, p.n, flags | (tail ? kSkipIdle : 0U), p.inv};
         const unsigned gx = (rows + tall::kRows - 1U) / tall::kRows;
         const tall::Plan pl = tall::plan(a.tiles, rows, tail);
+        if (opt.forms.column_fast) {  // the same launches on a column-fast grid (grid.x = column block)
+            if (pl.full) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_form_kernel<16, false>), dim3(pl.full, gx), dim3(256), 0, stream, a);
+            a.tile0 = pl.full * 16U;
+            const dim3 fast(pl.gy, gx);
+            switch (pl.tc) {
+            case 4: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_form_kernel<4, false>), fast, dim3(256), 0, stream, a); break;
+            case 2: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_form_kernel<2, false>), fast, dim3(256), 0, stream, a); break;
+            case 1: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_form_kernel<1, false>), fast, dim3(256), 0, stream, a); break;
+            default: break;
+            }
+            return;
+        }
         if (pl.full) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gemm_kernel<16>, dim3(gx, pl.full), dim3(256), 0, stream, a);
         a.tile0 = pl.full * 16U;
         const dim3 grid(gx, pl.gy);
@@ -628,6 +868,50 @@ struct Encoder::Impl {
         case 2: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gemm_kernel<2>, grid, dim3(256), 0, stream, a); break;
         case 1: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gemm_kernel<1>, grid, dim3(256), 0, stream, a); break;
         default: break;
+        }
+    }
+    // Split operand in one pass (EncoderForms::hilo): a hi and a lo chain per column tile, so a work-group holds at
+    // most four column tiles (eight accumulators). They do not all stay in registers: the recorded build of the
+    // four-tile form spills 231 VGPRs (480 B of scratch) and the two-tile form 57 (120 B), see
+    // tools/kernel_scratch_allowance.txt; read the generated code before timing this form. A dead tile of the last
+    // column block is computed and never stored. `flags` are the store bits of the finished sum (no kSum: the store
+    // gets hi + lo).
+    void launch_hilo(const Panel& p, const float* x, unsigned rows, float* y, unsigned flags = 0U, float* dst = nullptr,
+                     unsigned dstride = 0U) const {
+        const GemmArgs a{x, p.w.as<const _Float16>(), y, p.inp, rows, p.n16, p.n16 / 16U, 0U, dst, p.b.as<const float>(), failure.as<unsigned>(),
+                         dstride, p.n, flags | (tall::tail_policy() ? kSkipIdle : 0U), p.inv};
+        const unsigned gx = (rows + tall::kRows - 1U) / tall::kRows, tc = a.tiles >= 4U ? 4U : a.tiles >= 2U ? 2U : 1U;
+        const dim3 grid((a.tiles + tc - 1U) / tc, gx);
+        switch (tc) {
+        case 4: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_form_kernel<4, true>), grid, dim3(256), 0, stream, a); break;
+        case 2: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_form_kernel<2, true>), grid, dim3(256), 0, stream, a); break;
+        default: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (gemm_form_kernel<1, true>), grid, dim3(256), 0, stream, a); break;
+        }
+    }
+    // EncoderForms::mlp_pair applies: SwiGLU, whole output tiles, and a split operand only in its one-pass form.
+    bool pair_mlp(const Panel& p, unsigned mode, bool split) const {
+        return opt.forms.mlp_pair && mode == 2U && p.n % 32U == 0U && p.n16 == p.n && (!split || opt.forms.hilo);
+    }
+    // out[rows][ostride] (columns < p.n / 2) = swiglu of the two halves of x * p: the first MLP linear and its
+    // activation in one pass (pair store). Bits of gemm() + act_kernel mode 2.
+    void mlp_pair(const Panel& p, const float* x, unsigned rows, float* out, unsigned ostride, bool gate_first, float limit, bool split) const {
+        const unsigned cap = std::max(128U, static_cast<unsigned>(0xFFFFFFFFULL / (4ULL * p.inp)) / 128U * 128U);
+        for (unsigned r0 = 0; r0 < rows; r0 += cap) {
+            const unsigned nr = std::min(cap, rows - r0), gx = (nr + tall::kRows - 1U) / tall::kRows;
+            PairArgs a{x + static_cast<std::size_t>(r0) * p.inp, p.w.as<const _Float16>(), out + static_cast<std::size_t>(r0) * ostride,
+                       p.b.as<const float>(), failure.as<unsigned>(), p.inp, nr, ostride, p.n / 32U, 0U, gate_first ? 1U : 0U,
+                       tall::tail_policy() ? 1U : 0U, p.inv, limit};
+            if (split) {  // two chains per column tile: two output tiles per work-group
+                const unsigned full = a.tiles / 2U;
+                if (full) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (pair_kernel<4, true>), dim3(full, gx), dim3(256), 0, stream, a);
+                a.tile0 = full * 2U;
+                if (a.tiles % 2U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (pair_kernel<2, true>), dim3(1U, gx), dim3(256), 0, stream, a);
+                continue;
+            }
+            const unsigned full = a.tiles / 8U;
+            if (full) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (pair_kernel<16, false>), dim3(full, gx), dim3(256), 0, stream, a);
+            a.tile0 = full * 8U;
+            if (a.tiles % 8U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (pair_kernel<2, false>), dim3(a.tiles % 8U, gx), dim3(256), 0, stream, a);
         }
     }
     // dst[rows][dstride] (columns < p.n) = (add ? dst : 0) + sums * scale + bias: the whole linear. `raw` is the
@@ -652,6 +936,10 @@ struct Encoder::Impl {
                 launch(p, xs, nr, ys, mode, ds, dstride);
                 continue;
             }
+            if (opt.forms.hilo) {
+                launch_hilo(p, xs, nr, ys, mode, ds, dstride);
+                continue;
+            }
             const std::size_t count = static_cast<std::size_t>(nr) * p.inp;
             launch(p, xs, nr, ys);
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, split_lo_kernel, dim3(blocks_of(count)), dim3(256), 0, stream, xs, lo, count);
@@ -663,20 +951,32 @@ struct Encoder::Impl {
                            p.n16, p.n, rows, p.b.as<const float>(), p.inv, add ? 1U : 0U, failure.as<unsigned>());
     }
     void norm(const float* x, float* y, unsigned pitch, unsigned rows, const Dev& w, const Dev& b) const {
+        const unsigned layer = cfg.norm == EncoderConfig::Norm::layernorm ? 1U : 0U;
+        if (opt.forms.norm_wave && cfg.width <= kNormWaveWidth) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, norm_wave_kernel, dim3(rows), dim3(256), 0, stream, x, pitch, y, pitch, cfg.width,
+                               w.as<const float>(), b.as<const float>(), cfg.eps, layer);
+            return;
+        }
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, norm_kernel, dim3(rows), dim3(256), 0, stream, x, pitch, y, pitch, cfg.width, w.as<const float>(),
-                           b.as<const float>(), cfg.eps, cfg.norm == EncoderConfig::Norm::layernorm ? 1U : 0U);
+                           b.as<const float>(), cfg.eps, layer);
     }
-    template <unsigned Terms> void attention_terms(const AttnArgs& a, unsigned d) const {
+    template <template <unsigned, unsigned, unsigned> class Policy, unsigned Terms> void attention_terms(const AttnArgs& a, unsigned d) const {
         switch (d) {
-        case 64: attn_core::dense::launch<BidirPolicy<64, 64, Terms>>(a, a.heads, stream); break;
-        case 72: attn_core::dense::launch<BidirPolicy<72, 80, Terms>>(a, a.heads, stream); break;
-        case 80: attn_core::dense::launch<BidirPolicy<80, 80, Terms>>(a, a.heads, stream); break;
+        case 64: attn_core::dense::launch<Policy<64, 64, Terms>>(a, a.heads, stream); break;
+        case 72: attn_core::dense::launch<Policy<72, 80, Terms>>(a, a.heads, stream); break;
+        case 80: attn_core::dense::launch<Policy<80, 80, Terms>>(a, a.heads, stream); break;
         default: throw std::invalid_argument("vision encoder: head dimension");
         }
     }
     void attention(const AttnArgs& a, unsigned d) const {
-        if (a.klo) attention_terms<2>(a, d);
-        else attention_terms<1>(a, d);
+        if (opt.forms.key_range) {
+            if (a.klo) attention_terms<StoragePolicy, 2>(a, d);
+            else attention_terms<StoragePolicy, 1>(a, d);
+        } else if (a.klo) {
+            attention_terms<BidirPolicy, 2>(a, d);
+        } else {
+            attention_terms<BidirPolicy, 1>(a, d);
+        }
     }
     void sync(const char* what) const {
         ck(hipStreamSynchronize(stream), what);
@@ -692,9 +992,11 @@ struct Encoder::Impl {
         for (unsigned r = 0; r < rows; ++r) std::memcpy(&out[std::size_t{r} * width], &raw[std::size_t{r} * pitch], std::size_t{width} * 4U);
         return out;
     }
-    void check_failure() const {
+    // drained: the caller's download() of this encode already waited for the stream (nothing was enqueued since), so
+    // the flag is read without a second wait.
+    void check_failure(bool drained = false) const {
         unsigned bits = 0;
-        sync("encode");
+        if (!drained) sync("encode");
         ck(hipMemcpy(&bits, failure.p, 4U, hipMemcpyDeviceToHost), "failure flag");
         if (bits) throw std::runtime_error("vision encoder: numeric failure bits " + std::to_string(bits));
     }
@@ -710,7 +1012,7 @@ Encoder::Encoder(EncoderConfig cfg, EncoderOptions opt) : impl_(std::make_unique
     impl_->failure = Dev(layout::kAlign);
 }
 Encoder::~Encoder() = default;
-const char* Encoder::arithmetic() const { return effective_arithmetic(impl_->opt.attention_terms); }
+const char* Encoder::arithmetic() const { return effective_arithmetic(impl_->opt); }
 
 void Encoder::load(const EncoderWeights& w) {
     auto& im = *impl_;
@@ -732,6 +1034,12 @@ void Encoder::load(const EncoderWeights& w) {
         d.n1b = make_vector(b.norm1_b, im.cfg.width);
         d.n2w = make_vector(b.norm2_w, im.cfg.width);
         d.n2b = make_vector(b.norm2_b, im.cfg.width);
+        if (im.cfg.qk_norm) {
+            d.qnw = make_vector(b.q_norm_w, im.cfg.head_dim());
+            d.qnb = make_vector(b.q_norm_b, im.cfg.head_dim());
+            d.knw = make_vector(b.k_norm_w, im.cfg.head_dim());
+            d.knb = make_vector(b.k_norm_b, im.cfg.head_dim());
+        }
         ls.vectors_ms += ms_from(tv);
         im.blocks.push_back(std::move(d));
     }
@@ -779,7 +1087,7 @@ bool Encoder::loaded() const { return impl_->loaded; }
 std::size_t Encoder::device_bytes() const {
     const auto& im = *impl_;
     std::size_t b = im.patch.bytes() + im.enw.n + im.enb.n + im.fnw.n + im.fnb.n + im.ws.n + im.failure.n;
-    for (const auto& d : im.blocks) b += d.qkv.bytes() + d.out.bytes() + d.mlp1.bytes() + d.mlp2.bytes() + d.n1w.n + d.n1b.n + d.n2w.n + d.n2b.n;
+    for (const auto& d : im.blocks) b += d.qkv.bytes() + d.out.bytes() + d.mlp1.bytes() + d.mlp2.bytes() + d.vector_bytes();
     for (const auto& [key, p] : im.projector.entries()) b += p.bytes();
     return b + im.px.n + im.py.n + im.pact.n + im.py2.n + im.plo.n + im.pylo.n + im.phid.n;
 }
@@ -823,7 +1131,8 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
     std::vector<unsigned> tiles = grid.tile_end;
     if (tiles.empty()) tiles.push_back(grid.rows);
     std::uint64_t slots64 = 0;
-    for (std::size_t t = 0; t < tiles.size(); ++t) slots64 += layout::key_slots(tiles[t] - (t ? tiles[t - 1U] : 0U));
+    const bool storage_keys = im.opt.forms.key_range;
+    for (std::size_t t = 0; t < tiles.size(); ++t) slots64 += layout::key_slots(tiles[t] - (t ? tiles[t - 1U] : 0U), storage_keys);
     if (slots64 > 0x7FFFFFF0ULL) throw std::invalid_argument("vision encoder: too many rows");
     const unsigned N = grid.rows, slots = static_cast<unsigned>(slots64);
     const auto g = layout::geometry(c, N, slots, im.opt);
@@ -933,15 +1242,22 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
         void layer_begin(unsigned) { tl = std::chrono::steady_clock::now(); }
         void attn_norm(unsigned l) { im.norm(x, nrm, g.wp, N, im.blocks[l].n1w, im.blocks[l].n1b); }
         void qkv(unsigned l) {
-            im.linear(im.blocks[l].qkv, nrm, N, qkvb, qkvb, g.q16, false, lo, ylo);
+            const auto& B = im.blocks[l];
+            im.linear(B.qkv, nrm, N, qkvb, qkvb, g.q16, false, lo, ylo);
+            if (c.qk_norm)
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qk_norm_kernel, dim3(N, (2U * g.heads + 7U) / 8U), dim3(256), 0, stream, qkvb, g.q16, g.heads, g.d,
+                                   g.w, B.qnw.as<const float>(), B.qnb.as<const float>(), B.knw.as<const float>(), B.knb.as<const float>(),
+                                   c.eps, c.norm == EncoderConfig::Norm::layernorm ? 1U : 0U);
             slot0 = 0;
         }
         void rope(unsigned) {}
         void attend(unsigned, unsigned row0, unsigned n) {
-            const unsigned cap = layout::key_slots(n);
+            const bool storage = im.opt.forms.key_range;
+            const unsigned cap = layout::key_slots(n, storage);
             const PackArgs pa{qkvb, dcos, dsin, q, k, vt, klo, vtlo, im.failure.as<unsigned>(), g.q16, row0, n, slot0, g.heads, g.d, g.dp, g.w, slots,
                               c.rope_pairing == EncoderConfig::RopePairing::half ? 1U : 0U};
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pack_kernel, dim3(cap), dim3(256), 0, stream, pa);
+            if (storage) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pack_storage_kernel, dim3(cap), dim3(256), 0, stream, pa);
+            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pack_kernel, dim3(cap), dim3(256), 0, stream, pa);
             const AttnArgs aa{q, ao, k, vt, klo, vtlo, im.failure.as<unsigned>(), n, row0, slot0, g.heads, slots};
             im.attention(aa, g.d);
             slot0 += cap;
@@ -958,10 +1274,14 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
         void mlp_norm(unsigned l) { im.norm(x, nrm, g.wp, N, im.blocks[l].n2w, im.blocks[l].n2b); }
         void mlp(unsigned l, unsigned r0, unsigned nr) {  // one row chunk, so the wide middle stays under the workspace cap
             const auto& B = im.blocks[l];
-            im.gemm(B.mlp1, nrm + static_cast<std::size_t>(r0) * g.wp, nr, mid, mlo, mylo);
-            const ActArgs a{mid, act, B.mlp1.b.as<const float>(), im.failure.as<unsigned>(), B.mlp1.inv, c.swiglu_limit, g.m116, g.mp, g.m, nr,
-                            mode, c.swiglu_gate_first ? 1U : 0U};
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, act_kernel, dim3(blocks_of(static_cast<std::size_t>(nr) * g.m)), dim3(256), 0, stream, a);
+            if (im.pair_mlp(B.mlp1, mode, mlo != nullptr)) {
+                im.mlp_pair(B.mlp1, nrm + static_cast<std::size_t>(r0) * g.wp, nr, act, g.mp, c.swiglu_gate_first, c.swiglu_limit, mlo != nullptr);
+            } else {
+                im.gemm(B.mlp1, nrm + static_cast<std::size_t>(r0) * g.wp, nr, mid, mlo, mylo);
+                const ActArgs a{mid, act, B.mlp1.b.as<const float>(), im.failure.as<unsigned>(), B.mlp1.inv, c.swiglu_limit, g.m116, g.mp, g.m, nr,
+                                mode, c.swiglu_gate_first ? 1U : 0U};
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, act_kernel, dim3(blocks_of(static_cast<std::size_t>(nr) * g.m)), dim3(256), 0, stream, a);
+            }
             im.linear(B.mlp2, act, nr, o2, x + static_cast<std::size_t>(r0) * g.wp, g.wp, true, mlo, mylo);
         }
         void tap(unsigned, std::vector<std::vector<float>>& taps) { taps.push_back(im.download(x, g.wp, N, g.w)); }
@@ -980,7 +1300,7 @@ EncoderOutput Encoder::run(const PatchGrid& grid, const PositionInputs& pos, Enc
     tower::drive(c, tower::tile_ends(grid), N, g.chunk, !pos.addend.empty(), steps, out);
     const float* const hidden = steps.hidden;
     if (!keep_hidden) out.hidden = im.download(hidden, g.wp, N, g.w);
-    im.check_failure();
+    im.check_failure(!keep_hidden);  // the download waited for the stream; a resident result waits here
     if (keep_hidden) {  // valid until the next encode, reserve() or unload()
         im.hid = hidden;
         im.hid_pitch = g.wp;
@@ -1010,7 +1330,7 @@ void Encoder::linear(const Tensor& w, const Tensor& bias, const float* x, std::s
     float* const ylo = im.opt.split_activations ? im.pylo.as<float>() : nullptr;
     im.linear(p, im.px.as<const float>(), nr, im.py.as<float>(), im.py.as<float>(), p.n16, false, lo, ylo);
     const std::vector<float> got = im.download(im.py.as<const float>(), p.n16, nr, p.n);  // synchronises before `padded` dies
-    im.check_failure();
+    im.check_failure(true);
     std::memcpy(y, got.data(), got.size() * 4U);
 }
 
@@ -1019,9 +1339,11 @@ void Encoder::merge_project(const EncoderOutput& hidden, unsigned grid_h, unsign
     const bool resident = hidden.device_epoch != 0;
     if (resident && (!hidden.resident_for(im.owner, im.epoch) || !im.hid))
         throw std::logic_error("vision encoder: the device hidden rows of this output were overwritten");
-    if (!project_device() || m.layout == MergeProjector::Layout::packed_cells) {
-        // Packed cells already have the GEMM order. Use the shared host graph through device linear(): it reads host
-        // hidden rows only, so a device-resident output is refused here by name.
+    const bool packed = m.layout == MergeProjector::Layout::packed_cells;
+    if (!project_device() || (packed && !im.opt.forms.packed_project)) {
+        // Packed cells already have the GEMM order. Without EncoderForms::packed_project they use the shared host
+        // graph through device linear(): it reads host hidden rows only, so a device-resident output is refused here
+        // by name.
         if (resident)
             throw std::invalid_argument("vision encoder: the packed-cell merge projector takes host hidden rows "
                                         "(encode(), not a device-resident encode_for_projection() output)");
@@ -1059,15 +1381,18 @@ void Encoder::merge_project(const EncoderOutput& hidden, unsigned grid_h, unsign
         ylo = im.pylo.as<float>();
     }
     ck(hipMemsetAsync(im.failure.p, 0, 4U, stream), "failure clear");
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, unshuffle_kernel, dim3(blocks_of(x1)), dim3(256), 0, stream, src, pitch, im.px.as<float>(), p1.inp, p1.in, R,
-                       m.row_major ? 1U : 0U, grid_h, grid_w, mw, x1);
+    if (packed)
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, pack_cells_kernel, dim3(blocks_of(x1)), dim3(256), 0, stream, src, pitch, im.px.as<float>(), p1.inp, p1.in, W, x1);
+    else
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, unshuffle_kernel, dim3(blocks_of(x1)), dim3(256), 0, stream, src, pitch, im.px.as<float>(), p1.inp, p1.in, R,
+                           m.row_major ? 1U : 0U, grid_h, grid_w, mw, x1);
     im.linear(p1, im.px.as<const float>(), tokens, im.py.as<float>(), im.py.as<float>(), p1.n16, false, lo, ylo);
     const unsigned act = m.act == Activation::gelu ? 0U : m.act == Activation::gelu_tanh ? 1U : 2U;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, project_act_kernel, dim3(blocks_of(x2)), dim3(256), 0, stream, im.py.as<const float>(), p1.n16, im.pact.as<float>(),
                        p2.inp, p1.n, act, x2);
     im.linear(p2, im.pact.as<const float>(), tokens, im.py2.as<float>(), im.py2.as<float>(), p2.n16, false, lo, ylo);
     const std::vector<float> got = im.download(im.py2.as<const float>(), p2.n16, tokens, p2.n);  // the one synchronisation
-    im.check_failure();
+    im.check_failure(true);
     std::memcpy(rows, got.data(), got.size() * 4U);
 }
 

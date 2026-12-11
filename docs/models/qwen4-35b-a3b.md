@@ -3,7 +3,8 @@
 The Qwen4 converter takes a local BF16 release directory and writes a GGUF target.
 Use `--mtp-out FILE` to emit a separate MTP drafter. Keep the matching drafter with
 the selected target and check the effective configuration before comparing CLI and HTTP.
-Described-model loading uses `STRIX_QWEN_DESCRIBED_MODELS=qwen4-35b-a3b` where required.
+The HIP route admits this model without a switch, and its HTTP server reports the model name `qwen4-35b-a3b`
+(`--http-model-id NAME` overrides it). CUDA builds still require `STRIX_QWEN_DESCRIBED_MODELS=qwen4-35b-a3b`.
 See [two-node inference](../engine/serve/two-node.md#qwen4-replicas-and-paired-prefill)
 for replica admission and paired prefill.
 
@@ -71,3 +72,155 @@ PLE lookup for its Q8_0 table.
 Evidence for these combinations is **pending integrated run**. Use the
 [optimization catalog](../optimizations.md#qwen4-weight-packs) for runtime controls and the
 [gate methodology](../methodology.md#tiers-and-gate-v2) for qualification.
+
+## Block drafter
+
+`--dflash DIR` on `strix-hip-decode-token` loads the block-diffusion drafter declared in
+`[drafter.policy]` of the model file (`config.json` and `model.safetensors` in `DIR`). The
+engine never fetches the drafter. It has two arms.
+
+| Arm | Selected by | Route | Effect |
+|---|---|---|---|
+| speculation | `--dflash-speculate`, or `--dflash` under `--profile fast` / `turbo` (and no `--profile`) on the MTP route | MTP verify window, CLI and HTTP | each target pass commits `1 + accepted` tokens |
+| acceptance | `--dflash-score-only`, or `--dflash` under `--profile exact` / `quality` | serial (`--no-mtp`), CLI only | proposals scored, never verified |
+
+```sh
+# speculation (MTP route, drafter bundle beside the model)
+strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --dflash DIR
+# acceptance arm, for an A/B of the same proposals without a verify window
+strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --no-mtp --dflash DIR --dflash-score-only
+```
+
+Status: implemented, compiled and host-tested. The tap row the checkpoint was trained on is
+**not established** (see [tap point](#tap-point)): no acceptance or speed number is published
+for either arm, and the speculation arm should stay explicit until the acceptance arm has named
+the tap point on a device.
+
+Both arms keep the generated tokens. Every emitted id is the target's own greedy selection, so
+the ids equal those of the same command without `--dflash`.
+
+### Speculation arm
+
+- Before each greedy cycle the drafter proposes up to `block - 1` (7) ids after the pending id
+  (`HipMtpGreedyRuntime::set_block_proposer`, `strix/spec/verify/block_proposer.hpp`). The
+  route's own verify window evaluates `[pending, proposal...]` in one target pass. That window
+  uses the same 2/4/8-row owners, deferred GDN rows, prefix acceptance and checkpoint restore as
+  MTP drafts. The cycle commits the accepted prefix plus the target's next id. A proposal
+  replaces the cycle's MTP chain and context sources; the MTP predictor still reconciles from
+  the committed rows. A cycle the drafter cannot serve runs the MTP drafts: a plane short of
+  the anchor, a sampled request, a JSON-constrained request or a drafter failure.
+- Taps reach the committed plane from the target rows a draft can read: serial rows of the
+  target producer (`HipMtpTargetHidden::set_step_observer`), every verify-window row (the
+  window owners' step observers) and, of every tiled prompt block, its last context rows
+  (`spec::dflash::prefill_tap_rows`; every row of a block shorter than the drafter's
+  context). The plane holds rows ahead of the frontier. At each cycle it commits by the target's frontier and drops the rejected
+  rows (`spec::dflash::PostMixTapLedger`). The next proposal therefore reads the taps of the
+  accepted tail.
+- The window is sized from the proposals' learned per-row acceptance (external rows of the
+  window controller).
+- HTTP: slot 0 (the server's own request state) carries the drafter. The other slots and their
+  cohort windows keep the MTP drafts. A request served from the prefix cache starts without
+  the taps of the restored rows: its cycles keep the MTP drafts until the rows it computes
+  cover the drafter's context, then the drafter proposes again.
+- Refused by name: `--no-mtp` (use `--dflash-score-only`), sampling, `--mtp-copy-wide-rows`,
+  `--mtp-cohort`. The default wide copy cycle is withdrawn under this arm because its rows
+  carry no drafter taps.
+- Record at exit: `strix-dflash-speculation/v1`. It reports rounds, proposed, verified,
+  accepted and emitted ids, restarts, declined and foreign cycles, the accepted-length
+  histogram, tokens per round, and the reason proposals stopped, if any.
+
+### Acceptance arm
+
+- No target row reads a draft; the proposal is compared with the ids the target commits by
+  itself.
+- It is a single-request, eager, serial route: pass `--no-mtp`. HTTP serving and replayed
+  graphs are refused by name.
+- Prompt rows a tiled prefill block or a known-row window computes are tapped like the
+  speculation arm's, so a prompt of any length leaves the plane serving the first generated
+  anchor.
+- Record at exit: `strix-dflash-shadow/v1`. It reports rounds, the accepted-length histogram,
+  tokens per round, draft wall time per round, the anchors the plane did not serve yet
+  (`waited`, `waiting`), and the reason the plane closed, if any.
+
+### Common to both arms
+
+- Taps are one H-wide row per capture layer; `--dflash-tap` names it (default `block-input`,
+  the model file's `block_drafter_tap`; see [tap point](#tap-point)).
+- The tap plane is windowed: a draft reads the drafter's sliding context before its anchor
+  (`context_rows` in the binding record), so a tiled prompt block stores only its last
+  context rows (and the sequence start), and a committed row without taps (a restored
+  prefix) delays the drafter until the stored rows cover its context instead of closing the
+  plane. The plane itself is still sized by the context (five BF16 rows of H per position).
+- The drafter reads the pack's `token_embd.weight` and `output.weight` in place in their
+  checkpoint layout: Q8_0, Q5_1, Q4_K, Q6_K, BF16, F16 or F32 rows. No copy of either
+  table is built. The head reads the table once per call (one launch scores every proposal
+  row of a block), not once per proposal row. A table in another layout is refused by name.
+- `--dflash-head auto|stored`: with `auto` (the default) the proposal rows are scored through
+  the image the target bound for its own output head when the pack has one (a rot-lut head
+  image), otherwise through the stored head. `stored` always reads the stored head. The
+  binding record names the head.
+- The shortlist head scores the static ids, the control ids and the hot-rare slots of
+  `[drafter.policy.block_shortlist]` instead of every id, through the same head; a miss
+  window returns a pass to the full head. A candidate's logit is the full head's logit of
+  that id. The model file turns it on under the fast and turbo profiles
+  (`default_on`); `STRIX_DFLASH_SHORTLIST_HEAD=0` restores the full head on every pass. The
+  policy values have no device receipt of the gain yet.
+- The speculation arm binds the width planner of `[drafter.policy.burst]`: each round's
+  verify width is planned from the pass's own selector probabilities and recorded; the plan
+  shortens the proposal automatically with adaptive width after observing a verify cost.
+  Explicit `STRIX_MTP_BURST_DEPTH=0` disables this logistic cut; `=1` requests it through
+  its ordinary tier/route admission. Baseline keeps adaptation off.
+- The speculation arm sizes each block cycle's verify window adaptively
+  (`STRIX_DFLASH_WIDTH_ADAPT`, default on, `0` restores the incumbent choice; see
+  [adaptive width](../engine/speculative/burst-depth-and-block-drafter-contract.md#adaptive-width-of-a-block-proposal)):
+  recent per-row acceptance, the burst gears of `[drafter.policy.burst]` and the arbitration
+  between the block drafter and the MTP drafts by measured tokens per millisecond. The route's
+  widest verify window has 8 rows, so the B16 gear drafts 7 ids there. B16 policy coverage
+  in host fixtures does not establish a native 16-row verifier or device token parity.
+- `STRIX_DFLASH_PASS_CARRY=1` (opt-in, default off) lets the B16 gear draft its 15 ids in one
+  pass on that route: the window verifies 7 and, when it accepts them all and the target's next
+  id is the drafted one, the next window verifies the other 7 with no second pass
+  ([pass carry](../engine/speculative/burst-depth-and-block-drafter-contract.md#pass-carry)).
+  Both launches are the route's 8-row owner. No device receipt exists yet.
+- Every one of these changes proposals only: generated ids are the target's own.
+- Record at exit: `strix-dflash-head/v1` (the head, shortlist passes, full passes and the
+  reason of each fallback, hit rate, planned and applied width cuts, block rows tapped).
+- `--dflash-rot-lut PACK` replaces the drafter's projection matrices with rot-lut images
+  coded from `DIR/model.safetensors` (admitted by checkpoint digest; a layer is replaced
+  whole). Calls of up to 16 rows use the integer evaluation, wider calls the FP16 tile
+  step; these are two numerical identities of the drafter, not of the target.
+- Record at start: `strix-dflash-binding/v1` (arm, layers, block, taps, `tap_point`, table and
+  projection forms).
+
+### Tap point
+
+The target carries four residual streams, so "the hidden state after layer L" has more than one
+H-wide reading. The drafter was trained on one of them, and the capture code of its publisher is
+not public. `--dflash-tap` selects the row the tap plane stores:
+
+| `--dflash-tap` | Row stored for capture layer L | Arms |
+|---|---|---|
+| `stream0` | stream 0 of the residual after layer L's MLP injection | both |
+| `mean` | mean over the four streams of that residual (a sum differs by a constant factor, which the drafter's `hidden_norm` removes) | both |
+| `block-input` (default) | the collapsed row layer L + 1 feeds its first block (its attention input mix of that residual) | both |
+
+The capture ids keep the "after layer L" reading in every form. The default is the row the
+model file declares (`block_drafter_tap`). To compare the points, use the acceptance arm, one
+run per value on the same prompt and pack, and compare `tokens_per_round` and the
+accepted-length histogram of `strix-dflash-shadow/v1`:
+
+```sh
+strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --no-mtp --dflash DIR --dflash-score-only --dflash-tap mean
+```
+
+`block-input` reads the attention input mix of the next layer. The serial route runs a tapped
+step as its own step, a verify window launches every step, and a tiled prompt block never
+folds a step the tap reads, so the row is materialised on every route. If a route ever hands
+the tap a row of another form, the taps stop with a reason in the exit record
+(`taps_stopped`) and the cycles run the route's own drafts. A point that is not the trained
+one changes proposals only: generated ids are the target's in every form.
+
+Home: `src/spec/dflash` (drafter, tap target, tap ledger, proposal controller),
+`src/spec/mtp` (block proposer hook, serial step observer); `apps/qwen_dflash_binding.hpp`
+and `apps/qwen_dflash_taps.hpp` hold only the tapped step, the two tensor names, the model
+file's policy values and the arm selection.

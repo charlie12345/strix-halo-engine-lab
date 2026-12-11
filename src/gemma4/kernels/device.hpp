@@ -2,7 +2,12 @@
 
 #include "gemma4/ref/target.hpp"
 #include "gemma4/kv/storage.hpp"
+#include "strix/weight/rot_lut_family.hpp"
 #include <map>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
 
 namespace strix::gemma4::gpu {
 struct DeviceOptions {
@@ -15,6 +20,8 @@ struct DeviceOptions {
     // The server's per-request decode attention (profile band rows): streams bound to a FAST form get their shadow
     // mirror and the split-K scratch is allocated, whatever STRIX_G4_DECODE_ATTN says. Streams not bound stay exact.
     bool decode_attention_bands = false;
+    // Explicit changed-weight identity, shared head/dense launches; empty preserves incumbent execution.
+    std::shared_ptr<const weight::rot_lut::family::Binding> rot_lut{};
 };
 struct DeviceStats {
     std::size_t resident_weight_bytes = 0, pass_weight_bytes = 0;
@@ -59,6 +66,8 @@ class DeviceTarget final : public Target {
     DeviceTarget(const HostWeights& weights, RopeTables tables, DeviceOptions options = {});
     ~DeviceTarget() override;
     ForwardResult forward_rows(std::span<const RowPlan> rows) override;
+    // Same head projection and cap as forward_rows, including an explicit rot-lut head.
+    void head_logits(std::span<const float> hidden, std::vector<float>& logits);
     [[nodiscard]] const DeviceStats& stats() const;
     [[nodiscard]] const std::vector<Candidate>& selected() const;
     // Read-only original packed bytes used by both target embedding and head.

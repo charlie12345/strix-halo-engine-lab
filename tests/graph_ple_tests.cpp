@@ -204,6 +204,23 @@ void graph_mode_over_resources() {
     expect(resources.ple_embedding_lookup == &backend && resources.ple_prefetch == &prefetch,
            "the owner keeps its eager fallback");
     expect(assess_graph_ple_mode(view, h, true).mode == GraphMode::omitted, "the view is the incumbent admission");
+
+    // Host-prefix admission (STRIX_SERIAL_GRAPH_HOST_PREFIX): where the device mode has no gather, over the
+    // same resources. The default argument keeps every decision above.
+    const auto split = [&](bool launcher) { return assess_graph_ple_mode(resources, h, launcher, true).mode; };
+    expect(split(true) == GraphMode::device, "a device table keeps the device mode");
+    expect(split(false) == GraphMode::host_prefix, "no launcher device path: the eager host prefix");
+    manifest.tensors[1].ggml_type = 20;
+    expect(split(true) == GraphMode::host_prefix && mode(true) == GraphMode::refused,
+           "IQ4_NL: the eager host prefix when allowed, refused otherwise");
+    prefetch.active = true;
+    expect(split(true) == GraphMode::host_prefix, "the eager PLE step consumes the lookup in flight");
+    prefetch.active = false;
+    resources.ple_history_hash_contract = &other;
+    expect(split(true) == GraphMode::refused, "a different hash contract is refused");
+    resources.ple_history_hash_contract = &h;
+    manifest.tensors[1].ggml_type = 8;
+    expect(assess_graph_ple_mode(view, h, true, true).mode == GraphMode::omitted, "the view stays the incumbent admission");
 }
 }  // namespace
 

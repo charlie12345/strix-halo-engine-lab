@@ -881,6 +881,7 @@ void LaneSpeculator::start(std::uint32_t anchor, std::span<const std::uint32_t> 
         throw std::invalid_argument("lane speculator: the stream must end with the anchor");
     if (target_.open()) throw std::logic_error("lane speculator: start over an uncommitted window");
     const std::uint64_t position = stream.size() - 1U;  // committed positions; the anchor is the next row
+    backend_.lane_observe_stream(lane_, stream);
     // The engine's model drafter, restarted at (anchor, position) when its inputs for the lane are complete.
     const auto restart = [&]() -> spec::ChainDrafter* {
         if (!backend_.lane_speculation_ready(lane_)) {

@@ -163,6 +163,9 @@ public:
                                                               std::uint64_t position) override {
         return local_.lane_chain_arms(lane, anchor, position);
     }
+    void lane_observe_stream(std::uint32_t lane, std::span<const std::uint32_t> stream) override {
+        local_.lane_observe_stream(lane, stream);
+    }
     void tune_lane_speculation(spec::BlockConfig& config) const override { local_.tune_lane_speculation(config); }
     void seed_lane_speculation(spec::BlockDrafter& drafter) const override { local_.seed_lane_speculation(drafter); }
     [[nodiscard]] bool lane_speculation_ready(std::uint32_t lane) const override {

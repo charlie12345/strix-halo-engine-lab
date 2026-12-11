@@ -2,6 +2,7 @@
 #include "strix/profile/decline.hpp"
 #include "strix/q4k_a8_runtime.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "qwen_dflash_binding.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
 #include "strix/qwen_fused_rows.hpp"
 #include "strix/qwen_weight_packs.hpp"
@@ -56,6 +57,8 @@
 #include "strix/hip_qwen_router_bf16.hpp"
 #include "strix/hip_qwen_onfly_i4.hpp"
 #include "strix/hip_lowbit_iu4_copies.hpp"
+#include "strix/hip_rot_lut_manifest_binding.hpp"
+#include "strix/qwen_rot_lut.hpp"
 #include "strix/hip_onfly_q6p.hpp"
 #include <map>
 #include "strix/qwen_router_bf16.hpp"
@@ -146,6 +149,7 @@
 #include "runtime_owner_inventory_receipt.hpp"
 #include "strix/serial_decode_reference.hpp"
 #include "strix/serial_decode_replay.hpp"
+#include "strix/serial_graph_split.hpp"
 #include "strix/serial_prefix_cache.hpp"
 #include "strix/serial_request.hpp"
 #include "strix/serial_session.hpp"
@@ -1336,7 +1340,7 @@ static int run_decode_entry(
             "  --release-manifest FILE (HTTP only, no multi-input modes; verify assets rooted beside FILE)\n"
             "  --prefetch-q8-qsa-input (opt-in exact-tree Q8 input projections)\n"
             "  --prefetch-q8-shared-expert (opt-in exact-tree Q8 gate/up/down)\n"
-            "  --execution-mode eager|graph (default eager)\n"
+            "  --execution-mode eager|graph (default eager); --no-graph disables serial/MTP/DFlash replay\n"
             "  --deferred-moe-status (owned eager C1 completion before token publication)\n"
             "  --graph-workspace-bytes BYTES --graph-executable-bytes BYTES\n"
             "  --graph-capture-peak-bytes BYTES --graph-budget-bytes BYTES\n"
@@ -1532,6 +1536,8 @@ static int run_decode_entry(
     strix::q8_weight_projection_organization::validate_decode_layout(strix::qwen::profile::q8_layout(options.product_profile),
         planes4_tensors, options.residency == strix::HipModelResidencyMode::resident_copy);
     auto model = strix::qwen_description::resolve_described_model(info);
+    // The served model name is the resolved contract's unless --http-model-id states one.
+    if (!options.http_model_id_explicit) options.http_model_id = std::string(model.name);
     strix::decode_cli::resolve_mtp_decode_policies(options, model);
     // Opt-in KV identity: every state size, layout/execution identity and launcher derives from it.
     model.attention_kv_storage = options.attention_kv_storage;
@@ -1846,8 +1852,10 @@ static int run_decode_entry(
         // Retain scalar request provenance, never another full prompt owner.
         std::vector<std::uint32_t>{}.swap(yarn_mtp_request->options.tokens);
     }
+    // HTTP --pair-mode=disaggregate runs the same layer-split pair prefill as the CLI pair route: the same pair rules.
     auto effective = strix::decode_cli::resolve_effective_config(
-        {options, requested_environment, !target_input_export, strix::qwen_pp::pipe_enabled()}, model, info, manifest,
+        {options, requested_environment, !target_input_export,
+         strix::qwen_pp::pipe_enabled() || strix::decode_cli::disaggregate_http_requested(options)}, model, info, manifest,
         admitted_content, prompt_capabilities, prompt_memory);
     options = effective.options;
     if (pair_mtp_handoff && !strix::decode_cli::mtp_tiled_prompt(options))
@@ -1978,7 +1986,9 @@ static int run_decode_entry(
     deployment.execution_identity = admitted_content + "|" + std::string(strix::profile::name(options.product_profile.profile)) +
         "|" + std::to_string(strix::numerical_profile_pair_identity(strix::decode_cli::numerical_profile_pair(options))) +
         "|" + std::to_string(effective.prefill_option_mask) + "|" + options.product_profile.decode_q4_pack_identity +
-        "|kv" + std::to_string(static_cast<unsigned>(options.attention_kv_storage));
+        "|kv" + std::to_string(static_cast<unsigned>(options.attention_kv_storage)) +
+        (options.product_profile.rot_lut_pack_identity.empty() ? std::string() :
+            "|rot-lut" + options.product_profile.rot_lut_pack_identity);
     std::optional<strix::pair::ModeDecision> pair_decision;
     if (options.pair_mode) {
         // One admitted plan for inspection and execution: with --deploy the plan resolves first (inspection devices
@@ -1993,7 +2003,7 @@ static int run_decode_entry(
         // A refused plan: inspection reports the refused decision (status 2); a live rank tells its peer, then fails.
         const auto decision = QwenDeployment::resolve_pair_mode(effective, model, manifest, prompt_memory,
             deployment_owners, deployment.execution_identity, plan_geometry,
-            deployment.plan && deployment.plan->refused ? deployment.plan.get() : nullptr);
+            deployment.plan && deployment.plan->refused ? deployment.plan.get() : nullptr, &deployment.handoff_link);
         pair_decision = decision;
         if (options.print_effective_config) {
             auto config = strix::serve::parse_json(strix::decode_cli::effective_config_json(effective));
@@ -2017,6 +2027,14 @@ static int run_decode_entry(
         if (!resident_pair.route.admitted) throw std::invalid_argument(resident_pair.route.reason);
     }
     strix::qwen_resident::AbortOnUnwind resident_abort(resident_pair.link.get());
+    // --pair-mode=disaggregate: the agreed control link carries the handoff executor (hip_qwen_disaggregate_run.inc).
+    // From here until the executor's own framing takes over, a failure on this rank aborts it, so the peer stops.
+    std::unique_ptr<strix::qwen_pp::PairTransport> disaggregate_link;
+    if (pair_decision && pair_decision->effective == strix::pair::StartupMode::disaggregate) {
+        if (!deployment.handoff_link) throw std::logic_error("disaggregate pair decision without its agreed link");
+        disaggregate_link = std::make_unique<strix::qwen_pp::PairTransport>(std::move(deployment.handoff_link));
+    }
+    strix::pair::LinkAbortScope disaggregate_abort(disaggregate_link, "disaggregate pair setup failed on the peer rank");
     if (options.print_effective_config && options.deployment_spec) {
         deployment.resolve(effective, model, manifest, prompt_memory, deployment_owners);
         auto config = deployment.json();
@@ -2110,6 +2128,8 @@ static int run_decode_entry(
             weight_index, admitted_weights, strix::weight::Backend::hip, kernel, *qsa_output_plans);
         if (!weight_status) throw std::runtime_error("Qwen QSA output weight plan: " + weight_status.detail);
     }
+    // --dflash: the arm settles its MTP options before the route is validated (qwen_dflash_binding.hpp).
+    strix::qwen_dflash::resolve(options);
     strix::decode_cli::validate_resolved_mtp_cli(options);
 #if defined(STRIX_MTP_MODEL_QUALIFICATION_RUNNER)
     if(target_input_export)strix::tests::validate_mtp_target_input_export(options,true);
@@ -2890,7 +2910,7 @@ static int run_decode_entry(
             state_request);
 
 
-    if (options.http_serve && !resident_requested && !deployment.plan) {
+    if (options.http_serve && !strix::decode_cli::serial_pair_http(options) && !deployment.plan) {
         if (const auto* kv = strix::find_session_state_allocation(state_layout, strix::SessionStateComponent::attention_kv))
             options.http_slot_kv_bytes = kv->bytes;
     }
@@ -2962,6 +2982,44 @@ static int run_decode_entry(
     };
     std::optional<strix::serve::MemoryCensus> census_before_load;
     if (serve_census_on) census_before_load = serve_census("before_load", {});
+    // rot-lut pack (--rot-lut-pack, strix/hip_rot_lut_manifest_binding.hpp): planned against the manifest (family
+    // sites: strix/qwen_rot_lut.hpp). Its device copies need no model address, so they are made here, before the
+    // model is registered, when the pack and the model backing both fit the observed headroom
+    // (rot_lut_manifest::upload_order; STRIX_ROT_LUT_UPLOAD_EARLY=0 keeps the upload after the model): the largest
+    // allocation beside the model then never reclaims or compacts memory under registered model pages. The copies
+    // are registered under their tensors' addresses further down, in the place the upload had before.
+    // The page cache the pack file leaves is released as each matrix reaches the device and at the end of the upload
+    // (STRIX_ROT_LUT_RELEASE_PAGE_CACHE=0 keeps it): a second host copy of the pack is not held beside the model.
+    std::optional<strix::rot_lut_manifest::Plan> rot_lut_plan;
+    std::shared_ptr<strix::hip_rot_lut::ManifestUpload> rot_lut_upload;
+    strix::hip_rot_lut::UploadOptions rot_lut_upload_options;
+    if (!options.rot_lut_pack.empty()) {
+        if (strix::model_content_identity_hex(strix::pack_content_identity(options.rot_lut_pack)) !=
+                options.product_profile.rot_lut_pack_identity)
+            throw std::invalid_argument("rot-lut pack changed after profile resolution");
+        strix::weight::Digest256 checkpoint{};
+        checkpoint.bytes = strix::sha256_file_content(options.rot_lut_source, strix::FileHashPolicy::cached).bytes;
+        rot_lut_plan = strix::rot_lut_manifest::plan(manifest, &strix::qwen_rot_lut_site, options.rot_lut_pack, checkpoint,
+            strix::rot_lut_manifest::tier_of(strix::profile::name(options.product_profile.profile)));
+        strix::rot_lut_manifest::UploadFacts facts;
+        facts.early_requested = strix::envcfg::flag("STRIX_ROT_LUT_UPLOAD_EARLY", true);
+        rot_lut_upload_options.release_page_cache = strix::envcfg::flag("STRIX_ROT_LUT_RELEASE_PAGE_CACHE", true);
+        facts.pack_device_bytes = rot_lut_plan->binding.device_bytes;
+        const auto backing = strix::plan_hip_model_residency_reservation(mapped, manifest, residency_policy);
+        facts.model_backing_bytes = backing.registered_alias_bytes > UINT64_MAX - backing.copied_reserved_bytes ?
+            UINT64_MAX : backing.registered_alias_bytes + backing.copied_reserved_bytes;
+        strix::decode_cli::PrefillCapabilities caps;
+        const auto free = strix::decode_cli::observe_prefill_memory(caps);
+        facts.host_available = free.available;
+        facts.device_limit = free.gtt_limit;
+        facts.device_used = free.gtt_used;
+        const auto decision = strix::rot_lut_manifest::upload_order(facts);
+        std::cerr << "rot-lut pack upload: " << strix::rot_lut_manifest::upload_order_name(decision.order) << " ("
+                  << decision.reason << "), " << facts.pack_device_bytes << " device bytes, model backing "
+                  << facts.model_backing_bytes << " bytes\n";
+        if (decision.order == strix::rot_lut_manifest::UploadOrder::before_model)
+            rot_lut_upload = strix::hip_rot_lut::upload_manifest_pack(*rot_lut_plan, rot_lut_upload_options);
+    }
     auto model_owner = std::make_shared<strix::HipModelResidency>(
         strix::HipModelResidency::create(mapped_owner, manifest, generations, residency_policy));
     auto& model_residency = *model_owner;
@@ -3130,6 +3188,43 @@ static int run_decode_entry(
         auto views = shared_model_inventory.pinned_views;
         views.insert(views.end(), inventory.pinned_views.begin(), inventory.pinned_views.end());
         shared_model_inventory = strix::build_uma_owner_inventory(views);
+    }
+    // rot-lut pack (planned above): admitted against shared storage like the copies above, then registered before any
+    // kernel plan -- the copies made before the model, or uploaded here when they were not. The stored tensors stay
+    // resident: prompt rows and unserved sites read them (stored_resident_bytes in the receipt).
+    std::shared_ptr<const strix::hip_rot_lut::ManifestResidency> rot_lut_owner;
+    if (rot_lut_plan) {
+        const auto& plan = *rot_lut_plan;
+        (void)strix::plan_uma_reservation_growth(shared_model_inventory, plan.binding.device_bytes, 0U,
+            {options.model_retained_budget, options.model_setup_peak_budget});
+        if (rot_lut_upload) {
+            rot_lut_owner = strix::hip_rot_lut::bind_manifest_pack(std::move(rot_lut_upload), model_residency.binding());
+        } else {
+            strix::decode_cli::PrefillCapabilities caps;
+            const auto free = strix::decode_cli::observe_prefill_memory(caps);
+            if ((free.available && plan.binding.device_bytes > *free.available) ||
+                (free.gtt_limit && free.gtt_used && (*free.gtt_used > *free.gtt_limit ||
+                    plan.binding.device_bytes > *free.gtt_limit - *free.gtt_used)))
+                throw std::runtime_error("rot-lut pack matrices exceed available UMA/GTT");
+            rot_lut_owner = strix::hip_rot_lut::load_manifest_pack(plan, model_residency.binding(), rot_lut_upload_options);
+        }
+        const auto inventory = rot_lut_owner->owner_inventory(rot_lut_owner);
+        auto views = shared_model_inventory.pinned_views;
+        views.insert(views.end(), inventory.pinned_views.begin(), inventory.pinned_views.end());
+        shared_model_inventory = strix::build_uma_owner_inventory(views);
+        optimization_profile_receipt += rot_lut_owner->receipt_json();
+        // The prefix cache key folds the loaded pack as a third owner role (after the overlay and the decode Q4 pack).
+        strix::ModelContentIdentity loaded;
+        loaded.bytes = plan.pack->identity().bytes;
+        if (loaded_owner_content.empty()) loaded_owner_content.resize(2U);
+        loaded_owner_content.push_back(loaded);
+        std::cerr << "rot-lut pack " << rot_lut_owner->tag << " (" << strix::weight::rot_lut::tier_name(plan.tier) << "): "
+                  << rot_lut_owner->matrices << " matrices, " << rot_lut_owner->device_bytes << " device bytes in "
+                  << rot_lut_owner->seconds << " s (" << strix::rot_lut_manifest::upload_order_name(rot_lut_owner->order)
+                  << "); the stored tensors they replace stay resident for prompt rows and unserved sites: "
+                  << rot_lut_owner->stored_bytes << " bytes; " << plan.receipt << "\n"
+                  << strix::rot_lut_manifest::residency_line(rot_lut_owner->account()) << "\n";
+        rot_lut_plan.reset();
     }
     if (options.qwen_head_q4) {
         const auto& h = *onfly_i4_owner;
@@ -3849,6 +3944,14 @@ static int run_decode_entry(
 
     auto experiment_owner = std::make_shared<HipDecodeExperimentResources>(
         mapped_owner, model_owner, allocator_owner, memory_owner, manifest, tensor_access, state_layout);
+    // STRIX_SERIAL_GRAPH_HOST_PREFIX=1: the graph owner also carries the host PLE lookup, so a PLE table without
+    // a device gather runs as the eager prefix of the graph (strix/serial_graph_split.hpp) instead of refusing
+    // the capture. Off: the graph owner carries no host lookup, as before.
+    if (graph_mode && strix::serial_graph::host_prefix_enabled()) {
+        experiment_owner->resources.ple_embedding_lookup = ple_embedding_lookup;
+        experiment_owner->resources.ple_history_hash_contract = &ple_history_hash_contract;
+        experiment_owner->resources.ple_prefetch = &ple_prefetch;
+    }
     if (graph_mode) resources = experiment_owner->resources;
     if(wave_router_admission) {
         resources.model_manifest = &wave_router_admission->manifest();
@@ -3978,9 +4081,28 @@ static int run_decode_entry(
     std::unique_ptr<strix::GenerationOutputDispatcher> output_dispatcher;
     if (strix::decode_cli::needs_generation_output_dispatcher(options))
         output_dispatcher = std::make_unique<strix::GenerationOutputDispatcher>(native_dispatcher, compiled);
-    strix::EagerExecutionDispatcher& dispatcher = output_dispatcher
+    strix::EagerExecutionDispatcher& target_dispatcher = output_dispatcher
         ? static_cast<strix::EagerExecutionDispatcher&>(*output_dispatcher)
         : native_dispatcher;
+    // --dflash DIR (qwen_dflash_binding.hpp): the acceptance arm wraps the serial steps' dispatcher; the speculation
+    // arm is bound to the MTP route's parents below. Without the option nothing is built and the serial steps keep
+    // their dispatcher.
+    std::unique_ptr<strix::qwen_dflash::Binding> dflash_binding;
+    std::unique_ptr<strix::qwen_dflash::Speculation> dflash_speculation;
+    strix::qwen_dflash::validate(options);
+    switch (strix::qwen_dflash::arm(options)) {
+    case strix::qwen_dflash::Arm::acceptance:
+        dflash_binding = std::make_unique<strix::qwen_dflash::Binding>(options, model, manifest,
+            model_residency.binding(), target_dispatcher);
+        break;
+    case strix::qwen_dflash::Arm::speculation:
+        dflash_speculation = std::make_unique<strix::qwen_dflash::Speculation>(options, model, manifest,
+            model_residency.binding(), compiled);
+        break;
+    case strix::qwen_dflash::Arm::none:
+        break;
+    }
+    strix::EagerExecutionDispatcher& dispatcher = dflash_binding ? dflash_binding->dispatcher() : target_dispatcher;
     std::unique_ptr<strix::HipSerialGraph> graph;
     if (graph_mode) {
         strix::GraphMemoryRequest graph_memory;
@@ -4633,6 +4755,14 @@ static int run_decode_entry(
             known_group_backend = std::make_unique<strix::HipKnownPromptBackend>(known_group_owner, session,
                 known_group_memory->scratch, model.vocab_size, original_work_device);
         }
+        // --dflash acceptance arm: the prompt rows these owners compute outside the serial dispatcher reach the
+        // drafter's tap plane (qwen_dflash_binding.hpp, Binding::observe). Nothing is installed without the arm.
+        if (dflash_binding) {
+            const auto& owner_plan = compiled_prefill ? *compiled_prefill : compiled;
+            if (known_prefix_owner) dflash_binding->observe(*known_prefix_owner, owner_plan);
+            for (const auto& tail : known_tail_owners) dflash_binding->observe(*tail, owner_plan);
+            if (known_group_owner) dflash_binding->observe(*known_group_owner, owner_plan);
+        }
         // Sessions use the registry without legacy prefix lookup/capture in every arm.
         if(!options.cache_activation->automatic_path) {
         const bool rtx_state_registry = session_cache_enabled || (!strix::decode_cli::prefix_state_cache_requested(options) &&
@@ -4755,6 +4885,7 @@ static int run_decode_entry(
                         if (!loaded_owner_content.empty()) {
                             if (loaded_owner_content[1].valid()) assets[3] = loaded_owner_content[1];
                             assets.push_back(loaded_owner_content[0].valid() ? loaded_owner_content[0] : absent);
+                            if (loaded_owner_content.size() > 2U) assets.push_back(loaded_owner_content[2]);  // rot-lut pack
                         }
                         prefix_cache_identity = strix::prefix_cache_contract_identity(prefix_cache_identity,
                             2U*static_cast<std::uint64_t>(options.cache_activation->runner)+options.http_serve,
@@ -4831,6 +4962,8 @@ static int run_decode_entry(
         auto parents = std::make_shared<strix::decode_cli::MtpDecodeTargetParents>(
             experiment_owner, launcher_catalog, std::move(owned_ple), ple_history_hash_contract);
         parents->assets = ple_mtp_assets;
+        // --dflash speculation arm: the request's state (HTTP: slot 0) proposes from the block drafter.
+        if (dflash_speculation) dflash_speculation->bind(*parents);
         if (compiled_prefill && !strix::decode_cli::mtp_tiled_prompt(options)) {
             if (!prefill_dispatcher || !prefill_scratch) throw std::logic_error("MTP split prefill lacks its prompt launchers");
             parents->prompt.compiled = &*compiled_prefill;
@@ -5702,7 +5835,9 @@ static int run_decode_entry(
                 -> std::unique_ptr<strix::vision::EncoderBackend> {
                 std::string why;
                 if (!strix::vision::hip_supported(c, &why)) throw std::runtime_error("--vision: tower not supported on the device: " + why);
-                auto e = std::make_unique<strix::vision::Encoder>(c);
+                strix::vision::EncoderOptions vision_tower_options;
+                vision_tower_options.packed_cell_projector = true;  // the Qwen merger: the arithmetic identity states the projector that runs
+                auto e = std::make_unique<strix::vision::Encoder>(c, vision_tower_options);
                 e->load(w);
                 return e;
             };
@@ -5862,6 +5997,8 @@ static int run_decode_entry(
     std::uint64_t input_access_epoch = 1;
     const std::function<void(std::uint32_t)> execute_native_token = [&](std::uint32_t token) {
         strix::decode_cli::check_yarn_memory();
+        const auto dflash_position = session.next_position;
+        if (dflash_binding) dflash_binding->before_token(token, dflash_position);
         auto correlation = strix::current_execution_correlation();
         correlation.position = session.next_position;
         correlation.execution_identity = compiled.execution_identity;
@@ -5917,6 +6054,7 @@ static int run_decode_entry(
             check_hip(hipDeviceSynchronize(), "native token original-device completion");
             original_work_device->require_original();
         }
+        if (dflash_binding && session.next_position == dflash_position + 1U) dflash_binding->committed(dflash_position);
         strix::decode_cli::check_yarn_memory();
     };
 
@@ -6077,6 +6215,9 @@ static int run_decode_entry(
     setup_phase.reset();
     if (resident_pair.link) {
 #include "hip_qwen_resident_run.inc"
+    }
+    if (disaggregate_link) {
+#include "hip_qwen_disaggregate_run.inc"
     }
     if (options.generate_tokens != 0 || options.known_prefix_window) {
         if (options.prefix_cache_roundtrip) {
@@ -6848,6 +6989,7 @@ static int run_decode_entry(
                 pair_cut_text.c_str(), pair_cut_env ? "explicit" : (pair_cost_env ? "cost-model" :
                     strix::qwen_pp::default_cut_is_measured(pair_geometry)
                         ? (pair_policy && pair_policy->half_cut.on ? "measured-default-half" : "measured-default")
+                        : strix::qwen_pp::default_whole_cut_is_measured(pair_geometry) ? "measured-default"
                         : "geometry-scaled-default"),
                 static_cast<unsigned long long>(pair_bucket), pair_prediction.a * static_cast<double>(options.tokens.size()),
                 pair_prediction.b * static_cast<double>(options.tokens.size()), pair_cost_env ? "compute-only" : "unavailable");

@@ -126,12 +126,13 @@ static std::string numerical_config(std::string_view cli, const RotaryIdentity& 
         // The last-layer cache-only QSA step writes the same persistent state as the full step.
         if (value.starts_with("STRIX_QSA_CACHE_ONLY=")) return;
         // Opt-in schedules without a device state-digest receipt yet: the terminal-row QSA cone, the cache-only
-        // query skip, the vec8 HC out16 recompute loads, the GDN output/core16 tiled prefix and the single-pass
-        // T16384 tile. A request for one (the value its reader takes as ON) stays in the identity, so state written
+        // query skip, the vec8 HC out16 recompute loads, the GDN output/core16 tiled prefix, the pairwise grid of the
+        // fused GDN core and the single-pass T16384 tile. A request for one (the value its reader takes as ON) stays in the identity, so state written
         // with it is never reused by a run without it. Unset and any other value select nothing and leave the
         // identity as it was, so existing caches stay valid.
         for (const std::string_view opt_in : {"STRIX_QSA_FINAL_CONE=", "STRIX_QSA_CACHE_ONLY_SKIP_Q=",
-                                              "STRIX_QPF2K_HC_OUT16_VEC8=", "STRIX_QPF2K_GDN_OUT_TILED_PREFIX="})
+                                              "STRIX_QPF2K_HC_OUT16_VEC8=", "STRIX_QPF2K_GDN_OUT_TILED_PREFIX=",
+                                              "STRIX_QPF2K_GDN_CORE_PAIRWISE="})
             if (value.starts_with(opt_in) && !value.substr(opt_in.size()).starts_with('1')) return;
         if (constexpr std::string_view single_pass = "STRIX_QPF2K_T16K_SINGLE_PASS=";
             value.starts_with(single_pass) && value.substr(single_pass.size()) != "1") return;

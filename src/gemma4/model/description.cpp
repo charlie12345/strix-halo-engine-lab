@@ -123,7 +123,7 @@ std::string export_model_description() {
     const auto fields = contract();
     std::ostringstream out;
     out.imbue(std::locale::classic());
-    out << "# Export-only Nemotron 3.5 Bolt E4B contract (gemma4 architecture); does not configure execution.\n";
+    out << "# Nemotron 3.5 Bolt E4B contract (gemma4 architecture).\n";
     // Root fields must precede every table.
     for (const auto& [k, v] : fields) if (k.find('.') == k.npos) { out << k << " = "; write_value(out, v); out << '\n'; }
     std::string table;

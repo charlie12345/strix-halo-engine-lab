@@ -895,14 +895,17 @@ inline const profile::Engine& mini_sp3_engine(const profile::Engine& engine) {
     static std::mutex lock;
     static std::deque<profile::Engine> pool;
     const std::lock_guard guard(lock);
+    const std::span<const profile::Lever> table = engine.table.data() == kMiniHipLevers.data()
+        ? std::span<const profile::Lever>(kMiniHipSp3Levers) : std::span<const profile::Lever>(kMiniSp3Levers);
     for (const auto& known : pool)
-        if (known.tag == engine.tag && known.allow_env == engine.allow_env && known.quality_rows == engine.quality_rows &&
+        if (known.table.data() == table.data() && known.tag == engine.tag && known.allow_env == engine.allow_env &&
+            known.quality_rows == engine.quality_rows &&
             known.turbo_version == engine.turbo_version && known.variants.data() == engine.variants.data() &&
             known.variants.size() == engine.variants.size() && known.ladder.data() == engine.ladder.data() &&
             known.ladder.size() == engine.ladder.size())
             return known;
     auto& added = pool.emplace_back(engine);
-    added.table = kMiniSp3Levers;
+    added.table = table;
     return added;
 }
 
@@ -924,7 +927,8 @@ inline profile::Resolution resolve_mini_weight_profile(const MiniWeightOptions& 
         inputs.startup_device.clear();
         inputs.regime.startup_device = {};
     }
-    auto resolved = profile::resolve(sp3 ? mini_sp3_engine(engine) : engine, inputs);
+    const auto& backend_engine = mini_backend_profile(engine, inputs.backend);
+    auto resolved = profile::resolve(sp3 ? mini_sp3_engine(backend_engine) : backend_engine, inputs);
     for (auto& entry : resolved.entries) {
         if (entry.lever && entry.lever->name == kMiniCudaSp4 && entry.value != "0" &&
             mini_lowbit_head_explicit(entry)) {

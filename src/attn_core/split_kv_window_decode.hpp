@@ -22,6 +22,9 @@
 //     packed row runs the 16-row program's steps on the same operands, so the records equal the stored-ring form's
 //     bit for bit (host: host_reference with program_queries / staged; tests/dflash_split_half_attention_tests.cpp).
 //   - Mask: the drafter's (mask::block_range / block_row_range); scores in log2 units (Policy::kScaleLog2, exp2);
+//     a policy with kCausalBlock (causal_block<Policy>) also stops each query row at its own position
+//     (mask::block_causal_row_range): the tiles and the K / V loads are the bidirectional form's, the masked scores
+//     are excluded, so the incumbent programs are unchanged token for token.
 //     KV is the wrapped BF16 ring (slot = position % slots); Q is FP32 rounded to BF16 at load. Records are
 //     [M, L, acc[dim]] per (query row, head, segment), the dense key-split record form.
 #include "attn_core/dense_flash_keysplit.hpp"
@@ -111,6 +114,15 @@ STRIX_SKW_HD constexpr mask::Range row_keys(unsigned anchor, unsigned rows, unsi
                                             bool row_window) {
     return row_window ? mask::block_row_range(anchor, rows, row, window) : mask::block_range(anchor, rows, window);
 }
+// The causal block form of the same mask: the row's keys end at its own position.
+STRIX_SKW_HD constexpr mask::Range row_keys(unsigned anchor, unsigned rows, unsigned row, unsigned window,
+                                            bool row_window, bool causal) {
+    return causal ? mask::block_causal_row_range(anchor, rows, row, window, row_window)
+                  : row_keys(anchor, rows, row, window, row_window);
+}
+// A policy declares the causal block with `static constexpr bool kCausalBlock = true`.
+template <class Policy>
+inline constexpr bool causal_block = requires { requires Policy::kCausalBlock; };
 
 // The segment's tiles intersected with the q-block's key tiles.
 struct TileLoop {
@@ -155,6 +167,7 @@ struct HostProblem {
     float scale_log2;
     unsigned program_queries = 0U;  // query rows per program (0: kBlockM / group; kHalfQueries: half tiles)
     StagedBlock staged{};           // the block's K / V outside the ring (clean ring)
+    bool causal = false;            // causal block rows (causal_block<Policy> of the device programs)
 };
 
 inline void host_reference(const HostProblem& p) {
@@ -176,7 +189,7 @@ inline void host_reference(const HostProblem& p) {
                 for (unsigned m = 0; m < packed; ++m) {
                     const unsigned row = qb * block_q + m / p.group, head = kvh * p.group + m % p.group;
                     if (row >= p.rows) continue;
-                    const mask::Range keys = row_keys(p.anchor, p.rows, row, p.window, p.row_window);
+                    const mask::Range keys = row_keys(p.anchor, p.rows, row, p.window, p.row_window, p.causal);
                     const float* q = p.queries + (std::size_t{row} * heads + head) * p.dim;
                     float M = mask::excluded_score, L = 1.0F;
                     std::vector<float> acc(p.dim, 0.0F);
@@ -302,7 +315,9 @@ __device__ __forceinline__ void segment_body(const dense::PreparedBf16Args& a, u
             float dot = s_part[0][m][j];
 #pragma unroll
             for (unsigned w = 1; w < kWaves; ++w) dot += s_part[w][m][j];
-            const bool live = qb * BQ + m / G < a.rows && key >= lo_s[m] && key < seq_len;
+            // Causal block: row r stops at its own key anchor + r (the loads above stay the block's union).
+            const unsigned row_end = causal_block<Policy> ? anchor + qb * BQ + m / G + 1U : seq_len;
+            const bool live = qb * BQ + m / G < a.rows && key >= lo_s[m] && key < row_end;
             s_part[0][m][j] = live ? dot * Policy::kScaleLog2 : mask::excluded_score;
         }
         __syncthreads();
@@ -428,7 +443,9 @@ __device__ __forceinline__ void half_segment_body(const dense::PreparedBf16Args&
             float dot = s_part[0][m][j];
 #pragma unroll
             for (unsigned w = 1; w < kWaves; ++w) dot += s_part[w][m][j];
-            const bool live = qb * BQ + m / G < a.rows && key >= lo_s[m] && key < seq_len;
+            // Causal block: row r stops at its own key anchor + r (the loads above stay the block's union).
+            const unsigned row_end = causal_block<Policy> ? anchor + qb * BQ + m / G + 1U : seq_len;
+            const bool live = qb * BQ + m / G < a.rows && key >= lo_s[m] && key < row_end;
             s_part[0][m][j] = live ? dot * Policy::kScaleLog2 : mask::excluded_score;
         }
         __syncthreads();

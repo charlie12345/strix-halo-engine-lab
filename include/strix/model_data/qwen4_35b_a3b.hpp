@@ -49,6 +49,45 @@ inline constexpr bool require_width_identity = true;
 } // namespace decode
 inline constexpr std::string_view kind = "model";
 namespace policy {
+namespace block_contract {
+inline constexpr std::int64_t block_rows[] = {8, 16};
+inline constexpr std::string_view family = "dflash2";
+inline constexpr std::string_view kv_storage = "f16";
+inline constexpr std::int64_t layers = 5;
+inline constexpr std::string_view linear_storage = "q8_0";
+inline constexpr std::int64_t shortlist_control[] = {248044, 248320};
+inline constexpr std::int64_t shortlist_dynamic_rows = 4096;
+inline constexpr std::int64_t shortlist_static_rows = 98304;
+inline constexpr std::int64_t tap_layers[] = {19, 23, 27, 31, 35};
+inline constexpr std::string_view tap_point = "adapter_plane";
+} // namespace block_contract
+inline constexpr std::string_view block_drafter = "dflash2";
+inline constexpr std::string_view block_drafter_repo = "RadixArk/Qwen4-35B-A3B-Dflash2";
+inline constexpr std::string_view block_drafter_tap = "block-input";
+namespace block_shortlist {
+inline constexpr std::int64_t control_begin = 248044;
+inline constexpr std::int64_t control_end = 248320;
+inline constexpr bool default_on = true;
+inline constexpr std::int64_t dynamic_rows = 4096;
+inline constexpr std::int64_t miss_trigger = 4;
+inline constexpr std::int64_t miss_window = 64;
+inline constexpr std::int64_t static_rows = 98304;
+} // namespace block_shortlist
+namespace burst {
+inline constexpr std::int64_t b16_hold_min = 5;
+inline constexpr double b4_enter_ema = 0x1.ccccccccccccdp+0 /* 1.8 */;
+inline constexpr std::int64_t b4_recover_min = 3;
+inline constexpr std::int64_t b8_to_b16_promote = 6;
+inline constexpr std::int64_t context_block_tokens = 1024;
+inline constexpr std::int64_t cost_ctx_anchors[] = {0, 4, 16, 64, 256, 1024};
+inline constexpr double cost_ema_alpha = 0x1.999999999999ap-3 /* 0.2 */;
+inline constexpr double cost_shape[] = {0x1p+0 /* 1 */, 0x1.eb851eb851eb8p-4 /* 0.12 */,
+    0x1.0624dd2f1a9fcp-8 /* 0.004 */, 0x1p-2 /* 0.25 */, 0x1.999999999999ap-5 /* 0.05 */};
+inline constexpr double ema_alpha = 0x1p-2 /* 0.25 */;
+inline constexpr double initial_ema = 0x1.8p+1 /* 3 */;
+inline constexpr std::int64_t max_block = 16;
+inline constexpr double tail_step_slope = 0x1.999999999999ap-5 /* 0.05 */;
+} // namespace burst
 namespace fixed_depth_rows {
 inline constexpr std::int64_t hip = 512;
 } // namespace fixed_depth_rows

@@ -803,11 +803,13 @@ void Engine::Impl::sp4_one(const strix::weight::ResidentMatrixView& m, unsigned 
 
 // The same head tiles write the target's scratch or the drafter's block-major logits.
 void Engine::Impl::enqueue_head_tiles(const float* rows_in, std::size_t n, float* out,
-                                      std::size_t tile_rows, hipStream_t stream) {
+                                      std::size_t tile_rows, hipStream_t stream,
+                                      ::strix::weight::hybrid_rot_lut::Pass pass) {
     strix::serve::for_each_row_tile(static_cast<unsigned>(n), static_cast<unsigned>(tile_rows),
                                     [&](unsigned first, unsigned count) {
         const auto* x = rows_in + std::size_t{first} * kHidden;
         auto* y = out + std::size_t{first} * vn;
+        if (hybrid_head_rows(x, count, y, pass, stream)) return;
         if (sp4_head_on) sp4_one(sp4_head, static_cast<unsigned>(vn), x, count, y, stream);
         else lib.mm(head, x, y, count, true, stream);
     });

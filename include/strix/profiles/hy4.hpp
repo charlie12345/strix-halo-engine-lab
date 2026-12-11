@@ -165,6 +165,10 @@ struct Regime {
     // Tensor-parallel ranks. The topology stays one_node (TP reads the one-node cells); this only gates the values
     // whose prompt owner is the one-node window path (prompt_q8_f16), the same way on the CLI and the server.
     bool tensor_split = false;
+    // Sequences that share this forward (the server's --slots; 1: the lone sequence of the CLI and the one-slot server).
+    // pf_mha's halo rows are one sequence's (Forward::configure_slots refuses it), so above one slot its FAST cell is
+    // declined here and the exact prompt attention runs; an explicit STRIX_HY4_PF_MHA=1 is refused by name.
+    std::uint32_t slots = 1;
 };
 // Legacy rank callers can describe the shape, but cannot match a timed row without a complete execution key.
 inline constexpr std::string_view single_greedy_8k = "hip/rank/single/full/greedy/8384/64";
@@ -372,10 +376,12 @@ struct Resolved {
     for (const auto& lever : table) {
         sp::Lever row = lever;
         const auto nominal = lever.value[fast];
-        row.ready[fast] = qualification(lever.name, nominal, regime, rows) != nullptr;
+        const bool one_sequence = lever.name != std::string_view("pf_mha") || regime.slots <= 1U;
+        row.ready[fast] = one_sequence && qualification(lever.name, nominal, regime, rows) != nullptr;
         if (lever.kind != sp::Kind::exact)
             for (const auto& grant : grants)
-                if (!grant.identity.empty() && sp::declared_identity(lever.identity, nominal) == grant.identity &&
+                if (one_sequence && !grant.identity.empty() &&
+                    sp::declared_identity(lever.identity, nominal) == grant.identity &&
                     qualification(lever.name, nominal, regime, std::span(&grant.qualified, 1)) != nullptr) {
                     out->ladder.push_back(sp::incumbent_cell(lever.name, nominal, sp::Name::fast,
                                                              grant.qualified.gate.receipt, grant.identity));
@@ -402,6 +408,10 @@ struct Resolved {
     scoped.regime.promotion_execution = regime.promotion_execution;
     out->resolution = sp::resolve(out->engine, scoped);
     const auto tier = out->resolution.profile;
+    if (regime.slots > 1U && out->resolution.find("pf_mha")->value == "1")
+        throw std::invalid_argument("STRIX_HY4_PF_MHA=1 requires one slot: " + std::to_string(regime.slots) +
+                                    " slots share one forward and its halo rows are one sequence's (unset it or use "
+                                    "STRIX_HY4_PF_MHA=0: the exact prompt attention runs)");
     const auto& prompt_f16 = out->resolution.find("prompt_q8_f16")->value;
     if (prompt_f16 != "0" && prompt_f16 != "1")
         throw std::invalid_argument("STRIX_HY4_PROMPT_Q8_F16 expects 0 or 1");
@@ -438,6 +448,11 @@ struct Resolved {
     out->resolution.entries.pop_back();
     for (auto& entry : out->resolution.entries) {
         if (entry.status != sp::Status::pending && entry.status != sp::Status::unqualified) continue;
+        if (regime.slots > 1U && entry.lever->name == std::string_view("pf_mha")) {
+            entry.reason = "declined: " + std::to_string(regime.slots) + " slots share one forward and the expanded-MHA "
+                           "halo rows are one sequence's; the exact prompt attention runs";
+            continue;
+        }
         std::string where;
         for (const auto& q : rows)
             if (q.gate.lever == entry.lever->name)
@@ -448,6 +463,15 @@ struct Resolved {
                        (where.empty() ? std::string(": no gate receipt yet") : "; qualified only for " + where);
     }
     return out;
+}
+
+// Why the FAST pf_mha cell does not run although the tier asked for it: several slots share the forward (Regime::slots).
+// Empty when the cell runs, is off, or is pending for another reason (device, topology, prompt band).
+[[nodiscard]] inline std::string pf_mha_slot_decline(const Resolved& resolved) {
+    const auto* entry = resolved.find("pf_mha");
+    const bool lossy = resolved.resolution.profile == sp::Name::fast || resolved.resolution.profile == sp::Name::turbo;
+    if (entry == nullptr || !lossy || resolved.regime.slots <= 1U || entry->status != sp::Status::pending) return {};
+    return entry->reason;
 }
 
 // The served layer pair's prompt route: windows of `rows` over each stage's layer range when the run asked for prompt

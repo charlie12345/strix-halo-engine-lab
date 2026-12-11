@@ -4,6 +4,8 @@
 #include "strix/hip_serial_graph.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_qwen_rotary_table.hpp"
+#include "strix/hip_rot_lut_binding.hpp"
+#include "strix/serial_graph_split.hpp"
 #include "strix/runtime_launchers.hpp"
 #include "strix/dispatch_resources.hpp"
 #include <hip/hip_runtime.h>
@@ -13,8 +15,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace strix {
 namespace {
@@ -44,10 +49,15 @@ class CaptureDispatcher final : public EagerExecutionDispatcher {
 public:
     // `overlap` (device PLE mode with STRIX_PLE_L0_OVERLAP): the device PLE gather is forked onto its
     // auxiliary stream before the first captured step and joined by the PLE step, as graph event edges.
+    // `split` (host-prefix mode, strix/serial_graph_split.hpp): the steps up to and including the PLE step are
+    // not recorded and not launched here; their routes are kept for the replay, which runs them eagerly.
     CaptureDispatcher(const CompiledLaunchPlan& plan, std::uint32_t vocabulary, HipPleDeviceGather* overlap = nullptr,
-        const ExecutionRuntimeResources* resources = nullptr)
-        : direct_(plan), vocabulary_(vocabulary), overlap_(overlap), resources_(resources) {}
+        const ExecutionRuntimeResources* resources = nullptr, std::span<const ExecutionStep> steps = {},
+        bool split = false)
+        : direct_(plan), vocabulary_(vocabulary), overlap_(overlap), resources_(resources), steps_(steps),
+          recorder_(split) {}
     void dispatch_kernel(const ExecutionDispatchContext& context) override {
+        if (route(context, true) != serial_graph::StepRoute::captured) return;
         enter();
         direct_.dispatch_kernel(context);
         if (context.op == SerialOp::lm_head) {
@@ -60,10 +70,20 @@ public:
         }
     }
     void dispatch_runtime_step(const ExecutionDispatchContext& context) override {
+        if (route(context, false) != serial_graph::StepRoute::captured) return;
         enter();
         direct_.dispatch_runtime_step(context);
     }
+    [[nodiscard]] const serial_graph::HostPrefixRecorder& recorder() const noexcept { return recorder_; }
+    [[nodiscard]] std::vector<serial_graph::StepRoute> take_routes() noexcept { return std::move(routes_); }
 private:
+    serial_graph::StepRoute route(const ExecutionDispatchContext& context, bool kernel_step) {
+        if (context.step_id >= steps_.size() || steps_[context.step_id].id != context.step_id ||
+            steps_[context.step_id].op != context.op)
+            throw std::logic_error("graph capture dispatched a step outside its compiled plan");
+        routes_.push_back(recorder_.route(steps_[context.step_id], kernel_step));
+        return routes_.back();
+    }
     void enter() {
         if (entered_) return;
         entered_ = true;
@@ -77,6 +97,9 @@ private:
     std::uint32_t vocabulary_;
     HipPleDeviceGather* overlap_;
     const ExecutionRuntimeResources* resources_;
+    std::span<const ExecutionStep> steps_;
+    serial_graph::HostPrefixRecorder recorder_;
+    std::vector<serial_graph::StepRoute> routes_;
     bool entered_ = false;
 };
 }
@@ -97,6 +120,7 @@ struct HipSerialGraph::Impl {
     std::array<std::byte, 16> input{};
     std::array<std::uint32_t, 7> previous{}, next{};
     std::uint32_t status = 0, history_count = 0;
+    std::uint64_t rot_lut_generation = 0U;
     std::vector<std::uint32_t> order;
     // Device PLE mode (strix/ple_device_gather.hpp): the owner keeps its host lookup as the eager fallback
     // and the captured PLE step runs on the device. The n-gram history is then one device buffer the graph
@@ -105,6 +129,14 @@ struct HipSerialGraph::Impl {
     PleHistoryHashContract ple_contract{};
     bool history_mirrored = false;
     [[nodiscard]] bool device_ple() const noexcept { return ple_mode == ple_device::GraphMode::device; }
+    // Host-prefix mode (strix/serial_graph_split.hpp): the first `prefix` steps of `order` run eagerly at every
+    // token with the owner's host lookup, on this graph's stream under `prefix_scope`; the graph holds the rest.
+    // `routes` is the route of every step of `order` (all captured for a whole-plan graph).
+    [[nodiscard]] bool host_prefix() const noexcept { return ple_mode == ple_device::GraphMode::host_prefix; }
+    std::vector<serial_graph::StepRoute> routes;
+    std::size_t prefix = 0;
+    HipLaunchContext prefix_scope;
+    std::optional<DirectLaunchDispatcher> prefix_dispatcher;
     // The PLE mode of the owner's resources now; throws when a captured graph may not consume them.
     // A host PLE prefetch in flight is such a refusal, at capture and at every replay (current()): this graph
     // has no eager fallback of its own. Its owner must not start a host prefetch while it replays graphs and
@@ -112,7 +144,8 @@ struct HipSerialGraph::Impl {
     [[nodiscard]] ple_device::GraphMode assess_ple(const ExecutionRuntimeResources& resources) const {
         if (!resources.ple_embedding_lookup && !resources.ple_history_hash_contract && !resources.ple_prefetch)
             return ple_device::GraphMode::omitted;
-        const auto decision = assess_graph_ple_mode(resources, ple_contract, catalog->ple_device_gather() != nullptr);
+        const auto decision = assess_graph_ple_mode(resources, ple_contract, catalog->ple_device_gather() != nullptr,
+            serial_graph::host_prefix_enabled());
         if (decision.mode == ple_device::GraphMode::refused)
             throw std::invalid_argument(std::string("whole graph resources must omit eager host lookup/preprocessing: ") +
                 decision.reason);
@@ -120,9 +153,11 @@ struct HipSerialGraph::Impl {
     }
     // The resources as the captured graph consumes them (graph capture and replay eligibility).
     [[nodiscard]] ExecutionRuntimeResources graph_view(const ExecutionRuntimeResources& resources) const {
-        return device_ple() ? graph_ple_device_view(resources) : resources;
+        return device_ple() || host_prefix() ? graph_ple_device_view(resources) : resources;
     }
     const ExecutionRuntimeResources& current() const {
+        if (rot_lut_generation == 0U || rot_lut_generation != hip_rot_lut::binding_generation())
+            throw std::invalid_argument("graph bound rot-lut registry changed");
         int active = -1; hip_check(hipGetDevice(&active), "graph active device");
         if (active != device) throw std::invalid_argument("graph device changed");
         const auto& resources = owner->current();
@@ -174,6 +209,15 @@ struct HipSerialGraph::Impl {
         if (capturing && ple && ple->join_failed_capture(stream)) capturing = end();
     }
     ~Impl() { (void)destroy(); }
+    // Host-prefix mode: admit the token before its first eager launch (replay() packs the same values again).
+    // `pending` stays set until the graph launch that follows the prefix has completed.
+    void begin_prefix(std::uint32_t token, std::uint64_t position) {
+        const auto& resources = current();
+        static_cast<void>(pack_graph_inputs(graph_input_layout(1), std::span<const std::uint32_t>(&token, 1),
+            std::span<const std::uint64_t>(&position, 1), compiled.vocab_size,
+            resources.session_state_layout->context_tokens));
+        pending = true;
+    }
     void replay(std::uint32_t token, std::uint64_t position) {
         const auto& resources = current();
         const auto packed = pack_graph_inputs(graph_input_layout(1), std::span<const std::uint32_t>(&token, 1),
@@ -234,6 +278,16 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
     if (resources.ple_embedding_lookup || resources.ple_history_hash_contract || resources.ple_prefetch)
         p.ple_contract = build_ple_history_hash_contract(p.catalog->ple_launcher_config().model);
     p.ple_mode = p.assess_ple(resources);
+    if (p.host_prefix()) {
+        const auto& bindings = p.compiled.bindings.bindings;
+        if (bindings.size() != p.compiled.execution.steps.size())
+            throw std::invalid_argument("whole graph plan and bindings differ");
+        if (const auto* refusal = serial_graph::host_prefix_plan_refusal(
+                std::span<const ExecutionStep>(p.compiled.execution.steps),
+                [&](std::size_t step) { return !bindings[step].host_or_runtime_step; }))
+            throw std::invalid_argument(std::string("whole graph resources must omit eager host lookup/preprocessing: ") +
+                refusal);
+    }
     p.catalog->register_for_compiled_execution(p.compiled, p.launchers, &resources);
     // Catalog must register the dedicated no-host-write position implementation.
     const auto* position = p.launchers.find_runtime_launcher(SerialOp::position_prepare);
@@ -304,6 +358,20 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
         memory.workspace_bytes_per_instance < scratch_bytes ||
         actual_bytes - 16 > memory.workspace_bytes_per_instance - scratch_bytes)
         throw std::invalid_argument("graph retained scratch/auxiliary capacity exceeds admission");
+    // Bound dense and routed stages lazily grow a per-stream workspace in eager execution.
+    // Reserve it before capture without executing a token; never allocate in a captured launcher.
+    // This charge shares the existing explicit workspace ceiling, rather than borrowing headroom.
+    p.rot_lut_generation = hip_rot_lut::binding_generation();
+    if (p.rot_lut_generation == 0U) throw std::invalid_argument("graph rot-lut registry epoch exhausted");
+    if (hip_rot_lut::bound_count() != 0U) {
+        if (model.num_experts_per_token > hip_rot_lut::kMaxRoutedSlots)
+            throw std::invalid_argument("graph rot-lut routed slots exceed binding capacity");
+        const auto remaining_workspace = memory.workspace_bytes_per_instance - scratch_bytes - (actual_bytes - 16U);
+        (void)hip_rot_lut::prepare_graph_workspace(p.stream, 1U,
+            static_cast<unsigned>(model.num_experts_per_token), remaining_workspace);
+    }
+    if (p.rot_lut_generation != hip_rot_lut::binding_generation())
+        throw std::invalid_argument("graph bound rot-lut registry changed during preparation");
     const auto generation = reserve_generation();
     const auto base = reinterpret_cast<std::uintptr_t>(p.auxiliary);
     p.scope.stream = p.stream; p.scope.graph_capture = true;
@@ -318,7 +386,8 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
     const auto ngram = resolve_session_state(*resources.session_state_layout, *resources.session_state_memory,
         SessionStateComponent::ngram_history);
     if (ngram.bytes > 28 || ngram.bytes % 4 || !ngram.bytes) throw std::invalid_argument("graph n-gram state exceeds fixed C1 bound");
-    p.history_count = static_cast<std::uint32_t>(ngram.bytes / 4);
+    // Host-prefix mode: the eager PLE step owns the n-gram history; the graph neither reads nor advances it.
+    p.history_count = p.host_prefix() ? 0U : static_cast<std::uint32_t>(ngram.bytes / 4);
     p.capture = prepare_compiled_serial_graph_capture(p.compiled, p.graph_view(resources), p.scope.arguments, memory);
     EagerExecutionRequest request;
     for (const auto& step : p.compiled.execution.steps) request.state.valid = request.state.valid | step.reads_state | step.writes_state;
@@ -327,7 +396,8 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
     auto* const ple_device_owner = p.device_ple() ? p.catalog->ple_device_gather() : nullptr;
     if (ple_device_owner) ple_device_owner->prepare(resources);
     CaptureDispatcher dispatcher(p.launches, p.scope.vocabulary_size,
-        ple_device_owner && ple_l0_overlap_enabled() ? ple_device_owner : nullptr, &resources);
+        ple_device_owner && ple_l0_overlap_enabled() ? ple_device_owner : nullptr, &resources,
+        std::span<const ExecutionStep>(p.compiled.execution.steps), p.host_prefix());
     try {
         hip_check(hipStreamBeginCapture(p.stream, hipStreamCaptureModeThreadLocal), "serial graph capture begin"); p.capturing = true;
         { HipLaunchScope scope(p.scope);
@@ -337,8 +407,19 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
         if (ple_device_owner && ple_device_owner->forked())
             throw std::runtime_error("device PLE fork was not joined by the PLE step");
         hip_check(hipStreamEndCapture(p.stream, &p.graph), "serial graph capture end"); p.capturing = false;
+        if (p.rot_lut_generation != hip_rot_lut::binding_generation())
+            throw std::invalid_argument("graph bound rot-lut registry changed during capture");
         std::size_t nodes = 0; hip_check(hipGraphGetNodes(p.graph, nullptr, &nodes), "serial graph node inventory");
         if (!nodes || p.order.size() != p.compiled.execution.steps.size()) throw std::runtime_error("whole graph capture has missing work");
+        p.routes = dispatcher.take_routes();
+        p.prefix = dispatcher.recorder().prefix();
+        if (!dispatcher.recorder().complete() || p.routes.size() != p.order.size() ||
+            p.prefix + dispatcher.recorder().captured() != p.order.size() || (p.prefix != 0U) != p.host_prefix())
+            throw std::runtime_error("whole graph capture did not close its host prefix at the PLE step");
+        if (p.host_prefix()) {
+            p.prefix_scope.stream = p.stream;
+            p.prefix_dispatcher.emplace(p.launches);
+        }
         hip_check(::strix::device::native::instantiate_segment_graph(&p.executable, p.graph, nullptr, nullptr, std::size_t{0}), "serial graph instantiate");
     } catch (...) {
         p.failed = true;
@@ -371,15 +452,33 @@ EagerExecutionResult HipSerialGraph::execute(SerialSessionContext& session, std:
     class ReplayDispatcher final : public EagerExecutionDispatcher {
     public:
         ReplayDispatcher(Impl& impl, std::uint32_t token, std::uint64_t position) : p(impl), t(token), pos(position) {}
-        void dispatch_kernel(const ExecutionDispatchContext& context) override { dispatch(context); }
-        void dispatch_runtime_step(const ExecutionDispatchContext& context) override { dispatch(context); }
-        void dispatch(const ExecutionDispatchContext& context) {
+        void dispatch_kernel(const ExecutionDispatchContext& context) override { dispatch(context, true); }
+        void dispatch_runtime_step(const ExecutionDispatchContext& context) override { dispatch(context, false); }
+        void dispatch(const ExecutionDispatchContext& context, bool kernel_step) {
             if (context.execution_identity != p.compiled.execution_identity || index >= p.order.size() ||
                 context.step_id != p.order[index]) throw std::logic_error("graph dispatch order differs from captured DAG");
-            if (!index) p.replay(t, pos);
+            switch (serial_graph::replay_action(index, p.prefix)) {
+            case serial_graph::ReplayAction::begin_prefix:
+                p.begin_prefix(t, pos);
+                eager.emplace(p.prefix_scope);
+                [[fallthrough]];
+            case serial_graph::ReplayAction::prefix:
+                // The eager prefix: the incumbent eager launchers with host scalars, in the captured order.
+                if ((p.routes[index] == serial_graph::StepRoute::eager) != kernel_step)
+                    throw std::logic_error("graph prefix step kind differs from the captured route");
+                if (kernel_step) p.prefix_dispatcher->dispatch_kernel(context);
+                break;
+            case serial_graph::ReplayAction::launch:
+                eager.reset();
+                p.replay(t, pos);
+                break;
+            case serial_graph::ReplayAction::none:
+                break;
+            }
             ++index;
         }
         Impl& p; std::uint32_t t; std::uint64_t pos; std::size_t index = 0;
+        std::optional<HipLaunchScope> eager;
     } dispatcher(*impl_, token, session.next_position);
     try { return execute_serial_token(impl_->compiled, session, resources, token, dispatcher); }
     catch (...) { if (session.health == SerialSessionHealth::poisoned) impl_->failed = true; throw; }

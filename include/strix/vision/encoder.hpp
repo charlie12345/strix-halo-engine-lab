@@ -33,7 +33,7 @@ struct EncoderConfig {  // filled by the adapter from the checkpoint metadata
     bool swiglu_gate_first = true;  // first half of the 2 * mlp_width outputs is the SiLU gate
     bool qkv_bias = false, out_bias = false, mlp_bias = false, patch_bias = true;
     // Each head's q and k vector is normed over head_dim (the tower's norm kind and eps, weights of head_dim shared by
-    // every head) before the rotary step. Host reference only: the device backends refuse it.
+    // every head) before the rotary step. The host reference and the HIP runner take it; the CUDA tower refuses it.
     bool qk_norm = false;
     Pos pos = Pos::rope2d;
     float rope_theta = 10000.0F;
@@ -166,7 +166,7 @@ public:
     // encode() for a merge_project() of this backend that follows at once: a device backend may keep the hidden rows
     // on the device (EncoderOutput::device_epoch). Default: encode(). A resident output feeds only the backend's
     // row-major merge projector; the packed-cell layout (MergeProjector::Layout::packed_cells) takes host rows from
-    // encode() and refuses a resident output.
+    // encode() and refuses a resident output unless the backend runs it on the device (EncoderForms::packed_project).
     virtual EncoderOutput encode_for_projection(const PatchGrid& g, const PositionInputs& p) { return encode(g, p); }
     // Start-time hook: hold the workspace of `rows` rows in `tiles` attention tiles from now on. Host: nothing.
     virtual void reserve(unsigned rows, unsigned tiles) {
@@ -208,7 +208,8 @@ public:
     ReferenceEncoder(EncoderConfig, const EncoderWeights&, ReferenceRounding = {});  // the weights outlive the encoder
     EncoderOutput encode(const PatchGrid&, const PositionInputs&) override;
     void linear(const Tensor& w, const Tensor& bias, const float* x, std::size_t rows, float* y) override;
-    const char* arithmetic() const override { return rounding_.any() ? "vision-ref-f32-rounded" : "vision-ref-f32"; }
+    static constexpr const char* kArithmetic = "vision-ref-f32";  // the FP32 oracle (no diagnostic rounding)
+    const char* arithmetic() const override { return rounding_.any() ? "vision-ref-f32-rounded" : kArithmetic; }
 
 private:
     EncoderConfig cfg_;
@@ -228,11 +229,51 @@ void splice_rows_host(float* dst, std::size_t dst_stride, const ProjectedRows& s
 // 2 = hi + lo (opt-in: closer to FP32, 3x the attention WMMA, other bits). STRIX_VISION_ATTN_TERMS=1|2, strict; the one
 // resolver of the default (every EncoderOptions starts from it: server, CLI, gate, memory plan).
 unsigned attention_terms_from_env();
+// Forms of the HIP runner next to the incumbent ones. Every default is off (the incumbent form) and comes from one
+// governed switch read once per process; a caller may also set a field per Encoder (tests, gates). The first three
+// and column_fast keep every bit of the incumbent form by construction (same operands, same chains, same order); two are
+// other arithmetic and carry their own suffix in Encoder::effective_arithmetic(). None of them has a device receipt
+// yet: each stays opt-in until the device self-test (tests/vision_encoder_hip_tests.cpp, which compares every form
+// with the incumbent) has run on a node.
+struct EncoderForms {
+    // STRIX_VISION_HILO: split activations in ONE GEMM pass (f16_dense_tall ColsHiLo: a hi and a lo chain per column
+    // tile, merged h + l in the store) instead of two passes and a separate remainder kernel. Same bits.
+    bool hilo = false;
+    // STRIX_VISION_MLP_PAIR: the SwiGLU of the MLP is evaluated in the store of the first GEMM (pair store: the gate
+    // and the up chain of an output in one work-group): the raw middle buffer is not written and no activation kernel
+    // is launched. Same bits. Needs mlp_width % 16 == 0 and, with split activations, hilo; else the incumbent form.
+    bool mlp_pair = false;
+    // STRIX_VISION_NORM_WAVE: the norm kernel keeps the row in registers and reduces the last five tree levels with
+    // wave shuffles (the same pairs in the same order as the LDS tree). Same bits. Widths up to 2048.
+    bool norm_wave = false;
+    // STRIX_VISION_COLUMN_FAST: the GEMM grid runs the column blocks of one row block together (f16_dense_tall
+    // kColumnFast), so its rows are read from memory about once. Same kernel body, same bits.
+    bool column_fast = false;
+    // STRIX_VISION_KEY_RANGE: attention visits the keys in storage order (dense flash key_range = mask::all_keys(n))
+    // instead of a window rotated per row, so K and V^T are stored once, not twice. The softmax accumulates in
+    // another order: other bits, identity suffix "-keys-v1".
+    bool key_range = false;
+    // STRIX_VISION_PROJECT_PACKED: the packed-cell merge projector (MergeProjector::Layout::packed_cells) runs as the
+    // device chain of the raster one (cells, linear1, activation kernel, linear2, one download) and reads resident
+    // hidden rows. The activation is then the device's FP64 evaluation, not the host's: identity suffix "-packed-v1".
+    bool packed_project = false;
+    static EncoderForms from_env();
+};
 struct EncoderOptions {
     bool split_activations = false;                   // hi + lo FP16 operands for every linear input (two GEMMs)
     unsigned attention_terms = attention_terms_from_env();  // 2 = hi + lo attention operands, 1 = one term
     std::size_t mlp_workspace_bytes = 160U << 20U;    // cap of the chunked MLP buffers (2304 rows split, 4352 single)
     void* stream = nullptr;                           // hipStream_t; null = default stream
+    EncoderForms forms = EncoderForms::from_env();
+    // The family's merge projector is MergeProjector::Layout::packed_cells. Identity only (no kernel reads it): without
+    // forms.packed_project that layout runs the host graph, so effective_arithmetic() leaves the device projector
+    // suffix out. A family with the raster projector keeps false.
+    bool packed_cell_projector = false;
+    // The family's projector never calls merge_project(): its own steps run on the host and only its linears go
+    // through DenseOps::linear() (the GLM projector: merge, norm, activations on the host). Identity only (no kernel
+    // reads it): no device projector chain runs for such a family, so effective_arithmetic() leaves both projector
+    // suffixes out whatever the projector switches say.
+    bool host_projector = false;
 };
 // Device bytes of one tower, exact for the runner: what a family reports to its memory budget before admission.
 struct EncoderPlan {
@@ -277,7 +318,16 @@ public:
     std::size_t device_bytes() const;  // panels + workspace + projector scratch currently held
     std::size_t pinned_host_bytes() const;  // retained input staging, separate from device_bytes()
     static bool project_device();  // governed, process-cached, default on (STRIX_VISION_PROJECT_DEVICE=0 = host graph); also available in host-only builds
-    // Identity of the tower attention terms (1 or 2) and the projector placement; also available in host-only builds.
+    // EncoderForms::from_env().packed_project: what a packed-cell adapter's device_resident_hidden() returns.
+    static bool project_packed_device();
+    // Identity of everything that changes the rows this runner produces: the attention terms (1 or 2), split
+    // activations ("-split-v1"), the key order ("-keys-v1"), the projector placement ("-project-device-f64-v1", only
+    // when the device chain runs: not for a packed-cell projector on the host graph, never for a family whose
+    // projector runs its own host steps, EncoderOptions::host_projector) and the
+    // packed-cell device projector ("-packed-v1"). Two option sets with other bits never share a string, so they
+    // never share an EmbedCache key. The strings of the incumbent option sets without split activations are
+    // unchanged. The pointer stays valid for the process. Also available in host-only builds.
+    static const char* effective_arithmetic(const EncoderOptions&);
     static const char* effective_arithmetic(unsigned attention_terms = attention_terms_from_env());
     const EncoderLoadStats& load_stats() const;
 
@@ -292,10 +342,12 @@ public:
     // Hidden rows stay in the workspace when STRIX_VISION_PROJECT_DEVICE (default 1) is on.
     // This numerical candidate has a separate arithmetic identity; node qualification: rows bitwise equal to the host projector; --projector-gate covers the remaining arms.
     EncoderOutput encode_for_projection(const PatchGrid&, const PositionInputs&) override;
-    // Device chain: unshuffle kernel, linear1, activation kernel (FP64, the host formula), linear2, one download.
-    // STRIX_VISION_PROJECT_DEVICE=0: the host graph of DenseOps (A/B and bitwise check).
+    // Device chain: unshuffle kernel (packed cells with EncoderForms::packed_project: the cell kernel), linear1,
+    // activation kernel (FP64, the host formula), linear2, one download.
+    // STRIX_VISION_PROJECT_DEVICE=0: the host graph of DenseOps (A/B and bitwise check). A packed-cell projector
+    // without EncoderForms::packed_project is the host graph too and refuses a device-resident output by name.
     void merge_project(const EncoderOutput& hidden, unsigned grid_h, unsigned grid_w, const MergeProjector&, float* rows) override;
-    const char* arithmetic() const override;  // effective_arithmetic(EncoderOptions::attention_terms)
+    const char* arithmetic() const override;  // effective_arithmetic(the options of this runner)
 
 private:
     struct Impl;

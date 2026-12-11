@@ -14,6 +14,7 @@
 #include "hy4/ref/hy4_host_ref.hpp"
 #include "strix/pair/gather_fn.hpp"
 #include "strix/session/slot_book.hpp"
+#include "strix/weight/rot_lut_family.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -47,6 +48,12 @@ struct ForwardOptions {
     bool prefill_moe_w4a4 = false;            // FAST/TURBO + STRIX_MOE_EXPERT_GEMM=w4a4: routed prefill experts on the shared integer W4A4 rot body (streamed image)
     bool prompt_q8_f16 = false;              // Explicit FAST/TURBO Q8_0 projections with FP16 operands
     bool head_q8 = false;                      // FAST weights.head.q8_0@1: Q8_0 copy of the BF16 head for the decode head
+    // STRIX_ROT_LUT_PACK binding of this run (hy4/hy4_rot_lut.hpp bind_rot_lut_pack; null or off: nothing is read and the
+    // forward is the incumbent one). The head stage class is the form this forward binds: the decode head of a rank that
+    // holds the head (step, verify rows, the prompt's last row) is evaluated from the pack's output.weight matrix through
+    // the shared launcher (strix/hip_rot_lut_family.hpp project_rows), in place of the BF16 head and of the head_q8 copy.
+    // The drafter heads keep the checkpoint rows (proposals only). One node and the layer split; refused under TP.
+    std::shared_ptr<const ::strix::weight::rot_lut::family::Binding> rot_lut;
     std::string decode_iu4;                    // TURBO decode_iu4 classes ("" off): calibrated IU4 copies from the packs beside the parts
     bool moe_route_bf16 = false;
     std::string decode_q6;                     // FAST decode_q6 classes ("" off): lossy 6-bit Q6P32 copies made at load (q6p requantizer)

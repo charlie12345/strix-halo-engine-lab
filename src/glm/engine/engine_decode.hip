@@ -134,7 +134,10 @@ bool Engine::Impl::try_pair_forward(xfer::XferExchange& exchange, std::span<cons
         else exchange.enqueue_argmax(amv, ami, flag, width, stream);
     };
     // STRIX_GLM_PAIR_RUN_AHEAD=1: a plain decode round is launched while the previous one is still unverified and
-    // enters the exchange's ledger; step() verifies the older round during this one. Verify rounds retire as before.
+    // enters the exchange's ledger; step() verifies the older round during this one. Verify rounds retire as before:
+    // verify_rows() consumes pair_verify's reply and checkpoint buffers before commit/drafter catch-up. Extending
+    // this lifetime needs a verify-specific retirement owner and its rejection/state gates, not just removal of
+    // spec == nullptr here. Keep the explicit switch and incumbent default until those gates exist.
     if (exchange.pair_run_ahead() && spec == nullptr)
         return ::strix::serve::run_pair_forward_ahead(pair_graphs, exchange, stream, diagnostics, step, state, decode_graph_stats,
             exchange.forward_epochs(), exchange.forward_step(), ready, bind_key, recording, enqueue, head_work,
@@ -492,7 +495,8 @@ void Engine::Impl::enqueue_head(unsigned rows, unsigned* flags, unsigned flag_st
         }
         // The head workspace holds decode_rows rows; a wider verify runs it in row slices.
         ::strix::serve::for_each_row_tile(rows, decode_rows, [&](unsigned first, unsigned count) {
-            lib.run(head, key.input + std::size_t{first} * kHidden, logits + std::size_t{first} * vocab_n, count, stream);
+            run_head(key.input + std::size_t{first} * kHidden, logits + std::size_t{first} * vocab_n, count, stream,
+                     draft ? ::strix::weight::hybrid_rot_lut::Pass::draft : ::strix::weight::hybrid_rot_lut::Pass::decode);
         });
         D::argmax(logits, vocab_n, vocab0, amv, ami, flags, rows, stream, flag_stride);
     };

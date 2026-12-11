@@ -1,4 +1,7 @@
+#include "strix/serial_graph_split.hpp"
 #include "strix/hip_serial_graph.hpp"
+#include "strix/hip_rot_lut_binding.hpp"
+#include "strix/device/graph_inspection.hpp"
 #include "strix/hip_runtime_allocator.hpp"
 #include "strix/model_tensor_index.hpp"
 #include "strix/serial_prefix_cache.hpp"
@@ -18,6 +21,39 @@ namespace {
 void check(hipError_t e,const char* operation){if(e!=hipSuccess)throw std::runtime_error(std::string(operation)+": "+hipGetErrorString(e));}
 void expect(bool value,const char* message){if(!value)throw std::runtime_error(message);}
 template<class F>void rejects(F f,const char* message){bool rejected=false;try{f();}catch(const std::exception&){rejected=true;}expect(rejected,message);}
+void workspace_capture_guard() {
+    hipStream_t stream = nullptr;
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "workspace test stream");
+    const auto ws = strix::hip_rot_lut::workspace(stream, 16U, 16U, 16U);
+    check(hipMemsetAsync(ws.codes, 0x7f, 64U, stream), "workspace test seed");
+    check(hipStreamSynchronize(stream), "workspace test seed completion");
+    hipGraph_t graph = nullptr;
+    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "workspace test capture");
+    const auto captured = strix::hip_rot_lut::workspace(stream, 16U, 16U, 16U);
+    expect(captured.codes == ws.codes && captured.scales == ws.scales && captured.out == ws.out,
+        "reserved workspace addresses stay fixed during capture");
+    rejects([&] { (void)strix::hip_rot_lut::workspace(stream, 4096U, 16U, 16U); },
+        "workspace growth refuses before hipMalloc during capture");
+    rejects([&] { (void)strix::hip_rot_lut::prepare_graph_workspace(stream, 1U, 1U, UINT64_MAX); },
+        "workspace preparation refuses a captured stream");
+    check(hipMemsetAsync(captured.codes, 0, 64U, stream), "workspace test recorded write");
+    check(hipStreamEndCapture(stream, &graph), "workspace test capture remains usable after refusal");
+    std::array<std::uint32_t, 16> values{};
+    check(hipMemcpy(values.data(), ws.codes, 64U, hipMemcpyDeviceToHost), "workspace test before replay");
+    expect(std::all_of(values.begin(), values.end(), [](auto value) { return value == 0x7f7f7f7fU; }),
+        "capture did not execute its write");
+    hipGraphExec_t executable = nullptr;
+    check(strix::device::native::instantiate_segment_graph(&executable, graph, nullptr, nullptr, std::size_t{0}),
+        "workspace test instantiate");
+    check(hipGraphLaunch(executable, stream), "workspace test replay");
+    check(hipStreamSynchronize(stream), "workspace test replay completion");
+    check(hipMemcpy(values.data(), ws.codes, 64U, hipMemcpyDeviceToHost), "workspace test after replay");
+    expect(std::all_of(values.begin(), values.end(), [](auto value) { return value == 0U; }),
+        "replay executes the recorded workspace write");
+    check(hipGraphExecDestroy(executable), "workspace test executable destroy");
+    check(hipGraphDestroy(graph), "workspace test graph destroy");
+    check(hipStreamDestroy(stream), "workspace test stream destroy");
+}
 strix::ModelContract model(){
     auto m=strix::ModelContract::qwen38_flash_next();m.vocab_size=128;m.hidden_size=128;m.max_position_embeddings=64;
     m.hidden_layers=2;m.full_attention_interval=2;m.full_attention_layers=1;m.gdn_layers=1;
@@ -194,7 +230,11 @@ void run(){
     // as its eager fallback, the captured PLE step gathers through the hot row cache with the n-gram history
     // resident on the device, and (STRIX_PLE_L0_OVERLAP=1) the gather is an event fork/join inside the graph.
     const bool device_ple=strix::ple_device_mode_enabled();
-    auto eager=std::make_shared<Owner>(m,weights,false),captured=std::make_shared<Owner>(m,weights,true,device_ple);
+    // STRIX_SERIAL_GRAPH_HOST_PREFIX=1 (without STRIX_PLE_DEVICE): the same comparison as a host-prefix split.
+    // The graph owner carries the host lookup, the steps up to and including the PLE step run eagerly at
+    // every token and the graph holds the steps after it (strix/serial_graph_split.hpp).
+    const bool host_prefix=!device_ple&&strix::serial_graph::host_prefix_enabled();
+    auto eager=std::make_shared<Owner>(m,weights,false),captured=std::make_shared<Owner>(m,weights,true,device_ple||host_prefix);
     auto eager_catalog=std::make_shared<strix::HipLauncherCatalog>(m);
     strix::HipLauncherCatalogConfig config;config.enable_device_graph_inputs=true;auto graph_catalog=std::make_shared<strix::HipLauncherCatalog>(m,config);
     strix::ExecutionLauncherRegistry eager_registry;eager_catalog->register_for_compiled_execution(eager->compiled,eager_registry);
@@ -223,7 +263,7 @@ void run(){
         "declared model view exceeding native allocation cannot capture");
     weights->binding.tensors[scalar_index].address=original_scalar_address;
     expect((graph_catalog->ple_device_gather()!=nullptr)==device_ple,"the catalog owns a device PLE gather exactly in device PLE mode");
-    if(!device_ple){
+    if(!device_ple&&!host_prefix){
         auto fallback=std::make_shared<Owner>(m,weights,true,true);
         rejects([&]{strix::HipSerialGraph denied(fallback->compiled,graph_catalog,fallback,memory);},
             "a host PLE lookup without device PLE mode stays refused");
@@ -332,8 +372,15 @@ void run(){
     check(hipMemcpy(weights->allocations[output_index],&nan,4,hipMemcpyHostToDevice),"nonfinite actual model weight negative control");
     rejects([&]{(void)graph.execute(gs,2);},"native nonfinite logits must fail graph execution");
     expect(graph.failed()&&gs.health==strix::SerialSessionHealth::poisoned&&gs.next_position==next&&gs.committed_tokens==tokens.size(),"failed native graph poisons without committing token metadata");
-    expect(captured->host_state()==host,"failed native graph cannot publish host ngram/position history");
+    if(host_prefix){
+        // The eager PLE step of the prefix publishes its n-gram history as the eager route does; the position
+        // is published by the replay owner only after the graph completed.
+        const auto where=strix::resolve_session_state(captured->layout,captured->state,strix::SessionStateComponent::position_history);
+        std::uint64_t recorded=UINT64_MAX;std::memcpy(&recorded,reinterpret_cast<const void*>(where.address),8);
+        expect(recorded+1U==next,"failed host-prefix graph cannot publish the host position");
+    }else expect(captured->host_state()==host,"failed native graph cannot publish host ngram/position history");
     rejects([&]{(void)graph.execute(gs,2);},"poisoned graph cannot replay");expect(graph.drain(),"completed failed graph retains quiescence proof");
+    if(host_prefix)std::cout<<"host-prefix split: eager steps through the PLE step, captured remainder.\n";
     std::cout<<"Actual complete synthetic serial graph/eager native comparison passed; no model qualification.\n";
 }
 }
@@ -353,5 +400,5 @@ int main(int argc,char** argv)try{
     int count=0;if(hipGetDeviceCount(&count)!=hipSuccess||count==0){std::cout<<"SKIP: gfx1151 unavailable\n";return 77;}
     check(hipSetDevice(0),"full graph fixture device");hipDeviceProp_t properties{};check(hipGetDeviceProperties(&properties,0),"full graph fixture properties");
     const std::string architecture=properties.gcnArchName;if(architecture.substr(0,architecture.find(':'))!="gfx1151"){std::cout<<"SKIP: gfx1151 unavailable\n";return 77;}
-    run();return 0;
+    workspace_capture_guard();run();return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

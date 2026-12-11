@@ -14,7 +14,9 @@ namespace strix::xport::hip {
 __device__ inline uint4 pack_f16x8(const float4 a, const float4 b, bool& overflow) {
     const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
     _Float16 h[8];
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
     for (int i = 0; i < 8; ++i) {
         h[i] = static_cast<_Float16>(v[i]);
         overflow |= __builtin_isinf(static_cast<float>(h[i])) && !__builtin_isinf(v[i]) && v[i] == v[i];
@@ -28,7 +30,9 @@ __device__ inline uint4 pack_f16x8(const float4 a, const float4 b, bool& overflo
 __device__ inline uint4 pack_bf16x8(const float4 a, const float4 b, bool& overflow) {
     const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
     std::uint16_t h[8];
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
     for (int i = 0; i < 8; ++i) {
         const auto word = __float_as_uint(v[i]);
         h[i] = round_exchange_bf16(word);
@@ -46,7 +50,9 @@ __device__ inline float widen_bf16(std::uint16_t word) {
 __device__ inline void widen_bf16x8(const uint4 q, float* out) {
     std::uint16_t h[8];
     __builtin_memcpy(h, &q, sizeof(q));
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
     for (int i = 0; i < 8; ++i) out[i] = widen_bf16(h[i]);
 }
 
@@ -54,7 +60,9 @@ __device__ inline void widen_bf16x8(const uint4 q, float* out) {
 __device__ inline void widen_f16x8(const uint4 q, float* out) {
     _Float16 h[8];
     __builtin_memcpy(h, &q, sizeof(q));
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
     for (int i = 0; i < 8; ++i) out[i] = static_cast<float>(h[i]);
 }
 
@@ -91,14 +99,18 @@ __device__ inline bool pack_block_grid(void* dst, const float* src, std::size_t 
     for (std::size_t b = thread / kPackets; b < count; b += stride) {
         std::uint32_t words[kPacketValues], scale = 0;
         const auto first = b * kValues + packet * kPacketValues;
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
         for (unsigned i = 0; i < kPacketValues; ++i) {
             words[i] = first + i < elems ? float_word(src[first + i]) : 0U;
             const auto mag = magnitude(words[i]);
             invalid |= mag >= kInfinity;
             if (mag < kInfinity && mag > scale) scale = mag;
         }
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
         for (int step = static_cast<int>(kPackets) / 2; step != 0; step >>= 1) {
             const auto peer = __shfl_xor(scale, step, static_cast<int>(kPackets));
             if (peer > scale) scale = peer;
@@ -146,7 +158,9 @@ struct ProducerPackWriter {
         } else if constexpr (kBits == 0) {
             std::uint16_t halves[kExchangePacket];
             bool overflow = false;
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
             for (unsigned i = 0; i < kExchangePacket; ++i) {
                 if constexpr (Format == ExchangeFormat::bf16) {
                     const auto word = __float_as_uint(values[i]);
@@ -165,14 +179,18 @@ struct ProducerPackWriter {
         } else {
             std::uint32_t words[kPacketValues], scale = 0;
             bool invalid = false;
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
             for (unsigned i = 0; i < kPacketValues; ++i) {
                 words[i] = float_word(values[i]);
                 const auto mag = magnitude(words[i]);
                 invalid |= mag >= kInfinity;
                 if (mag < kInfinity && mag > scale) scale = mag;
             }
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
             for (int step = static_cast<int>(kPackets) / 2; step != 0; step >>= 1) {
                 const auto peer = __shfl_xor(scale, step, static_cast<int>(kPackets));
                 if (peer > scale) scale = peer;
@@ -200,7 +218,9 @@ __device__ inline void widen_packet(const void* segment, std::size_t packet, flo
         const std::uint64_t q = static_cast<const std::uint64_t*>(segment)[packet];
         std::uint16_t halves[kExchangePacket];
         __builtin_memcpy(halves, &q, sizeof(q));
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
         for (unsigned i = 0; i < kExchangePacket; ++i) {
             if constexpr (Format == ExchangeFormat::bf16) {
                 out[i] = widen_bf16(halves[i]);
@@ -223,7 +243,9 @@ __device__ inline void load_peer_sum(const void* rank0, const void* rank1, std::
     float a[kExchangePacket], b[kExchangePacket];
     widen_packet<Format>(rank0, packet, a);
     widen_packet<Format>(rank1, packet, b);
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
     for (unsigned i = 0; i < kExchangePacket; ++i) out[i] = rank_order_sum(a[i], b[i]);
 }
 template<ExchangeFormat Format>

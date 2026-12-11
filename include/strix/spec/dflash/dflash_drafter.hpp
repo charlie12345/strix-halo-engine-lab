@@ -14,7 +14,8 @@
 //               h = norm_post(x); [conv] (h, d) = conv_pre(h); m = W_d(silu(W_g h) * W_u h); [conv] m = conv_post(m, d); x += m
 //   y = norm(x); proposal j reads block row j + 1 (the anchor row never proposes).
 //   attend: grouped-query attention with per-head Q/K RMSNorm and NeoX RoPE; block row r sees the context keys j with
-//     P + r - window < j < P (window 0: all) and every block row (non-causal).
+//     P + r - window < j < P (window 0: all) and every block row (non-causal), or with is_causal (Config::causal_block)
+//     the block rows 0 .. r only (attn_core::mask::block_causal_row_range).
 //   conv (DFlash 2, conv_kernel_size > 0): d = kernel_projection(h) as [side][tap][group]; side 0 filters h, side 1
 //     filters the sub-block output: out_r[c] = sum_{t <= r} (base[side][t][c] + d_r[side][t][c / group]) * in_{r-t}[c].
 //   head: without a selector, argmax of the target logits per row. With the selector (DFlash 2): the top-k target
@@ -54,6 +55,8 @@ struct Config {
     std::uint32_t selector_rank = 0, selector_top_k = 0;  // candidate path selector (0: argmax rows)
     float softcap = 0.0F;                                 // selector softcap (0: none)
     bool softcap_after_correction = true;
+    // is_causal: block row r attends the context and block rows 0 .. r (false: every block row, the incumbent form).
+    bool causal_block = false;
 
     // The drafter's config.json (block size, window, taps, conv and selector from its dflash_config).
     static Config from_json_text(std::string_view text);

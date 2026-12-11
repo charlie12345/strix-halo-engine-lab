@@ -210,7 +210,7 @@ void test_pair_pipeline_declaration() {
         const EnvMap env{{"STRIX_MM_FAST_PREFILL", fast}};
         std::string estimates[2];
         for (int i = 0; i < 2; ++i) {
-            const std::vector<std::string> args = i == 0 ? std::vector<std::string>{"model", "0", "tcp", "out"} : std::vector<std::string>{};
+            const std::vector<std::string> args = i == 0 ? std::vector<std::string>{"model", "0", "usb4-auto", "out"} : std::vector<std::string>{};
             std::string row;
             for (const auto& line : lines(md::effective_config(md::parse_cli(apps[i], args), lookup(env)))) {
                 if (line.rfind("prefill.pair_pipeline=", 0) == 0) row = line;
@@ -559,11 +559,22 @@ void test_serve_preflight() {
     const EnvMap none;
     const auto defaults = lines(md::effective_config(cli, lookup(none)));
     for (const char* line : {"serve.sched=interleave", "serve.service_ms=250", "serve.gap_ms=1500",
-                             "serve.short_first=1", "serve.nest=1", "serve.dspark_mode=auto", "serve.dspark_effective=per_request_if_assets", "serve.dspark_prior=structural-v1", "dspark.prior=structural-v1", "serve.dspark_inflight=1"})
+                             "serve.short_first=1", "serve.nest=1", "serve.dspark_mode=auto", "serve.dspark_effective=per_request_if_assets", "serve.dspark_prior=probe-v1", "dspark.prior=probe-v1", "serve.dspark_inflight=8"})
         check(defaults.count(line) == 1, std::string("resolved policy: ") + line);
+    for (const char* app : {"rank", "serve"}) {
+        auto entry = md::Cli{}; entry.app = app;
+        for (const char* tier : {"exact", "fast", "turbo"}) {
+            const EnvMap profile = {{md::kProductProfileEnv, tier}};
+            check(lines(md::effective_config(entry, lookup(profile))).count("dspark.prior=probe-v1") == 1,
+                  "both entry points resolve the acceptance-gated prior in every tier");
+        }
+        const EnvMap baseline = {{md::kBaselineEnv, "1"}};
+        check(lines(md::effective_config(entry, lookup(baseline))).count("dspark.prior=structural-v1") == 1,
+              "both entry points preserve the baseline prior");
+    }
     const EnvMap explicit_inflight = {{"STRIX_MM_SERVE_DSPARK_INFLIGHT", "8"}};
     check(lines(md::effective_config(cli, lookup(explicit_inflight))).count("serve.dspark_inflight=8") == 1,
-          "eight DSpark contexts remain an explicit opt-in");
+          "explicit eight-context cap matches the model default");
     const EnvMap prior_env = {{"STRIX_MM_DSPARK_PRIOR", "unqualified-v1"}};
     check(lines(md::effective_config(cli, lookup(prior_env))).count("serve.dspark_reason=plain:prior_unqualified") == 1, "prior env fallback");
     for (const char* app : {"serve", "rank"}) {
@@ -605,6 +616,58 @@ void test_serve_preflight() {
 }
 
 // Last: changes the process environment.
+void test_implicit_profile() {
+    const char* keys[] = {md::kProductProfileEnv, md::kBaselineEnv, "STRIX_BASELINE", "STRIX_MM_PREFILL_IDENTITY"};
+    EnvMap saved;
+    for (const char* key : keys) {
+        if (const char* value = std::getenv(key)) saved.emplace(key, value);
+        (void)::unsetenv(key);
+    }
+    const auto run = [](const std::string& app, std::vector<std::string> args) {
+        args.insert(args.begin(), "strix-minimax-" + app);
+        std::vector<char*> argv;
+        for (auto& arg : args) argv.push_back(arg.data());
+        return md::apply_implicit_profile(app, static_cast<int>(argv.size()), argv.data());
+    };
+    check(md::profile_resolution(lookup({})).profile == strix::profile::Name::standard,
+          "low-level resolution keeps the exact column without a profile input");
+    for (const char* app : {"rank", "serve"}) {
+        check(run(app, {"M"}), std::string(app) + ": no profile selects the model preset");
+        check(std::string(std::getenv(md::kProductProfileEnv)) == "fast",
+              std::string(app) + ": the native entry exports FAST");
+        check(!run(app, {"M"}), "an inherited product word is retained");
+        (void)::unsetenv(md::kProductProfileEnv);
+        for (const char* word : {"exact", "default", "standard", "fast", "turbo"}) {
+            check(!run(app, {"M", "--profile", word}) && std::getenv(md::kProductProfileEnv) == nullptr,
+                  std::string("explicit split profile stays with the parser: ") + word);
+            check(!run(app, {"M", std::string("--profile=") + word}) && std::getenv(md::kProductProfileEnv) == nullptr,
+                  std::string("explicit attached profile stays with the parser: ") + word);
+        }
+        check(!run(app, {"M", "--baseline"}), "CLI baseline keeps the exact tier");
+        for (const auto& [key, value] : EnvMap{{md::kBaselineEnv, "1"}, {"STRIX_BASELINE", "1"},
+                                              {"STRIX_MM_PREFILL_IDENTITY", "fp32"}}) {
+            (void)::setenv(key.c_str(), value.c_str(), 1);
+            check(!run(app, {"M"}) && std::getenv(md::kProductProfileEnv) == nullptr,
+                  "explicit reference control keeps the exact tier: " + key);
+            (void)::unsetenv(key.c_str());
+        }
+        (void)::setenv(md::kProductProfileEnv, "exact", 1);
+        check(!run(app, {"M"}) && std::string(std::getenv(md::kProductProfileEnv)) == "exact",
+              "inherited exact profile is retained");
+        (void)::unsetenv(md::kProductProfileEnv);
+#ifndef _WIN32
+        (void)::setenv(md::kProductProfileEnv, "", 1);
+        check(run(app, {"M"}) && std::string(std::getenv(md::kProductProfileEnv)) == "fast",
+              "an empty inherited product word resolves FAST");
+        (void)::unsetenv(md::kProductProfileEnv);
+#endif
+    }
+    for (const char* key : keys) {
+        if (const auto it = saved.find(key); it != saved.end()) (void)::setenv(key, it->second.c_str(), 1);
+        else (void)::unsetenv(key);
+    }
+}
+
 void test_apply() {
     (void)::setenv("STRIX_SESSION_DISK", "0", 1); // CPU checks never create user cache directories.
     for (const md::Item& it : md::items()) (void)::unsetenv(it.env);
@@ -1396,6 +1459,48 @@ void test_declines() {
     check(conflicts(md::profile_resolution(lookup(off))).empty(), "an explicit off is not a decline");
 }
 
+// The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): the rank and the server
+// resolve through the same call, so a set switch is refused by name or recorded for both; unset, the text is unchanged.
+void test_unbound_levers() {
+    const EnvMap none;
+    check(md::unbound_levers_text(lookup(none)).empty(), "unbound levers: unset writes nothing");
+    const std::string plain = md::effective_config(md::Cli{}, lookup(none));
+    check(plain.find("strix-decline/v1") == std::string::npos, "unbound levers: unset leaves the effective config unchanged");
+    const EnvMap drafts{{"STRIX_BLOCK_DRAFT_BURST", "1"}, {"STRIX_PAGED_TRIGRAM_LOOKUP", "1"}};
+    const std::string text = md::unbound_levers_text(lookup(drafts));
+    check(text.find("lever=STRIX_BLOCK_DRAFT_BURST requested=1 effective=0 origin=backend "
+                    "regime=\"family=minimax route=pair rank engine\"") != std::string::npos &&
+              text.find("lever=STRIX_PAGED_TRIGRAM_LOOKUP requested=1 effective=0 origin=backend "
+                        "regime=\"family=minimax route=pair rank engine\"") != std::string::npos,
+          "unbound levers: the draft switches are decline records");
+    check(md::effective_config(md::Cli{}, lookup(drafts)).find(text) != std::string::npos,
+          "unbound levers: the effective config states the declines");
+    const auto refusal = [](const EnvMap& env) -> std::string {
+        try {
+            (void)md::unbound_levers_text(lookup(env));
+        } catch (const std::invalid_argument& e) {
+            return e.what();
+        }
+        return {};
+    };
+    for (const char* mode : {"exact_bf16", "fast_f16v", "fast_hybrid_int8", "turbo_int8"}) {
+        const EnvMap kv{{"STRIX_PAGED_KV_MODE", mode}, {"STRIX_MM_PRODUCT_PROFILE", "turbo"}};
+        check(refusal(kv).find("route pair rank engine reads the contiguous KV only") != std::string::npos,
+              std::string("unbound levers: paged KV ") + mode + " is refused by route name");
+    }
+    const EnvMap pack{{"STRIX_ROT_LUT_PACK", "/packs/x.pack"}};
+    check(refusal(pack).find("STRIX_ROT_LUT_PACK=/packs/x.pack refused: minimax binds no rot-lut family pack") != std::string::npos &&
+              refusal(pack).find("STRIX_HYBRID_ROT_LUT_PACK") != std::string::npos,
+          "unbound levers: a rot-lut family pack is refused and the overlay switch is named");
+    bool threw = false;
+    try {
+        (void)md::effective_config(md::Cli{}, lookup(pack));
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw, "unbound levers: the effective config refuses as the launch does");
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: " << argv[0] << " minimax_production_receipt.txt\n";
@@ -1416,6 +1521,7 @@ int main(int argc, char** argv) {
         test_session_inspection();
         test_session_defaults();
         test_session_startup();
+        test_implicit_profile();
         test_apply();
         test_entry_points_host_defaults();
         test_split_frame();
@@ -1426,6 +1532,7 @@ int main(int argc, char** argv) {
         test_declines();
         test_router_wmma();
         test_turbo_product_profile();
+        test_unbound_levers();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;

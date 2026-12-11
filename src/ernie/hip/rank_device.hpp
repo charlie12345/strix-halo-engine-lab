@@ -228,7 +228,8 @@ class HipRank {
 public:
     explicit HipRank(const pair::Settings& settings, Probe probe = {}, unsigned slots = 1U, bool local = false)
         : rank_(settings.rank), w_(settings.model, CheckpointReadPolicy{.drafter = rank_ == 1U || local}, settings.expert_pack,
-                                   settings.decoded_tile, settings.expert_grouping, settings.prompt_e4m3_f16),
+                                   settings.decoded_tile, settings.expert_grouping, settings.prompt_e4m3_f16,
+                                   settings.index_bf16),
           first_(rank_ == 0U ? 0U : kCut), last_(rank_ == 0U && !local ? kCut : kLayers),
           separate_ffn_(settings.prompt_e4m3_f16 || (settings.expert_grouping && settings.decoded_tile)),
           forward_(w_, first_, last_, settings.context, slots, kMaxRows, nullptr, nullptr, settings.prefill_iu4), probe_(std::move(probe)), host_rows_(std::size_t{kMaxRows} * kFlat) {

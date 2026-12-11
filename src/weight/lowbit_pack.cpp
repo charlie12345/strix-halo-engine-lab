@@ -649,19 +649,55 @@ Status LowbitPack::map_tensor(std::string_view tensor, MappedBytes& out) const {
     return verify_tensor(it->second, out);
 }
 
-Status LowbitPack::verify_identity() const {
+namespace {
+// digest_slice of the first `bytes` bytes of `file`, releasing the cache behind the scan one window at a time.
+Status digest_releasing(const Source& file, std::uint64_t bytes, Digest256& out) {
+    constexpr std::uint64_t kWindow = 64ULL << 20U;
+    core::Sha256 hash;
+    std::vector<Byte> buffer(std::size_t{1} << 20U);
+    std::uint64_t released = 0;
+    for (std::uint64_t at = 0; at < bytes;) {
+        const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), bytes - at));
+        if (const auto status = file.read({at, n}, {buffer.data(), n}); !status) return status;
+        hash.update(buffer.data(), n);
+        at += n;
+        if (at - released >= kWindow) {
+            (void)file.release({released, at - released});
+            released = at;
+        }
+    }
+    (void)file.release({released, bytes - released});
+    out = {hash.finish()};
+    return kOk;
+}
+}  // namespace
+
+Status LowbitPack::verify_identity(bool release_cache) const {
     if (!file_) return fail(Error::stale_source, "calibrated pack was not opened");
     Digest256 current;
     if (version_ == PackVersion::checked) {
-        if (const auto status = digest_slice({file_, {0, file_->size() - kDigestBytes}}, current); !status) return status;
+        const std::uint64_t bytes = file_->size() - kDigestBytes;
+        if (const auto status = release_cache ? digest_releasing(*file_, bytes, current) :
+                digest_slice({file_, {0, bytes}}, current); !status)
+            return status;
         if (current != identity_) return fail(Error::stale_source, "whole-file pack digest mismatch");
         return kOk;
     }
     if (const auto status = pack_identity(*file_, header_bytes_, entries_, current); !status)
         return fail(status.code, "calibrated pack changed during upload: " + status.detail);
     if (!(current == identity_)) return fail(Error::stale_source, "calibrated pack digest changed during upload");
+    if (release_cache) (void)release_file();
     return kOk;
 }
+
+std::uint64_t LowbitPack::release_tensor(std::string_view tensor) const noexcept {
+    const auto it = entry_index_.find(tensor);
+    if (!file_ || it == entry_index_.end()) return 0;
+    const auto& e = entries_[it->second];
+    return file_->release({e.offset, e.bytes});
+}
+
+std::uint64_t LowbitPack::release_file() const noexcept { return file_ ? file_->release({0U, file_->size()}) : 0U; }
 
 Status LowbitPack::verify_payloads() const {
     if (!file_) return fail(Error::stale_source, "calibrated pack was not opened");

@@ -11,6 +11,7 @@
 // explicit per-item value still wins in both modes. apply() exports each unset item's resolved value into the process
 // environment, so the readers in the engine, the exchange modules and the dist layer see exactly what
 // --print-effective-config prints.
+#include "strix/weight/hybrid_rot_lut_overlay.hpp"
 #include "strix/pair/regime.hpp"
 #include <cstdint>
 #include <cstddef>
@@ -165,6 +166,16 @@ void check_peer(const profile::Resolution& mine, const std::function<void(const 
 // emitting witness(); startup and effective_config() do not emit a witness.
 profile::ExecutionReceipt host_receipt(const Lookup& env);
 
+// Hybrid sidecar overlay (STRIX_HYBRID_ROT_LUT_PACK, strix/weight/hybrid_rot_lut_overlay.hpp): opt-in, off when unset.
+// The shared resolver with this family's tier (STRIX_MM_PRODUCT_PROFILE) and baseline switch, for one rank and for the
+// pair alike. apply() exports the tier the engine gates the pack with and records a tier decline.
+strix::weight::hybrid_rot_lut::Resolution hybrid_rot_lut(const Lookup& env);
+
+// The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): a set
+// STRIX_PAGED_KV_MODE or STRIX_ROT_LUT_PACK is refused by name (std::invalid_argument), a set STRIX_BLOCK_DRAFT_BURST
+// or STRIX_PAGED_TRIGRAM_LOOKUP is one strix-decline/v1 line each. Empty when none is set. apply() records them.
+std::string unbound_levers_text(const Lookup& env);
+
 // Process environment, once per process: exports every unset item's resolved value (no overwrite) and prints one line
 // when the baseline switch is on.
 void apply();
@@ -236,5 +247,12 @@ void apply_host_defaults(const std::string& app);
 // and return true (the app exits 0); otherwise apply() and return false. Serve policy is validated
 // on both paths before any transport/device/model work; rank invocations do not validate serve policy.
 bool print_or_apply(const std::string& app, int argc, char** argv);
+// The tier strix-minimax-rank and strix-minimax-serve resolve with no product profile word:
+// models/minimax-m3.1-flash.toml presets.default.
+inline constexpr const char* kImplicitProductProfile = "fast";
+// App entry, before print_or_apply(): exports kImplicitProductProfile as the product profile when the invocation
+// names none (no '--profile' token, no inherited STRIX_MM_PRODUCT_PROFILE) and asks for no exact reference
+// (--baseline, STRIX_MM_BASELINE, STRIX_BASELINE, STRIX_MM_PREFILL_IDENTITY=fp32). Returns whether it exported.
+bool apply_implicit_profile(const std::string& app, int argc, char** argv);
 
 }  // namespace strix::minimax::defaults

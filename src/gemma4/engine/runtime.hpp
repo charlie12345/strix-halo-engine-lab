@@ -7,6 +7,8 @@
 #include "gemma4/eagle/session.hpp"
 #include "gemma4/prefill/low_bit.hpp"
 #include "gemma4/eagle/mtp/session.hpp"
+#include "strix/weight/rot_lut_family.hpp"
+#include <memory>
 
 namespace strix::gemma4::engine {
 
@@ -55,6 +57,8 @@ strix::profile::PromotionScope run_promotion_scope(const Options& o, std::string
 // Server: the per-request decode attention resolver (empty unless TURBO on the device backend with the lever not set
 // explicitly). `regime_of` is the device regime; host tests inject their own.
 DecodeAttentionBands server_decode_bands(const Options& o, DecodeRegimeProvider regime_of = {});
+// The MTP assistant's matrices: Q8_0 unless STRIX_G4_MTP_Q8 is 0 or off (the checkpoint's BF16 matrices).
+[[nodiscard]] bool mtp_q8_from_environment();
 std::string read_text(const std::filesystem::path& path);
 class Runtime {
 public:
@@ -94,7 +98,8 @@ enum class NativeInputContinuation { off, exact_g4_v1 };
 // largest context and every stream binds its own form (empty: the process form, STRIX_G4_DECODE_ATTN).
 std::unique_ptr<Backend> make_device_backend(const ModelManifest& model, RopeTables tables, bool inspect = false,
     NativeInputContinuation continuation = NativeInputContinuation::off, DecodeAttentionBands bands = {},
-    prefill::LowBit low_bit = prefill::LowBit::off, bool packed_ple = false);
+    prefill::LowBit low_bit = prefill::LowBit::off, bool packed_ple = false,
+    std::shared_ptr<const weight::rot_lut::family::Binding> rot_lut = {});
 DraftFactory device_drafts(const dflash::Weights& weights, dflash::RopeView rope, LinearView embedding,
     Backend* backend = nullptr, bool prepare = true, LinearView head = {});
 #endif

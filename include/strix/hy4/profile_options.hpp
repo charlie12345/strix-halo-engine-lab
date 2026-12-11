@@ -18,6 +18,28 @@ struct ProfileOverrides {
     std::optional<bool> head_q8;
 };
 
+// The tier of a launch that names none: the model preset (models/hy4-flash.toml presets.default), as `strix run`
+// resolves it. The native rank and the serve family append it at their argument boundary, so the profile resolver,
+// the KV tier word and the effective configuration read one spelling; the shared resolver's own default is unchanged.
+inline constexpr std::string_view kImplicitProfile = "fast";
+
+// Appends '--profile fast' to a command line with no tier word. An explicit '--profile NAME' / '--profile=NAME' is
+// kept as written. --baseline selects exact unless a tier is explicit; reference captures keep their BASE tier.
+inline void apply_model_preset(std::vector<std::string>& args) {
+    bool baseline = false, reference = false, explicit_profile = false;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string_view word = args[i];
+        if (word == "--baseline") baseline = true;
+        if (word == "--gate-ref" || word == "--teacher") reference = true;
+        if (word == "--profile" && i + 1 < args.size() && ::strix::profile::is_name(args[i + 1])) explicit_profile = true;
+        if (word.starts_with("--profile=") && ::strix::profile::is_name(word.substr(10U))) explicit_profile = true;
+    }
+    if (baseline) std::erase(args, std::string("--baseline"));
+    if (explicit_profile || reference) return;
+    args.emplace_back("--profile");
+    args.emplace_back(baseline ? std::string_view("exact") : kImplicitProfile);
+}
+
 // The shared profile parser records both spellings of each lever. Consume those same options at the
 // application boundary and validate their typed execution values once for rank and serve.
 inline ProfileOverrides take_profile_options(std::vector<std::string>& args, ::strix::profile::Inputs& inputs) {

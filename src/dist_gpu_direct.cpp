@@ -99,32 +99,33 @@ bool lazy_tx() {
     static const bool on = strix::envcfg::flag("STRIX_DIST_GPU_LAZY_TX", true);
     return on;
 }
-// STRIX_DIST_GPU_SCATTER_FENCE (unset or "seq_cst": the incumbent; "release": opt-in). The incumbent scatter fences
-// thread 0's wave of each block at system scope (seq_cst). "release" selects the form in which every wave of every
-// block completes its own slot stores with a release fence before the block is counted (dist_gpu_direct_copy.hip).
-// Not measured on a device: off until a pair receipt.
+// STRIX_DIST_GPU_SCATTER_FENCE (unset or "release": the default since the two-node device receipt; "seq_cst": the
+// earlier default). "release" is the form in which every wave of every block completes its own slot stores with a
+// release fence before the block is counted (dist_gpu_direct_copy.hip); the seq_cst scatter fences thread 0's wave of
+// each block at system scope.
 GpuDirectScatterFence scatter_fence() {
     static const GpuDirectScatterFence form = [] {
         const char* v = strix::envcfg::text("STRIX_DIST_GPU_SCATTER_FENCE");
         const std::string text = v ? v : "";
-        if (text.empty() || text == "seq_cst") return GpuDirectScatterFence::block_seq_cst;
-        if (text == "release") return GpuDirectScatterFence::wave_release;
-        throw std::invalid_argument("STRIX_DIST_GPU_SCATTER_FENCE: seq_cst (default) or release");
+        if (text.empty() || text == "release") return GpuDirectScatterFence::wave_release;
+        if (text == "seq_cst") return GpuDirectScatterFence::block_seq_cst;
+        throw std::invalid_argument("STRIX_DIST_GPU_SCATTER_FENCE: release (default) or seq_cst");
     }();
     return form;
 }
-// STRIX_DIST_GPU_EVENT_WITNESS (default 1, the incumbent): confirm the scatter's `produced` record with its HIP event
-// before SUBMIT. =0 skips the event query, and is admitted only with STRIX_DIST_GPU_SCATTER_FENCE=release: in the
-// incumbent scatter only one wave per block is fenced, so `produced` alone does not order every slot store, and the
-// end of the kernel behind the event is what does. What =0 leaves unproven even with the release form: the TX arena is
-// ordinary device memory, the generated code of either fence form holds no cache write-back instruction, and whether
-// the controller's DMA sees a slot at the `produced` store has not been measured (a slot read too early fails the
-// peer's header checksum by name, never silently). It stays on until a loaded device soak says otherwise.
+// STRIX_DIST_GPU_EVENT_WITNESS: confirm the scatter's `produced` record with its HIP event before SUBMIT. Unset, it
+// follows the scatter form: 0 with the release form (the default pair), 1 with STRIX_DIST_GPU_SCATTER_FENCE=seq_cst.
+// =0 skips the event query and is admitted only with the release form: in the seq_cst scatter only one wave per block
+// is fenced, so `produced` alone does not order every slot store, and the end of the kernel behind the event is what
+// does (an explicit =0 with seq_cst is refused). =1 restores the event query with either form. The TX arena is
+// ordinary device memory and the generated code of either fence form holds no cache write-back instruction; a slot
+// read too early fails the peer's header checksum by name, never silently.
 bool event_witness() {
     static const bool on = [] {
-        const bool wanted = strix::envcfg::flag("STRIX_DIST_GPU_EVENT_WITNESS", true);
-        if (!wanted && scatter_fence() != GpuDirectScatterFence::wave_release)
-            throw std::invalid_argument("STRIX_DIST_GPU_EVENT_WITNESS=0 needs STRIX_DIST_GPU_SCATTER_FENCE=release (the incumbent scatter "
+        const bool release = scatter_fence() == GpuDirectScatterFence::wave_release;
+        const bool wanted = strix::envcfg::flag("STRIX_DIST_GPU_EVENT_WITNESS", !release);
+        if (!wanted && !release)
+            throw std::invalid_argument("STRIX_DIST_GPU_EVENT_WITNESS=0 needs STRIX_DIST_GPU_SCATTER_FENCE=release (the seq_cst scatter "
                                         "fences one wave per block: only its event orders every slot store)");
         return wanted;
     }();
@@ -896,7 +897,7 @@ private:
         // TX: the producer copy is complete as seen by the CPU before the controller may read the slot.
         const auto t0 = std::chrono::steady_clock::now();
         // Poll the scatter's host-mapped record (no HIP call), then confirm with the producer event. The record is
-        // stored by the scatter's last block after the header; in the incumbent scatter it does not order the slot
+        // stored by the scatter's last block after the header; in the seq_cst scatter it does not order the slot
         // stores of every wave, the event (the end of the kernel) does. STRIX_DIST_GPU_EVENT_WITNESS=0 drops the event
         // query (a HIP runtime call, its lock shared with the caller's launches) and is admitted only with the scatter
         // form whose every wave releases its stores before the record: see event_witness().

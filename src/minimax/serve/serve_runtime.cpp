@@ -52,10 +52,16 @@ using Borrowed = strix::xport::BorrowedTransport<
 // prefill taps when the lane holds a context, then resumed to completion); decode the runner's step with the drafter
 // context appends; draft the runner's DSpark block (both ranks); sampling the runner's pair slice exchange. Task ids and
 // generations count the calls, the same on both ranks.
+// Drafter contexts for prompts beyond one engine chunk (default on; STRIX_MM_SERVE_DSPARK_LONG=0 or baseline mode keeps
+// the one-chunk limit). The runner's prefill tap sink receives every chunk's taps in order (Engine::prefill_resume calls
+// it per chunk, as strix-minimax-rank's session does), so the drafter context covers the whole prompt; a prompt with a
+// context runs chunk-serial (the grouped unit carries no taps), the same bits.
 struct CohortNative {
     explicit CohortNative(Runner& runner, bool by_slot) : run(runner), slot_draft(by_slot) {}
     Runner& run;
     bool slot_draft;
+    const bool append_sync = ms::serve_append_sync(strix::envcfg::text("STRIX_MM_SERVE_APPEND_SYNC"),
+                                                   ms::serve_baseline(strix::envcfg::text));
     std::uint64_t task = 0;
     std::uint32_t slots() const { return run.eng.slots(); }
     bool drafter() const { return run.dd != nullptr; }
@@ -114,7 +120,11 @@ struct CohortNative {
     }
     std::vector<std::uint32_t> step(std::span<const mm::Row> rows, std::uint64_t append) {
         auto next = run.step(rows, append);
-        if (append != 0U) Runner::synchronize();  // as the private lead's step plan: appends complete before the next call
+        // The appended taps are device-to-device copies and drafter kernels on the engine's own (null) stream, and the
+        // step has already read its picks back: the next engine or drafter call is queued behind them, so stream order
+        // alone completes the append first. STRIX_MM_SERVE_APPEND_SYNC=1 (or baseline mode) restores the full
+        // device synchronize after every appending step (the private lead's step plan keeps it).
+        if (append != 0U && append_sync) Runner::synchronize();
         return next;
     }
     void draft(std::uint32_t slot, std::uint32_t anchor, std::uint64_t pos, std::vector<std::uint32_t>& tokens,
@@ -283,11 +293,13 @@ public:
             xo.from_env();
             exchanger = std::make_unique<strix::minimax::xfer::Exchanger>(std::make_unique<Borrowed>(*transport), xo);
         }
-        // The served path can opt in before model loading. Pair hello checks
+        // The prefill exchange module is decided before model loading. Pair hello checks
         // the same route, chunk size and CRC settings before either rank serves work.
-        // STRIX_MM_SERVE_PFX=1 (outside baseline mode) keeps the earlier load-and-enable default;
+        // Unset: loaded and enabled on USB4 outside baseline mode, as strix-minimax-rank does; STRIX_MM_SERVE_PFX=0
+        // keeps the communicator prefill exchange and =1 enables the module on any transport.
         // STRIX_MM_PFX=on|load|off applies as on the rank CLI.
-        const bool serve_pfx = strix::envcfg::flag("STRIX_MM_SERVE_PFX", false, strix::EnvFlagMatch::exact) &&
+        const bool serve_pfx = strix::envcfg::flag("STRIX_MM_SERVE_PFX", std::string_view(transport_spec).starts_with("usb4"),
+                                                   strix::EnvFlagMatch::exact) &&
                                !md::baseline(lookup) && !strix::envcfg::flag("STRIX_BASELINE", false, strix::EnvFlagMatch::exact);
         prefill_exchange = pfx::open(*transport, opt.rank, opt.max_rows, serve_pfx, serve_pfx);
         comm_owner = std::make_unique<strix::dist::Communicator>(group, std::make_unique<Borrowed>(*transport),
@@ -538,6 +550,8 @@ public:
             shared.policy.lookup = lookup_env == nullptr ? draft_data::lookup : std::strcmp(lookup_env, "0") != 0;
             shared.policy.dspark_prior = dspark_prior;
             shared.policy.inflight = dspark_inflight;
+            shared.policy.context_rows = ms::serve_long_prompt_contexts(
+                strix::envcfg::text("STRIX_MM_SERVE_DSPARK_LONG"), ms::serve_baseline(lookup)) ? eng.capacity() : 0U;
             shared.policy.draft_slots = static_cast<std::uint32_t>(std::clamp(env_num("STRIX_MM_SERVE_DRAFT_SLOTS", 8), 1.0, 8.0));
         }
         auto& session_service = sessions;
@@ -601,7 +615,10 @@ public:
             drafter_policy.prior = dspark_prior;
             drafter_policy.assets = drafter != nullptr;
             drafter_policy.inflight = cohort_options.drafter_inflight;
-            drafter_policy.max_rows = opt.max_rows;
+            drafter_policy.live_gate = lane_spec == sv::PairLaneSpec::speculate;
+            drafter_policy.chunk_rows = opt.max_rows;
+            drafter_policy.max_rows = ms::serve_long_prompt_contexts(
+                strix::envcfg::text("STRIX_MM_SERVE_DSPARK_LONG"), ms::serve_baseline(lookup)) ? eng.capacity() : opt.max_rows;
             drafter_policy.prompt_text = [tok](const std::vector<std::uint32_t>& ids) { return tok->decode(ids, true); };
             auto hooks = cohort::session_hooks(eng.capacity(), cohort_options.sampling, shared.sampler_options,
                                                std::move(drafter_policy), [this] {

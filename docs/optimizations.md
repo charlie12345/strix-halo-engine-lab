@@ -117,22 +117,26 @@ turns the bundle off. Server timing and same-identity native checks are pending.
 `STRIX_MM_USB4_CAPS` accepts `streams,joint,ready,deferred-crc,chunks,crc-overlap,gpu-lean`
 as comma-separated explicit capabilities on negotiated USB4 transports. Rank and
 serve report the same effective mask and supply it to both the opener and the
-communicator. Unset or empty leaves the mask at zero. Joint calibration also
+communicator. Unset selects every capability on a negotiated USB4 transport;
+`none`, an empty value or the baseline leave the mask at zero. Joint calibration also
 requires `STRIX_DIST_USB4_CALIBRATE=joint` and eligible links. Native timing and
 qualification are pending for the new serving cells.
 [Resolver](../src/minimax/engine/mm_defaults.cpp) · [Parity cases](../tests/serve_cli_parity_tests.cpp).
 <a id="usb4-host-transport-opt-ins"></a>
-### USB4 pair transport opt-ins (single CRC, pipelined chunks, weighted parts)
-Explicit switches on the shared pair transport, all off by default until a two-node receipt
-qualifies them: `STRIX_DIST_SINGLE_CRC=1` and `STRIX_DIST_HOST_PIPELINED=1` (one CRC pass and
-unacknowledged-at-return chunks in the chunked host pipeline, sealed per collective),
+### USB4 pair transport defaults (single CRC, pipelined chunks, weighted parts)
+Switches on the shared pair transport. On by default since their two-node USB4 device receipt
+(clean link integrity, identical tokens, a faster handoff): `STRIX_DIST_SINGLE_CRC=1` and
+`STRIX_DIST_HOST_PIPELINED=1` (one CRC pass and unacknowledged-at-return chunks in the chunked
+host pipeline, sealed per collective), `STRIX_DIST_HOST_CHUNK_BYTES=4194304`,
 `STRIX_DIST_USB4_SMALL_RESEND=0` and `STRIX_DIST_USB4_EAGER_OWN=1` (small messages without a
 copy, links owned by the eager loop), `STRIX_DIST_USB4_FAST_CABLE_FIRST=1`,
-`STRIX_DIST_USB4_CALIBRATE=joint`, `STRIX_DIST_USB4_CABLE_CEILING=N` (per mille),
-`STRIX_DIST_ROUTE=auto_loaded` with `STRIX_DIST_ROUTE_LOAD`, `STRIX_DIST_GPU_WEIGHTED=1`,
-`STRIX_DIST_GPU_SCATTER_FENCE=release` and, only with it, `STRIX_DIST_GPU_EVENT_WITNESS=0`.
+`STRIX_DIST_GPU_WEIGHTED=1`, `STRIX_DIST_GPU_SCATTER_FENCE=release` and, only with it,
+`STRIX_DIST_GPU_EVENT_WITNESS=0`. Each one has its off switch (`=0`, `SMALL_RESEND=1`,
+`HOST_CHUNK_BYTES=1048576`, `SCATTER_FENCE=seq_cst`). Still explicit opt-ins:
+`STRIX_DIST_USB4_CALIBRATE=joint`, `STRIX_DIST_USB4_CABLE_CEILING=N` (per mille) and
+`STRIX_DIST_ROUTE=auto_loaded` with `STRIX_DIST_ROUTE_LOAD`.
 Both ranks set the same values. Delivered bytes are unchanged; a frame lost in any pipelined
-chunk is repaired (host fixtures). Native timing and qualification are pending.
+chunk is repaired (host fixtures).
 [Switch table](engine/transport/communicator.md#host-transport-integrity-single-crc-and-pipelined-chunks) · [Fixtures](../tests/dist_exchange_contract_tests.cpp).
 
 <a id="pair-exchange-adapter"></a>
@@ -1819,13 +1823,20 @@ Three EXACT levers, each bitwise its incumbent path:
 
 `STRIX_HC_LOADS_AHEAD=1` selects the HIP norm and lane-chain output loads-ahead schedule for admitted widths; it
 defaults to 0.
-`STRIX_HC_C1_INJECT_NORM=1` (default 0, exact schedule; pending its device identity receipt) lets the one-row eager
+`STRIX_HC_C1_INJECT_NORM` (default 1, exact schedule, same tokens on the device identity receipt; `=0` restores the
+separate steps) lets the one-row eager
 loops hand an HC inject step and the HC mix that reads its streams to the backend as one pair
 (`include/strix/step_fold.hpp`). HIP runs the existing inject + normalization kernel of the window fold at one row (its
 width a trait of the shared HC geometry list, so Qwen4 and Flash-Next both bind),
 then the incumbent split-K projection and output with the normalization already stored: one launch fewer per
 admitted site (80 per Qwen4 token), same expressions and order. Captured, persistent (`STRIX_HC_PERSISTENT=1`),
 deferred-norm, distinct-stream-storage and telemetry-observed dispatch keep the separate launches.
+`STRIX_QPF2K_MOE_FUSED_INJECT` (PF-2; default 1, exact schedule, identical tokens on the device receipt; `=0`
+restores the standalone routed merge) arms the grouped full-T K-quant prompt MoE step so its top-k routed merge is
+formed by the consumer: the folded HC inject prologue (merge + shared add + HC inject + inverse RMS in one launch)
+or, where no such fold runs, the combine (merge + shared add), so the routed rows are never written and read back
+(`include/strix/moe_routed_merge.hpp`). An observed or multi-reader routed step, a multi-pass step, the exact
+chain and unadmitted geometries keep the earlier step and record a `strix-decline/v1` line.
 `STRIX_MOE_WAVE_AHEAD` (default on; exact) selects the shared loads-ahead trait for admitted Q4_K and Q5_1 wave rows
 in decode and grouped verification and for the Q5_1 slot-parallel raw dots of the A8 gate/up route (whole 256-feature
 chunks): a wave issues the packed codes, scales and activations of several chunks before the first FMA, then applies
@@ -3604,18 +3615,23 @@ and as `capabilities.prefix_cache` in `/api/status`.
 
 **Engine:** `minimax`. **Control:** `STRIX_MM_SERVE_DSPARK`; `--dspark-mode`. **Default:** auto.
 
-The frozen default prior `structural-v1` promotes eligible C1 JSON/code markers and prompts
+The frozen prior `structural-v1` promotes eligible C1 JSON/code markers and prompts
 of at least 6551 tokens into the legacy automatic controller. Other prose stays plain without
-neural probes. `STRIX_MM_DSPARK_PRIOR=unqualified-v1` or `--dspark-prior unqualified-v1`
+neural probes. The server's default prior is `probe-v1`: the same structural cells, and prose also
+gets a context on a route whose rounds are chosen from observed acceptance (the shared lane
+speculation regime, the default where the pair can draft); elsewhere it equals `structural-v1`.
+Prompts above one prefill chunk keep a context (the prefill streams each chunk's taps;
+`STRIX_MM_SERVE_DSPARK_LONG=0` restores the one-chunk limit). `STRIX_MM_DSPARK_PRIOR=structural-v1`
+restores the frozen prior. `STRIX_MM_DSPARK_PRIOR=unqualified-v1` or `--dspark-prior unqualified-v1`
 restores conservative plain admission. Thresholds and route reasons are documented in the
 qualification contract. Serve node qualification under the pre-registered not-slower rule
 (same load, mode switched per request): JSON -34.6 %, code -17.5 % wall time, Spanish prose and
 English story plain and not slower, identical generated tokens in every class; long prompts on
-serve stay plain (above max_rows).
+serve used the earlier one-chunk limit in that measurement; the new defaults have no native timing claim.
 
-- **Preconditions:** Local compatible assets, C1, no queued competitor or competing prefill, room for the block. Grouped trailing taps remain unqualified; grouped serve prompts stay plain. No request-local net-saving exit exists yet; promoted requests retain legacy control.
+- **Preconditions:** Local compatible assets, room for the block, context capacity and the admitted lane schedule. Context-bearing prompts stream taps chunk-serial; grouped trailing taps remain unqualified. The legacy cohort schedule keeps its one-context auto limit; the shared regime prices rounds within its live-width limit.
 - **Compatibility:** `1|on` selects the legacy serve controller; rank `auto:legacy`, `auto:nogate` and `fixed:K` remain explicit. Serve still uses full Markov; candidate resolver items apply to rank neural policies.
-- **Off switch:** `STRIX_MM_SERVE_DSPARK=0`, `--dspark-mode off`, `/admin/sched` `dspark:false` or `dspark_mode:"off"`. Baseline supplies 0 unless overridden. `STRIX_MM_SERVE_DSPARK_INFLIGHT=0` prevents legacy context admission; the cap otherwise defaults to 1.
+- **Off switch:** `STRIX_MM_SERVE_DSPARK=0`, `--dspark-mode off`, `/admin/sched` `dspark:false` or `dspark_mode:"off"`. Baseline supplies 0 unless overridden. `STRIX_MM_SERVE_DSPARK_INFLIGHT=0` prevents legacy context admission; the cap otherwise defaults to 8 (`=1` restores one context; on the legacy cohort schedule auto still keeps one).
 - **Qualification:** [Contracts and paired protocol](engine/serving/dspark-auto-qualification.md). A paired 95% interval wholly slower rejects a selected regime; a straddling interval is not proof of equivalence. No minimum percentage gain veto.
 - **Implementation:** [Resolver](../src/minimax/engine/mm_defaults.cpp), [host admission](../src/minimax/dspark/minimax_auto.hpp), [CPU tests](../tests/minimax_auto_tests.cpp).
 
@@ -4050,17 +4066,17 @@ Mode 10 runs the chunk loop inside each block: the block list and the per-chunk 
 
 <a id="mm-usb4-caps"></a>
 
-### USB4 transport capabilities (opt-in)
+### USB4 transport capabilities
 
-**Engine:** `minimax`. **Control:** `STRIX_MM_USB4_CAPS`. **Default:** off (unset).
+**Engine:** `minimax`. **Control:** `STRIX_MM_USB4_CAPS`. **Default:** all capabilities on a negotiated USB4 transport.
 
 Comma list of `streams`, `joint`, `ready`, `deferred-crc`, `chunks`, `crc-overlap`, `gpu-lean` (stream table, joint calibration, staged readiness, deferred CRC, host chunk default, host CRC overlap default, GPU queue lean). The selection travels in the CRC-covered pairing hello/plan version field, with no extra frame or byte.
 
 - **Preconditions:** USB4 transport; both ranks set the same list. Applies to `strix-minimax-rank` and the serve path.
-- **Automatic selection:** None; unset or empty keeps the previous pairing.
-- **Fallback notice:** None; a rank mismatch, an unknown or empty name, or a non-USB4 transport is refused.
-- **Exactness evidence:** Not qualified as a default; off by default.
-- **Off switch:** Leave `STRIX_MM_USB4_CAPS` unset or empty.
+- **Automatic selection:** Unset selects every capability on `usb4-auto` / `usb4gpu` and none on other transports.
+- **Fallback notice:** None; a rank mismatch, an unknown name, or an explicit list on a non-USB4 transport is refused.
+- **Exactness evidence:** Transport organization only, no arithmetic; host parity of the rank and serve masks. Pair identity and timing of the full mask are pending.
+- **Off switch:** `STRIX_MM_USB4_CAPS=none` (or empty); `STRIX_MM_BASELINE=1`.
 - **Measured gain:** Not stated here.
 - **Implementation / evidence:** [MiniMax README](models/minimax-m3.1/README.md#minimax-pair)
 
@@ -5338,7 +5354,7 @@ inherit it).
 
 | Engine | Device | Status |
 |---|---|---|
-| glm-5.3-flash, pair (`strix-glm5-rank`, `strix-glm5-serve`) | two Radeon 8060S (gfx1151), USB4 2x2x40 host transport | FAST/TURBO: ON for prompts of 1,024..8,192 tokens; TURBO also at the measured 31,258-token prompt |
+| glm-5.3-flash, pair (`strix-glm5-rank`, `strix-glm5-serve`) | two Radeon 8060S (gfx1151), USB4 2x2x40 host transport | FAST/TURBO: ON for prompts of 1,024..8,192 tokens; TURBO also at the measured 31,258-token prompt; 8,193..131,072 tokens is a provisional band (`--allow-pending` only, unqualified) |
 | glm-5.3-flash, one GPU or other topologies | any | exact cores (no receipt for that execution) |
 | glm-5.3-flash, CUDA producer | sm_120 | not applicable (own profile table) |
 | deepseek-v4.1-flash, minimax-m3.1-flash, qwen3.8-flash-next, qwen3.8-27b, hy4-flash, inkling2-mini, nemotron-3.5-bolt-e4b, ernie-5.5-flash-preview | any | not applicable (GLM prefill cores; their FAST rows are their own) |
@@ -5364,6 +5380,18 @@ inherit it).
 - **Fallback notice:** prompts of fewer than 1,024 tokens, above 8,192 tokens (32K is TURBO only, and only on the rank CLI: the server prefills in chunks of at most 8,192 rows), other devices, links,
   chunks or compositions, and two-rank native modes without configuration agreement keep the exact cores. Two-rank
   execution still requires configuration agreement for an explicit arithmetic switch.
+- **Provisional long band:** prompts of 8,193..131,072 tokens on the same pair execution (8,192-row chunk, one lane)
+  are declared in `include/strix/glm_pair_profile_table.hpp` (`kLongPrefill*`) and are not qualified: no gate v2
+  replay windows and no band timing exist above 8,192 tokens (the TURBO receipt is one timed prompt of 31,258 tokens
+  in a 36,864-position slot, and its literal key decides that execution only). `--allow-pending` under
+  `--profile fast` (or `--profile turbo`, which nests the FAST cell) runs
+  the bundle there per prompt as the shared benchmark arm, on the CLI and for a fresh served prompt; the receipt says
+  `provisional long band: unqualified benchmark opt-in` and the profile line lists `pf_wmma` as unqualified. Plain
+  `--profile fast` and `--profile turbo` keep the exact cores in that band, `--profile exact`, `--baseline` and
+  `STRIX_GLM_PF_WMMA=0` always do. The slot capacity is not a coordinate of the band: the FAST band
+  rows never read it, and the promotion key of the long band spells it `context=request`, so the row sealed as
+  `glm-pair-pf-wmma-long-fast` decides every `--capacity` that holds the prompt. Seal it from the key a plain
+  `--profile fast` capture reports; TURBO then nests the sealed FAST row.
 - **Exactness evidence (1,024..2,048 band):** gate v2 with MoE route replay, pair, 8 windows (six of 2,048 and two of 1,024 tokens: prose, JSON, two 32K-document slices), 2,040 held-out rows: pooled KL 0.00001 (one-ulp null 0.00001), top-1 0.9995, dNLL -0.00038 (se 0.00016), free route-flip ratio 1.07; every window passes; TURBO limits pass too.
 - **Exactness evidence:** FAST identity (new FP32 summation order). FAST gate v2 with MoE route replay, pair, 5 windows
   of 8,192 tokens (prose, JSON, two 32K-document slices), 1,275 held-out rows: pooled KL 0.00018 (one-ulp null
@@ -8106,7 +8134,7 @@ automatic selection.
 | `STRIX_DS41_CUDA_ATTN_FP16_RESIDUAL` | `ds41-attn-f16-query-residual-v1` (FAST) | CUDA DeepSeek FAST FP16 attention |
 | `STRIX_DS41_HIP_ATTN_FP16_RESIDUAL` | `ds41-attn-f16-query-residual-v1` (FAST) | HIP DeepSeek FAST banded FP16 WMMA attention |
 | `STRIX_DS41_CUDA_INDEX_BF16`, `STRIX_DS41_HIP_INDEX_BF16` | `ds41-index-bf16-tensor-v1` (FAST) | Eligible DeepSeek FAST prefill index rows with no candidate mask |
-| `STRIX_ERNIE_HIP_INDEX_BF16` | `ernie-index-bf16-tensor-v1` (FAST) | ERNIE FAST HIP prefill with its normal head-admission mask |
+| `STRIX_ERNIE_HIP_INDEX_BF16` | `ernie-index-bf16-tensor-v1` (FAST) | ERNIE FAST HIP prefill with its normal head-admission mask. Governed by the ERNIE profile row `index_bf16` (`--index-bf16`): a provisional FAST / TURBO cell, `0` until its timing receipt is registered and always `0` under EXACT |
 | `STRIX_CUDA_ENGRAM_BF16` | `engram-bf16-tensor-v1` (FAST) | CUDA DeepSeek FAST prefill with at least 16 Engram rows |
 | `STRIX_CUDA_ENGRAM_PDL` | Ordered Engram lane-dot chain | CUDA PDL-capable image and the ordered projection route |
 | `STRIX_CUDA_MOE_NATIVE_MXFP8` | `grouped-mxfp8-w8a8-f32-v1` (FAST) | Native CUDA image, FAST grouped MoE and at least 32 rows on an MXFP8 layer |

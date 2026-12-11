@@ -42,7 +42,7 @@ inline std::optional<model_description::ModelDescription> refuse_unless_describe
 }
 
 // The run's contract from the GGUF header: Flash Next unless the header names another described contract, which
-// is admitted only through STRIX_QWEN_DESCRIBED_MODELS (default empty: refused, as before). A non-default
+// is admitted by the HIP default list (qwen4-35b-a3b) or through STRIX_QWEN_DESCRIBED_MODELS. A non-default
 // contract, or any run with the switch set, prints one startup receipt line on stderr.
 inline strix::ModelContract resolve_described_model(const strix::gguf::FileInfo& info) {
     auto model = resolve_gguf_contract(info);

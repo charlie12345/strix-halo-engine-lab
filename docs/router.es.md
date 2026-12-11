@@ -61,8 +61,9 @@ mueve a otra réplica cuando la conexión fue rechazada, antes de enviar un solo
 cliente (502, o un stream que acaba sin su terminador) y nunca se reintenta, así que nada se genera dos veces.
 
 Capacidad de KV: las peticiones de generación reservan `tokens estimados x bytes de KV por token` en la réplica
-donde se colocan hasta que terminan, contra el `kv_bytes_free` que informa ese worker. La reserva es opcional: por
-defecto (`--kv-bytes-per-token 0`) la capacidad de KV no interviene en la colocación. `--kv-bytes-per-token N` fija
+donde se colocan hasta que terminan, contra el `kv_bytes_free` que informa ese worker. Por defecto (el preset `optimal`, abajo) se
+reserva el crédito publicado por los workers mientras todos los workers sanos lo publiquen;
+`--kv-bytes-per-token 0` (y `--preset incumbent`) deja la capacidad de KV fuera de la colocación. `--kv-bytes-per-token N` fija
 los bytes por token; `--kv-bytes-per-token worker` toma el valor que un worker publica en la capacidad de su estado
 (`kv_bytes_per_token`, el mayor entre las réplicas sanas) y no reserva nada mientras ninguno lo publique. Un worker
 publica `kv_bytes_per_token` y `kv_bytes_total` junto a `kv_bytes_free` cuando sirve desde un pool de KV
@@ -73,21 +74,44 @@ publican los tres campos (consulta `GET /api/status` en un worker). La estimaci�
 petición, así que con la reserva activa una petición mayor que el KV libre de todos los workers recibe un 503. Una sesión con nombre
 recibe un 503 reintentable mientras su réplica, sana, no tenga sitio.
 
-## Políticas opcionales
+## Políticas de colocación
 
-Las políticas siguientes están implementadas y cubiertas por pruebas de host. Aún no tienen cualificación en
-dispositivo, así que cada una está **desactivada por defecto** y tiene su propio interruptor; la colocación por
-defecto de arriba es la vigente. Activar una solo cambia dónde y cuándo se reenvía una petición, nunca lo que
-calcula un worker.
+Las políticas siguientes están cubiertas por pruebas de host y por un recibo de dispositivo de dos nodos. El preset
+por defecto (`optimal`) activa el trabajo por precio, la guarda de réplica libre y el tope de slots; cada una
+conserva su propio interruptor de apagado, y `--preset incumbent` recupera la colocación anterior completa. Una
+política solo cambia dónde y cuándo se reenvía una petición, nunca lo que calcula un worker.
 
-| Interruptor | Desactivado (por defecto) | Activado |
+| Interruptor | Desactivado (`--preset incumbent`) | Activado |
 |---|---|---|
 | `--work-aware` / `--work-aware=tokens` | cuenta peticiones | suma de las estimaciones de tokens pendientes por réplica (el significado anterior de `--work-aware`) |
 | `--work-aware=priced` | cuenta peticiones | milisegundos esperados a partir de dos libros y dos estimadores en vivo (abajo) |
 | `--idle-peer-guard` | una réplica ocupada conserva una petición con prefijo compartido | una réplica libre la toma, salvo que la ocupada siga siendo claramente más barata (abajo) |
 | `--slot-cap` | reenvía por encima del `slots_total` de un worker | nunca coloca más generaciones en un worker que su `slots_total`; el resto espera en la cola de admisión |
 
-`--no-work-aware`, `--no-idle-peer-guard` y `--no-slot-cap` declaran los valores por defecto de forma explícita.
+`--no-work-aware`, `--no-idle-peer-guard` y `--no-slot-cap` apagan una política del preset por defecto.
+
+### Un solo interruptor: `--preset optimal` (por defecto)
+
+`--preset optimal` activa a la vez las tres políticas de arriba: `--work-aware=priced --idle-peer-guard --slot-cap`.
+También usa el crédito de KV que publican los workers (`--kv-bytes-per-token worker`), pero solo mientras **todos**
+los workers sanos publiquen `kv_bytes_per_token` y `kv_bytes_free`. Si algún worker no publica ninguno de los dos,
+el router no reserva KV. Esto difiere de un `worker` explícito, que nunca elige un worker cuya KV libre se desconoce.
+`--preset incumbent` recupera la colocación anterior: cuenta peticiones, sin guarda, sin tope y sin reserva de KV.
+
+Un interruptor explícito de la misma política prevalece sobre el preset, en cualquier posición de la línea de
+órdenes. `--preset optimal --no-slot-cap` da el preset sin el tope.
+`--preset optimal --kv-bytes-per-token 0` da el preset sin reserva de KV, y
+`--kv-bytes-per-token worker` recupera el significado explícito más estricto. El preset es el valor por
+defecto desde que un recibo de dispositivo de dos nodos lo cualificó; `--preset incumbent` es su apagado.
+`GET /router/status` y `--print-effective-config` informan de `policy_preset` y `kv_reservation` (`off`, `config`,
+`worker` o `worker-if-every-worker-publishes`). Al arrancar, el router imprime la política resuelta en una línea
+`strix-router policy {...}`.
+
+```sh
+strix-router --listen 0.0.0.0:8090 --preset optimal \
+    --replica http://NODO_A:8080 --replica http://NODO_B:8080
+strix-router --replica http://NODO_A:8080 --replica http://NODO_B:8080 --preset optimal --print-effective-config
+```
 
 ### Guarda de réplica libre (`--idle-peer-guard`)
 
@@ -163,13 +187,54 @@ defecto) tokens menos. La ventaja de un prompt corto está acotada por la mitad 
 cuales sean las longitudes: a una petición solo pueden adelantarla las que llegan durante la primera mitad de su
 tiempo máximo, así que un prompt muy largo no queda sin servir tras un flujo continuo de prompts cortos.
 
+## Arranque desde `strix serve --pair` y `strix-serve --pair`
+
+Los dos lanzadores arrancan este binario con `--pair`, la descripción del modelo, `--listen` (a partir de
+`--host`/`--bind` y `--port`) y los dos endpoints `--replica`. Las demás opciones del router salen de la propia
+tabla de opciones del router (`include/strix/serve/router_options.hpp`), de modo que un arranque en pareja llega a
+los mismos interruptores que una invocación directa. Pasa las opciones del router antes de `--` (con `strix serve`)
+o después de `--` (con cualquiera de los dos lanzadores). Las opciones que fija el lanzador (`--listen`, `--replica`,
+`--pair`, `--description`, `--profile`, `--print-effective-config`) se rechazan ahí, igual que las opciones del
+motor. Da las opciones del motor a los workers. `--placement replica` elige la forma de réplica declarada de un
+modelo que no la tiene por defecto. Una opción del router sin `--pair` se rechaza por su nombre.
+
+```sh
+# arranque recomendado en dos nodos (un worker por nodo, arrancados con el mismo pack, tier y opciones)
+strix serve qwen4-35b-a3b --pair --replica http://NODO0:8080 --replica http://NODO1:8080 --port 9000 \
+    --preset optimal
+strix-serve --model qwen4-35b-a3b --pair --replica http://NODO0:8080 --replica http://NODO1:8080 --port 9000 \
+    -- --preset optimal
+# inspeccionar la orden y la política resuelta sin arrancar nada
+strix serve qwen4-35b-a3b --pair --replica http://NODO0:8080 --replica http://NODO1:8080 --preset optimal --dry-run
+strix serve qwen4-35b-a3b --pair --replica http://NODO0:8080 --replica http://NODO1:8080 --preset optimal \
+    --print-effective-config
+```
+
+## Paridad HTTP y CLI
+
+El router solo cambia dónde y cuándo se reenvía una petición. Un worker detrás de él calcula exactamente lo mismo
+que cuando se le llama directamente. Por eso las funciones de generación se configuran en cada worker, que las
+resuelve con el mismo resolver que la CLI de una sola petición de su familia.
+
+| Función | CLI (`strix run`, CLI del motor) | Worker HTTP (`strix serve`, `strix-serve`, servidor del modelo) | A través de `strix-router` |
+| --- | --- | --- | --- |
+| `--profile exact\|fast\|turbo` | resolver compartido `strix::profile` | el mismo resolver; `strix-serve` y `strix serve` reenvían el tier | tier de admisión del router con `--description`; los workers conservan el suyo |
+| Palancas que cambian bits (entorno y registro de palancas) | `strix::levers` / `envcfg` | el mismo lector en el proceso servidor; puerta de paridad `strix-serve-cli-parity-tests` | sin cambios (los bytes se reenvían) |
+| Precisión `--kv` | se reenvía al motor | se reenvía al motor | sin cambios; con `--preset optimal` el router reserva el crédito de KV publicado |
+| Drafters (MTP, DFlash, lookup) | activos por defecto donde el drafter está enlazado | el mismo valor por defecto en HTTP; filas por familia en la puerta | sin cambios |
+| `--pair-mode` | resolver de `strix run\|serve` | resolver de `strix-serve` (la misma función) | arranca los workers con él; el router lo rechaza |
+| Interruptores del intercambio en pareja (`STRIX_*_XPORT_FMT`, run-ahead) | resolver de valores por defecto del rango | el mismo resolver en el main del servidor | sin cambios |
+| `--loop` / `--loop-exit` | resolver compartido de loop | resolver compartido; se reenvía en cada traspaso nativo | rechazado (opción del worker) |
+| Caché de prefijos, sesiones, semilla y temperatura de muestreo | no aplica o por petición | por petición en el worker | sesiones y prefijos conservan su worker (afinidad) |
+| Políticas del router | no aplica | no aplica | `--preset optimal` o interruptores sueltos; `strix serve --pair` los reenvía |
+
 ## Comprobación
 
 - `GET /health`: 200 mientras haya al menos una réplica sana.
 - `GET /router/status`: por réplica, salud, capacidad, peticiones en curso, ambos libros y ambos estimadores, y cómo
   se colocaron las peticiones (`by_session`, `by_prefix`, `by_load`, `by_fanout` para los borrados de sesión); la
-  política activa (`work_policy`,
-  `idle_peer_guard`, `slot_cap`, `cohort_dilation`) y los contadores de la cola (`queued`, `queued_total`,
+  política activa (`policy_preset`, `work_policy`,
+  `idle_peer_guard`, `slot_cap`, `kv_reservation`, `cohort_dilation`) y los contadores de la cola (`queued`, `queued_total`,
   `queue_timeouts`, `queue_rejected`, `unplaced`, `unmeasured_generations`).
 - Cada respuesta reenviada lleva `X-Strix-Replica: <índice>`; la respuesta a un borrado de sesión lleva además
   `X-Strix-Fanout: <réplicas que respondieron>`.
@@ -179,13 +244,16 @@ tiempo máximo, así que un prompt muy largo no queda sin servir tras un flujo c
 `--poll-ms` (periodo de sondeo del estado, 250 por defecto), `--connect-timeout-ms` (2000), `--idle-timeout-s`
 (0 = sin límite), `--block-bytes` (1024), `--affinity-entries` (4096), `--max-connections` (256),
 `--status-target` (`/api/status`), `--description` (ninguna: sin comprobación de admisión), `--profile` (el
-`presets.default` del modelo), `--kv-bytes-per-token` (0 = sin reserva de KV; `worker` = el valor publicado por los workers) y los interruptores
-de política de la sección anterior.
+`presets.default` del modelo), `--kv-bytes-per-token` (0 = sin reserva de KV; `worker` = el valor publicado por los workers),
+`--preset` (`optimal`) y los interruptores de política de la sección anterior. Las opciones con valor aceptan
+también `--nombre=valor`. `--print-effective-config` imprime la política resuelta como `router` (con
+`--description`, junto a la admisión de réplicas) y no arranca nada.
 
 ## Vuelta atrás
 
 Para `strix-router` y apunta los clientes de nuevo al servidor de un nodo. En los nodos no se cambió nada. Para
-volver a la colocación por defecto, reinicia el router sin los interruptores opcionales.
+volver a la colocación anterior, reinicia el router con `--preset incumbent` (o con el interruptor `--no-*` de
+una política).
 
 ## Límites
 

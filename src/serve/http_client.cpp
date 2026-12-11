@@ -207,6 +207,17 @@ private:
 
 using AddrList = std::unique_ptr<addrinfo, decltype(&freeaddrinfo)>;
 
+void enable_keepalive(Socket fd) {
+    const int on = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&on), sizeof(on));
+#ifdef TCP_KEEPIDLE
+    const int idle = 30, interval = 10, count = 3;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, reinterpret_cast<const char*>(&idle), sizeof(idle));
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, reinterpret_cast<const char*>(&interval), sizeof(interval));
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, reinterpret_cast<const char*>(&count), sizeof(count));
+#endif
+}
+
 AddrList resolve_tcp(const std::string& host, std::uint16_t port) {
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -244,6 +255,7 @@ Socket connect_to(const HttpClientRequest& request, const HttpClientSink& sink, 
         }
         const int on = 1;
         (void)::setsockopt(guard.fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof(on));
+        enable_keepalive(guard.fd);
         connected = guard.fd;
         guard.fd = kNoSocket;
     }
@@ -470,6 +482,7 @@ Socket keepalive_connect(const HttpUrl& u, int timeout_s) {
     if (s == kNoSocket) throw std::runtime_error("cannot connect to " + u.host + ":" + u.port);
     const int one = 1;
     (void)::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+    enable_keepalive(s);
     const int big = 8 << 20;  // bulk hand-offs stream hundreds of MB
     (void)::setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&big), sizeof(big));
     wire_set_timeouts(s, timeout_s);

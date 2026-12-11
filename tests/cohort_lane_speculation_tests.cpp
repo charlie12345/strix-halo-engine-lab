@@ -363,8 +363,21 @@ public:
         chains_.at(lane).reset();
         for (auto& arm : arm_chains_.at(lane)) arm.reset();
     }
+    // The lane's stream is told before every chain start and resume: its committed ids, then the anchor.
+    void lane_observe_stream(std::uint32_t lane, std::span<const std::uint32_t> stream) override {
+        if (observed_.size() <= lane) observed_.resize(lane + 1U);
+        observed_[lane].assign(stream.begin(), stream.end());
+        ++stream_reports;
+    }
+    [[nodiscard]] bool stream_told(std::uint32_t lane, std::uint32_t anchor) const {
+        if (lane >= observed_.size()) return false;
+        std::vector<std::uint32_t> want = ctx_.at(lane);
+        want.push_back(anchor);
+        return observed_[lane] == want;
+    }
     spec::ChainDrafter* lane_chain_drafter(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
         check(ctx_.at(lane).size() == position, "the drafter starts at the lane's committed positions");
+        check(stream_told(lane, anchor), "the drafter starts after the lane's stream was told");
         ++chain_starts.at(lane);
         if (!chain_on_) return nullptr;
         std::vector<std::uint32_t> stream = ctx_[lane];
@@ -376,6 +389,7 @@ public:
     std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position) override {
         if (!arms_on) return {};
         check(ctx_.at(lane).size() == position, "the arms start at the lane's committed positions");
+        check(stream_told(lane, anchor), "the arms start after the lane's stream was told");
         ++chain_starts.at(lane);
         std::vector<std::uint32_t> stream = ctx_[lane];
         stream.push_back(anchor);
@@ -435,6 +449,8 @@ public:
     Log* log = nullptr;
     std::vector<bool> ready;
     std::vector<std::uint32_t> chain_starts, released;
+    std::uint64_t stream_reports = 0;   // lane_observe_stream calls
+    std::vector<std::vector<std::uint32_t>> observed_;  // per lane: the last stream told
     std::vector<std::uint64_t> drafts;  // model drafts per lane (all its drafters)
     std::uint64_t shared_rounds = 0;
     bool arms_on = false;
@@ -591,6 +607,44 @@ void test_one_lane(bool chain_on, bool hybrid, std::uint32_t max_tokens, std::ui
     check(be.released[0] == 1, name + ": lane released once");
 }
 
+void test_image_prefix_speculates() {
+    struct ImageBackend final : SpecBackend {
+        using SpecBackend::SpecBackend;
+        std::shared_ptr<const strix::session::EmbedTable> table;
+        bool supports_embed_rows() const override { return true; }
+        void bind_lane_embeds(std::uint32_t, std::shared_ptr<const strix::session::EmbedTable> value) override {
+            table = std::move(value);
+        }
+        void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+            const auto run = strix::session::resolve_embed_run(tokens, table, {1U});
+            SpecBackend::prefill(lane, run.tokens, first);
+        }
+    };
+    strix::session::EmbedInterner interner;
+    strix::session::EmbedRows rows;
+    rows.digest[0] = 23U;
+    rows.rows = rows.width = 1U;
+    rows.real_token_id = kPromptA[1];
+    rows.data = {17U};
+    const auto lease = interner.intern(std::move(rows));
+    for (const bool chain_on : {false, true}) {
+        ImageBackend backend(1U, chain_on, false);
+        CohortDecoder decoder(backend, spec_config());
+        auto image = request(1U, kPromptA, 90U);
+        const auto expected = solo(image);
+        image.prompt[1] = lease.ids().front();
+        image.embeds = std::make_shared<const strix::session::EmbedTable>(std::vector{lease});
+        decoder.submit(std::move(image));
+        decoder.run();
+        const auto results = collect(decoder);
+        const auto& result = results.at(1U);
+        check(result.error.empty() && result.ids == expected, "image prefix: speculative output equals target-only");
+        check(decoder.lane_speculation_steps() > 0U && result.accepted > 0U,
+              "image prefix: a retained request table no longer disables decode speculation");
+        check(!strix::session::has_embed_ids(result.ids), "image prefix: lookup drafts never emit virtual handles");
+    }
+}
+
 // 1b. Two drafters (CohortBackend::lane_chain_arms) == the command line's continuation under the shared selector: ids,
 // every draft / verify / commit in order, the same arm passes; the receipt names the arms.
 void test_one_lane_arms(std::uint32_t max_tokens, std::uint32_t eos, bool probes_deep) {
@@ -689,6 +743,7 @@ void test_admit_mid_run(bool ready_on_resume, bool arms = false) {
     check(dec.lane_speculation_suspends() == 1, name + ": one hand-over to the round");
     check(dec.lane_speculation_resumes() == 1, name + ": one resume after the second request ended");
     check(dec.lane_speculation_steps() > spec_before, name + ": the lane speculated again after the resume");
+    check(be.stream_reports == 2, name + ": the lane's stream was told at the start and at the resume");
     if (ready_on_resume) {
         check(be.chain_starts[0] == 2, name + ": the model drafter restarted on the resume");
         check(dec.lane_speculation_lookup_only() == 0, name + ": no lookup-only lane");
@@ -3810,6 +3865,7 @@ int main(int argc, char** argv) {
     test_cancel(false);
     test_cancel(true);
     test_default_off();
+    test_image_prefix_speculates();
     test_grouped_linear_arms();
     test_joint_round(4U);
     test_joint_round(5U);

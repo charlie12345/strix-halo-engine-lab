@@ -18,9 +18,12 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <span>
 #include <string>
+
+namespace strix::weight::rot_lut::family { struct Binding; }
 
 namespace strix::ernie::serve_engine {
 
@@ -47,8 +50,20 @@ struct Options {
     bool slots_given = false;
     bool lane_speculation = false;
     sv::ServedMixedRounds mixed_rounds;
-    bool pair_decode_batch = false;        // explicit pending device identity and throughput receipts
-    std::string pair_decode_shape = "grouped";  // --pair-decode-shape grouped|rotated|auto (rank 0, packed rounds)
+    // --pair-decode-batch on|off. Not given: on for the layer pair with two or more slots (packed rounds: one forward
+    // per rank for every ready lane), off otherwise. `off` restores one physical decode row per pass.
+    bool pair_decode_batch = false;
+    bool pair_decode_batch_given = false;
+    // --pair-decode-shape grouped|rotated|auto (rank 0, packed rounds). grouped stays the default: the ids identity of
+    // rotated against grouped rounds is a device check (src/ernie/serve/hip_session.hip, kDecodeRowsInvariant).
+    std::string pair_decode_shape = "grouped";
+    // --pair-layout layer-cut|tensor|auto (--world 2; --layer-cut and --tp are the native rank's spellings). layer-cut:
+    // the 22 / 21 pair with resident lanes. tensor: both ranks run all layers of one lane, every HTTP request as the
+    // native tensor-parallel request (--slots 1; match both ranks). auto: tensor when the launch has one lane and
+    // only TP-compatible options, else layer-cut. layer-cut stays the default until the served two-rank identity
+    // receipt of the tensor route exists.
+    std::string pair_layout = "layer-cut";
+    bool tensor_pair = false;               // resolved: this launch serves the tensor-parallel pair
     bool print_effective_config = false;    // --print-effective-config
     bool help = false;                      // --help
 };
@@ -56,6 +71,8 @@ struct Options {
 // The family argument parser (argument 0 is NOT a program name). Throws std::invalid_argument on an unknown option,
 // a missing value or a malformed number.
 [[nodiscard]] Options parse_options(std::span<const std::string> args);
+// Why this launch cannot serve the tensor-parallel pair (nullptr: it can). Both ranks evaluate it on the same options.
+[[nodiscard]] const char* tensor_pair_refusal(const Options&);
 // The tokenizer file the leader loads.
 [[nodiscard]] std::string tokenizer_path(const Options&);
 // The effective values, each with its origin, plus the context limits (labelled) and the levers where serving differs.
@@ -72,6 +89,12 @@ struct PrefixCacheStatus {
 [[nodiscard]] PrefixCacheStatus prefix_cache_status(const Options&);
 [[nodiscard]] std::string prefix_cache_notice(const Options&);
 [[nodiscard]] sv::Json prefix_cache_capability(const Options&);  // the prefix_cache object of /v1/capabilities
+// The rot_lut object of the effective config and /v1/capabilities for a requested pack path (STRIX_ROT_LUT_PACK; empty:
+// off): whether a pack is requested, the stage this route evaluates from it and the rank that binds it, or the decline
+// / refusal by name. Inspection reads the pack index only; checkpoint and payload verification remain load-time gates.
+// A loaded service supplies its verified binding so capabilities report the actual tag and consumed stage.
+[[nodiscard]] sv::Json rot_lut_status(const Options&, const std::string& pack,
+                                    const ::strix::weight::rot_lut::family::Binding* bound = nullptr);
 // Fills the family hooks of the shared HTTP layer from the options (shared chat binding first).
 void bind_api(sv::ApiConfig&, const Options&, std::shared_ptr<const sv::BpeTokenizer>);
 [[nodiscard]] const char* usage();
@@ -86,8 +109,12 @@ struct LeaderAssets {
     sv::CohortRetention retention;
     std::function<std::shared_ptr<const sv::CohortTurn>(const sv::GenerationJob&)> turn;
     std::chrono::microseconds arrival_gather{sv::CohortSessionHooks::kArrivalGather};
-    bool greedy_id_only = false;
+    bool greedy_id_only = true;    // greedy requests read the follower's ids, not its score rows (--greedy-id-only 0)
     std::function<void()> abort;   // a failed request leaves the pair link out of step: stop it (optional)
+    // Readiness of the pair behind the backend (optional; any thread): false once a pair step failed and the link was
+    // aborted. The leader then answers /health with "failed" (503) instead of staying "ok" while every request throws.
+    std::function<bool()> healthy;
+    std::optional<sv::Json> rot_lut;  // verified load-time status for /v1/capabilities
 };
 struct SessionAssets {
     LeaderAssets leader;                 // rank 0

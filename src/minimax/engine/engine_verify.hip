@@ -25,7 +25,7 @@ void Engine::Impl::head_logits_blocks(const float* rows_in, std::size_t n, std::
     if (n == 0U || n > kGatherRows || block_rows == 0U || block_rows > kMaxStepRows || n % block_rows != 0U)
         throw std::invalid_argument("head_logits_blocks: invalid block geometry");
     if (dhead_sel < 0) {
-        enqueue_head_tiles(rows_in, n, out, block_rows, nullptr);
+        enqueue_head_tiles(rows_in, n, out, block_rows, nullptr, ::strix::weight::hybrid_rot_lut::Pass::draft);
         return;
     }
     // The shared row tiler drives both heads; the geometry check above keeps every draft tile a full block.
@@ -66,7 +66,8 @@ std::vector<float> Engine::Impl::gate_logits(std::span<const std::uint32_t> toks
     for (std::size_t r0 = 0; r0 < S; r0 += kGatherRows) {
         const std::size_t n = std::min(kGatherRows, S - r0);
         hip_ok(hipMemset(lg_local, 0, kGatherRows * kVocabPad * 4), "zero");
-        lib.mm(head, ye + r0 * kHidden, logits, n, false);
+        if (!hybrid_head_rows(ye + r0 * kHidden, n, logits, ::strix::weight::hybrid_rot_lut::Pass::prefill, nullptr))
+            lib.mm(head, ye + r0 * kHidden, logits, n, false);
         hip_ok(hipMemcpy2D(lg_local, kVocabPad * 4, logits, vn * 4, vn * 4, n, hipMemcpyDeviceToDevice), "pad");
         dist::Tag tag;
         tag.kind = static_cast<std::uint32_t>(dist::TagKind::raw_slots);

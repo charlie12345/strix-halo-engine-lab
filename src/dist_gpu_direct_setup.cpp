@@ -277,11 +277,11 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
         for (const auto& u : unpaired) why += "; unpaired: " + u;
         fail(why + ". Streams enter gpu_direct mode through their configfs attribute (root), which this code never writes.");
     }
-    // 4b. Part weights (STRIX_DIST_GPU_WEIGHTED=1, opt-in; unset: equal parts, the incumbent): the raw link rate of
+    // 4b. Part weights (STRIX_DIST_GPU_WEIGHTED, default 1; =0: equal parts, the earlier default): the raw link rate of
     //     each pair's cable (this rank's sysfs, through the host streams of the same XDomain), in the agreed pair
     //     order. Both ranks swap them and keep them only when they are the same on both sides; otherwise (a rate
     //     unknown, or the switch set on one rank only) every link gets weight 0 and the parts stay equal.
-    const bool weighted = strix::envcfg::flag("STRIX_DIST_GPU_WEIGHTED", false);
+    const bool weighted = strix::envcfg::flag("STRIX_DIST_GPU_WEIGHTED", true);
     std::vector<std::uint32_t> weights;
     std::string weight_text = weighted ? "weights" : "weights off";
     for (const auto& p : pairs) {

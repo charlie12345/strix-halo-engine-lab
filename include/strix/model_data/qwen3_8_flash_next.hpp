@@ -46,6 +46,20 @@ inline constexpr bool require_width_identity = true;
 } // namespace solo
 } // namespace decode
 inline constexpr std::string_view kind = "model";
+namespace policy {
+namespace block_contract {
+inline constexpr std::int64_t block_rows[] = {8};
+inline constexpr std::string_view family = "dflash2";
+inline constexpr std::string_view kv_storage = "bf16";
+inline constexpr std::int64_t layers = 5;
+inline constexpr std::string_view linear_storage = "bf16";
+inline constexpr std::int64_t shortlist_control[] = {248044, 248320};
+inline constexpr std::int64_t shortlist_dynamic_rows = 4096;
+inline constexpr std::int64_t shortlist_static_rows = 32768;
+inline constexpr std::int64_t tap_layers[] = {5, 15, 25, 35, 45};
+inline constexpr std::string_view tap_point = "adapter_plane";
+} // namespace block_contract
+} // namespace policy
 inline constexpr std::string_view weights = "q8_0";
 } // namespace drafter
 namespace formats {

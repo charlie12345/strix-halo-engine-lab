@@ -10,7 +10,10 @@ namespace strix::serve {
 
 // Keep the incumbent capture plan until the alternative prefill has been admitted.
 // Callers preserve captures requested explicitly and captures for an observed or
-// declared reusable prefix.
+// declared reusable prefix. Deferral is the default: a fresh prompt with no shared or
+// stable prefix keeps its whole-prompt prefill admission and skips that prompt's optional
+// checkpoints. STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS=0 (or STRIX_BASELINE=1) keeps
+// the checkpoints and the pieces they cut.
 struct PrefillSnapshotPolicy {
     bool defer_on_admission = false;
 
@@ -33,7 +36,8 @@ struct PrefillSnapshotPolicy {
 };
 
 inline bool prefill_snapshot_deferral_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS", false, EnvFlagMatch::exact);
+    static const bool enabled = envcfg::flag("STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS",
+                                             !envcfg::flag("STRIX_BASELINE", false, EnvFlagMatch::exact), EnvFlagMatch::exact);
     return enabled;
 }
 

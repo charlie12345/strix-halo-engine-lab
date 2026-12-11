@@ -60,9 +60,14 @@ completa, ACK de consumo) no cambia; la igualdad nativa de logits sigue pendient
 el transporte solo de host conservan el camino de host.
 
 `transfer()` va en un solo sentido en todas las rutas del comunicador: en una ruta de host el
-emisor envía y el receptor recibe y comprueba el trailer; en una ruta mixta (la elección de la
-tabla predeterminada por encima de 1 MiB, es decir, cada pieza completa de 16 MiB) la cabeza
-por host y la cola por dispositivo van cada una en un solo sentido a la vez. No viaja carga de
+emisor envía y el receptor recibe y comprueba el trailer; en una ruta mixta la cabeza por host
+y la cola por dispositivo van cada una en un solo sentido a la vez. La tabla de rutas
+predeterminada envía por la ruta de host los tamaños desde 1 MiB hasta la capacidad de host del
+comunicador, y la capacidad de host de este enlace es una pieza completa de 16 MiB: con la
+tabla predeterminada cada pieza completa usa por tanto la ruta de host, las piezas de más de
+64 KiB y hasta 1 MiB usan los anillos del dispositivo, y la ruta mixta solo sirve tamaños por
+encima de la capacidad (ninguno en este enlace). `STRIX_DIST_ROUTE` (el mismo valor en ambos
+rangos) selecciona otra tabla, por ejemplo `gpu` para comparar la ruta de dispositivo. No viaja carga de
 relleno en el sentido no usado ni se publica una recepción anticipada. Solo un motor de
 dispositivo sin forma en un sentido la rechaza, y la pieza usa entonces el intercambio
 simétrico alternativo. Seleccionar `usb4gpu` no demuestra una transferencia sin copias (la
@@ -75,7 +80,15 @@ completo en el sentido no usado). Los rangos acuerdan el modo antes de cualquier
 solo cuando ambos lo permiten, así que un `=0` en un solo rango hace simétricos a los dos. `STRIX_PAIR_LINK_DEVICE_CRC=0`
 recupera el CRC de host con sus copias en el rango que lo fija (el protocolo no cambia, así
 que los rangos pueden diferir). La ejecución imprime una línea
-`qwen-pair link:` con las piezas y los bytes de dispositivo enviados y recibidos por el rango.
+`qwen-pair link:`. `pieces`, `one-way` y `device-tx-bytes` / `device-rx-bytes` cuentan las
+operaciones propias del intercambio de dispositivo; los campos `host-route-*`, `gpu-route-*` y
+`mix-route-*` cuentan cada pieza enrutada por el camino que su tamaño tomó en la tabla de rutas
+(`strix/pair/piece_routes.hpp`). Cero bytes de dispositivo junto a piezas por la ruta de host es
+la elección de la tabla para ese tamaño, no un enlace que no se abrió; la línea
+`transport routes:` del arranque indica la tabla y la ruta de una pieza completa. Una pieza por
+la ruta de host la prepara el comunicador y, salvo que su CRC se calcule en el dispositivo,
+la copia también la preparación propia del pipe; `--transport usb4auto` envía los mismos bytes
+solo desde la preparación del pipe.
 
 El enlace es compartido (`pair::DeviceLink`, `src/xport/pair_device_link.hpp`). La pareja de
 Gemma 4 también lo usa: su transporte predeterminado sigue siendo `usb4auto` (camino de host,
@@ -109,6 +122,11 @@ reparto par 24/24 es la etapa más lenta. El corte predeterminado es ahora **23*
 de cortes (logits iguales bit a bit al prellenado en un nodo en todos los brazos): 32K 24:
 12.44/12.51/12.50 s, 23: 12.08, 22: 12.31, 21: 12.63/12.65, 20: 13.00; 128K 24: 49.36/50.15 s,
 23: 47.55/47.53.
+El contrato de 40 capas (Qwen4) usa por defecto el corte entero par **20** (también
+`cut-source=measured-default`): su recibo de dispositivo de dos nodos lo midió más rápido que el corte escalado 19
+a 32K y 128K, con tokens idénticos a un nodo. `STRIX_QWEN_PF_PIPE_CUT=19` restaura el corte escalado. Sin fijar,
+el transporte del par es la ruta host USB4 (`usb4auto`); `--transport usb4gpu` selecciona el intercambio de
+dispositivo.
 
 Contabilidad de etapas. El hilo de host de la etapa B vuelve de cada fragmento antes que el
 dispositivo, y la cola de dispositivo de cada fragmento (150-170 ms con fragmentos de 4,096

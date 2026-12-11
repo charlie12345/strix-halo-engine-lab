@@ -126,6 +126,29 @@ inline void require_kv_tier(const pkv::ModePolicy& form, profile::Name tier, boo
            " reads the contiguous KV only (no paged form yet)";
 }
 
+// One launch-time resolution for a model family's route: the form to bind (mode off when the switch is unset), or the
+// named refusal of the tier, of a baseline run, or of a route whose attention launcher has no paged reader. A family
+// calls it where it sizes its KV, so the switch is never ignored in silence on an engine that cannot honour it.
+struct FamilyRoute {
+    const char* route = "";     // receipt name, e.g. "inkling2-mini resident decode"
+    bool paged_reader = false;  // the route's attention launcher reads the 64-token block-tiled pages
+};
+[[nodiscard]] inline std::string kv_family_refusal(const pkv::ModePolicy& form, profile::Name tier, bool baseline,
+    const FamilyRoute& route) {
+    if (auto refusal = kv_tier_refusal(form, tier, baseline); !refusal.empty()) return refusal;
+    return kv_route_refusal(form, route.paged_reader, route.route);
+}
+[[nodiscard]] inline pkv::ModePolicy require_family_kv(const KvPolicy& policy, profile::Name tier, bool baseline,
+    const FamilyRoute& route) {
+    if (const auto refusal = kv_family_refusal(policy.form, tier, baseline, route); !refusal.empty())
+        throw std::invalid_argument(refusal);
+    return policy.form;
+}
+// The same, for the process switches.
+[[nodiscard]] inline pkv::ModePolicy require_family_kv(profile::Name tier, bool baseline, const FamilyRoute& route) {
+    return require_family_kv(kv_policy(), tier, baseline, route);
+}
+
 // ---- paged trigram lookup ---------------------------------------------------------------------------------------------
 [[nodiscard]] inline lookup::PagedLookupMode lookup_mode_from(const char* value) {
     if (value == nullptr || value[0] == '\0') return lookup::paged_lookup_default;

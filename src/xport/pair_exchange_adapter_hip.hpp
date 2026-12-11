@@ -14,7 +14,9 @@
 // f32 never constructs a counter and is never routed here by the bindings: their incumbent path stays as it is.
 // Home: shared (backend core, HIP).
 #include <hip/hip_runtime.h>
+#if defined(__HIPCC__)
 #include "exchange_join_hip.hpp"
+#endif
 #include "pair_exchange_adapter.hpp"
 
 #include <cstddef>
@@ -70,6 +72,7 @@ private:
 
 class PackedPairJoin {
 public:
+#if defined(__HIPCC__)
     // The operands of one join for a fused consumer. rank1 == nullptr: `rank0` is the folded FP32 sum.
     struct Operands {
         const void* rank0 = nullptr;
@@ -77,6 +80,7 @@ public:
         ExchangeFormat format = ExchangeFormat::f32;
         RxView view{};  // the in-kernel wait of the consumer; default when the stream already waited
     };
+#endif
 
     PackedPairJoin() = default;
     PackedPairJoin(std::string engine, ExchangeFormat format)
@@ -91,6 +95,7 @@ public:
         return plan_pair_join(format_, rows, width, x.options().capacity);
     }
 
+#if defined(__HIPCC__)
     // `fold`: the binding's row-fold switch admits this message; the progress thread then sums the two payloads into
     // the FP32 fold slot (the same rank-order sum) when the channel has fold slots for it.
     template<class ChannelType, class Tag>
@@ -132,6 +137,7 @@ public:
     void join(ChannelType& x, const PairJoinPlan& plan, float* out, const float* base) {
         join_packed(x, plan.format, out, base, plan.elems);
     }
+#endif
 
     // Call when every exchange posted for the step is complete (after Channel::drain(), or after the step's own
     // readback on the exchange stream): all its pack kernels have then retired their counts.

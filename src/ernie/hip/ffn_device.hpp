@@ -512,11 +512,12 @@ private:
         const unsigned slots = n * kTopK;
         // Wide prefill tiles (n > kRows) reuse the weights and prune this rank's non-resident assignments from the shared
         // device CSR while preserving the original output slots; the slot path runs every slot, the peer's on the zero
-        // stand-in. STRIX_ERNIE_TP_DECODE_TILES=1 gives decode and verify widths the one-rank choice too (pick_tile: shared
-        // verify tiles, then the shared tile policy; one row = slot path). EXACT either way: owned slots keep their bits
-        // (expert_rows_plan.hpp), peer slots are +0 on both paths and the join never reads them. Opt-in until the
-        // two-rank same-build identity and timing check (docs/models/ernie-5.5-flash-preview/engine-bind.md).
-        static const bool decode_tiles = env_flag_default_off("STRIX_ERNIE_TP_DECODE_TILES");
+        // stand-in. Decode and verify widths take the one-rank choice too (pick_tile: shared verify tiles, then the shared
+        // tile policy; one row = slot path); STRIX_ERNIE_TP_DECODE_TILES=0 restores the slot path at those widths. EXACT
+        // either way: owned slots keep their bits (expert_rows_plan.hpp), peer slots are +0 on both paths and the join
+        // never reads them. The two-rank same-build identity and timing check is still owed
+        // (docs/models/ernie-5.5-flash-preview/engine-bind.md).
+        static const bool decode_tiles = env_flag_default_on("STRIX_ERNIE_TP_DECODE_TILES");
         const unsigned tile = n > FfnTp::kRows || decode_tiles ? pick_tile(n) : 0U;
         const unsigned tile_bound = moe_core::expert_rows::tile_capacity(n, kTopK, kExperts, tile);
         dl::ExpertTiles tiles{};

@@ -165,6 +165,7 @@ __global__ __launch_bounds__(32U*Waves) void project_quantized_prefill_wmma_q20(
 // round_f16(d * float(q - 1)) formed directly, and the iu8 operands against the codes. counts: [0] FP16 words tested,
 // [1] FP16 words differing (non-NaN reference, any bit; NaN reference, a non-NaN result), [2] NaN references,
 // [3] iu8 code bytes tested, [4] iu8 code bytes differing.
+#if STRIX_KR_PART(6)  // not a template: both are defined by the part that launches them (hip_moe_q4k_a8_known_rows.hip)
 __global__ void gsq_q20_fill_kernel(unsigned char* blocks,unsigned count,unsigned seed) {
     const unsigned b=blockIdx.x*blockDim.x+threadIdx.x;
     if(b>=count)return;
@@ -218,6 +219,7 @@ __global__ void gsq_q20_decode_kernel(const unsigned char* blocks,unsigned count
     atomicAdd(counts,tested);atomicAdd(counts+1,bad);atomicAdd(counts+2,static_cast<unsigned long long>(2U*nan));
     atomicAdd(counts+3,codes_tested);atomicAdd(counts+4,codes_bad);
 }
+#endif
 // Down of one CSR batch (<= 16 assignments) for Waves 16-row tiles of the hidden output, width = max_rows.
 // Grid x = batch, y = row tile.
 template<unsigned Waves>

@@ -7,7 +7,9 @@
 #include <bit>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <mutex>
+#include <system_error>
 #include <thread>
 
 namespace strix::vision {
@@ -15,15 +17,20 @@ namespace {
 
 [[noreturn]] void bad(const char* what) { throw ImageError(ImageErrorCode::invalid_argument, std::string("vision: ") + what); }
 
+thread_local unsigned t_thread_cap = 0;   // ThreadCap of this thread (0 = none)
+thread_local bool t_in_parallel = false;  // this thread is running a parallel_for body
+
 }  // namespace
 
 std::vector<float> normalize(const Image& im, std::array<float, 3> mean, std::array<float, 3> std) {
     if (im.width <= 0 || im.height <= 0 || im.rgb.size() != im.pixels() * 3) bad("image size and buffer disagree");
     std::vector<float> out(im.rgb.size());
-    for (std::size_t i = 0; i < out.size(); ++i) {
-        const std::size_t c = i % 3;
-        out[i] = (float(im.rgb[i]) * (1.0F / 255.0F) - mean[c]) / std[c];
-    }
+    parallel_rows(out.size(), 4, [&](std::size_t i0, std::size_t i1) {
+        for (std::size_t i = i0; i < i1; ++i) {
+            const std::size_t c = i % 3;
+            out[i] = (float(im.rgb[i]) * (1.0F / 255.0F) - mean[c]) / std[c];
+        }
+    });
     return out;
 }
 
@@ -41,16 +48,20 @@ std::vector<float> normalize_div255(const Image& im, std::array<float, 3> mean, 
             table[c][level] = v;
         }
     std::vector<float> out(im.rgb.size());
-    for (std::size_t i = 0; i < out.size(); ++i) out[i] = table[i % 3][im.rgb[i]];
+    parallel_rows(out.size(), 2, [&](std::size_t i0, std::size_t i1) {
+        for (std::size_t i = i0; i < i1; ++i) out[i] = table[i % 3][im.rgb[i]];
+    });
     return out;
 }
 
 void normalize_inplace(std::span<float> rgb, std::array<float, 3> mean, std::array<float, 3> std) {
     if (rgb.size() % 3 != 0) bad("normalize needs [n][3] samples");
-    for (std::size_t i = 0; i < rgb.size(); ++i) {
-        const std::size_t c = i % 3;
-        rgb[i] = (rgb[i] - mean[c]) / std[c];
-    }
+    parallel_rows(rgb.size(), 4, [&](std::size_t i0, std::size_t i1) {
+        for (std::size_t i = i0; i < i1; ++i) {
+            const std::size_t c = i % 3;
+            rgb[i] = (rgb[i] - mean[c]) / std[c];
+        }
+    });
 }
 
 Patches patchify(std::span<const float* const> frames, int height, int width, const PatchSpec& spec) {
@@ -67,22 +78,28 @@ Patches patchify(std::span<const float* const> frames, int height, int width, co
     p.merge = spec.merge;
     p.feature = 3 * spec.temporal * spec.patch * spec.patch;
     p.data.resize(p.rows() * std::size_t(p.feature));
-    float* dst = p.data.data();
-    for (int bh = 0; bh < p.grid_h / spec.merge; ++bh)
-        for (int bw = 0; bw < p.grid_w / spec.merge; ++bw)
-            for (int mh = 0; mh < spec.merge; ++mh)
-                for (int mw = 0; mw < spec.merge; ++mw) {
-                    const int y0 = (bh * spec.merge + mh) * spec.patch, x0 = (bw * spec.merge + mw) * spec.patch;
-                    for (int c = 0; c < 3; ++c)
-                        for (int t = 0; t < spec.temporal; ++t) {
-                            const float* fr = frames[frames.size() == 1 ? 0 : std::size_t(t)];
-                            for (int py = 0; py < spec.patch; ++py) {
-                                const float* src =
-                                    fr + (std::size_t(y0 + py) * std::size_t(width) + std::size_t(x0)) * 3 + std::size_t(c);
-                                for (int px = 0; px < spec.patch; ++px) *dst++ = src[std::size_t(px) * 3];
+    // One band of merge x merge cells per bh: its rows are a fixed slice of the output, so bands run in parallel.
+    const std::size_t band = std::size_t(p.grid_w) * std::size_t(spec.merge) * std::size_t(p.feature);
+    parallel_rows(std::size_t(p.grid_h / spec.merge), band, [&](std::size_t b0, std::size_t b1) {
+        for (std::size_t band_index = b0; band_index < b1; ++band_index) {
+            const int bh = int(band_index);
+            float* dst = p.data.data() + band_index * band;
+            for (int bw = 0; bw < p.grid_w / spec.merge; ++bw)
+                for (int mh = 0; mh < spec.merge; ++mh)
+                    for (int mw = 0; mw < spec.merge; ++mw) {
+                        const int y0 = (bh * spec.merge + mh) * spec.patch, x0 = (bw * spec.merge + mw) * spec.patch;
+                        for (int c = 0; c < 3; ++c)
+                            for (int t = 0; t < spec.temporal; ++t) {
+                                const float* fr = frames[frames.size() == 1 ? 0 : std::size_t(t)];
+                                for (int py = 0; py < spec.patch; ++py) {
+                                    const float* src =
+                                        fr + (std::size_t(y0 + py) * std::size_t(width) + std::size_t(x0)) * 3 + std::size_t(c);
+                                    for (int px = 0; px < spec.patch; ++px) *dst++ = src[std::size_t(px) * 3];
+                                }
                             }
-                        }
-                }
+                    }
+        }
+    });
     return p;
 }
 
@@ -105,14 +122,48 @@ std::string pixel_digest(std::string_view adapter_identity, const Image& resized
     return model_content_identity_hex(sha.finalize());
 }
 
+ThreadCap::ThreadCap(unsigned threads) noexcept : previous_(t_thread_cap) { t_thread_cap = threads; }
+ThreadCap::~ThreadCap() { t_thread_cap = previous_; }
+
+unsigned preprocess_threads() noexcept {
+    if (t_thread_cap != 0) return t_thread_cap;
+    return std::clamp(std::thread::hardware_concurrency(), 1U, 16U);
+}
+
+void parallel_rows(std::size_t count, std::size_t work_per_item, const std::function<void(std::size_t, std::size_t)>& fn) {
+    if (count == 0) return;
+    constexpr std::size_t kUnitsPerThread = std::size_t{1} << 18U;
+    const std::size_t work = work_per_item != 0 && count > std::numeric_limits<std::size_t>::max() / work_per_item
+                                 ? std::numeric_limits<std::size_t>::max()
+                                 : count * work_per_item;
+    const std::size_t parts = std::min({std::size_t(preprocess_threads()), count, work / kUnitsPerThread});
+    if (parts <= 1 || t_in_parallel) {
+        fn(0, count);
+        return;
+    }
+    const std::size_t each = count / parts, extra = count % parts;
+    parallel_for(parts, unsigned(parts), [&](std::size_t i) {
+        fn(each * i + std::min(i, extra), each * (i + 1) + std::min(i + 1, extra));
+    });
+}
+
 void parallel_for(std::size_t count, unsigned max_threads, const std::function<void(std::size_t)>& fn) {
     if (count == 0) return;
+    if (t_in_parallel) {  // nested: the outer call already owns the host threads
+        for (std::size_t i = 0; i < count; ++i) fn(i);
+        return;
+    }
     unsigned threads = max_threads != 0 ? max_threads : std::max(1U, std::thread::hardware_concurrency());
     threads = unsigned(std::min<std::size_t>(threads, count));
     std::atomic<std::size_t> next{0};
     std::exception_ptr error;
     std::mutex error_mutex;
     const auto work = [&] {
+        struct Mark {
+            bool previous = t_in_parallel;
+            Mark() { t_in_parallel = true; }
+            ~Mark() { t_in_parallel = previous; }
+        } mark;
         for (std::size_t i = next.fetch_add(1); i < count; i = next.fetch_add(1)) {
             try {
                 fn(i);
@@ -123,11 +174,23 @@ void parallel_for(std::size_t count, unsigned max_threads, const std::function<v
             }
         }
     };
-    std::vector<std::thread> pool;
-    pool.reserve(threads - 1);
-    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
+    // The started threads are joined on every way out: a thread that cannot start (std::system_error) leaves the
+    // work to this thread and the ones that did start, it never destroys a joinable thread (std::terminate).
+    struct Joined {
+        std::vector<std::thread> threads;
+        ~Joined() {
+            for (auto& t : threads)
+                if (t.joinable()) t.join();
+        }
+    } pool;
+    pool.threads.reserve(threads - 1);
+    try {
+        for (unsigned t = 1; t < threads; ++t) pool.threads.emplace_back(work);
+    } catch (const std::system_error&) {
+        // fewer host threads than asked: the items are claimed from `next`, so the result is the same
+    }
     work();
-    for (auto& t : pool) t.join();
+    for (auto& t : pool.threads) t.join();
     if (error) std::rethrow_exception(error);
 }
 

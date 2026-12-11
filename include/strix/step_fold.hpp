@@ -25,10 +25,10 @@ namespace strix::step_fold {
     return op == SerialOp::attn_hyper_mix || op == SerialOp::mlp_hyper_mix || op == SerialOp::final_hyper_mix;
 }
 
-// STRIX_HC_C1_INJECT_NORM=1: the one-row inject + HC mix pair (EXACT schedule; OFF until its device identity
-// receipt). Off: the loops never ask the dispatcher for a pair.
+// STRIX_HC_C1_INJECT_NORM: the one-row inject + HC mix pair (EXACT schedule; default ON since its device identity
+// receipt). =0: the loops never ask the dispatcher for a pair.
 [[nodiscard]] inline bool inject_mix_enabled() noexcept {
-    static const bool on = ::strix::envcfg::flag("STRIX_HC_C1_INJECT_NORM", false);
+    static const bool on = ::strix::envcfg::flag("STRIX_HC_C1_INJECT_NORM", true);
     return on;
 }
 

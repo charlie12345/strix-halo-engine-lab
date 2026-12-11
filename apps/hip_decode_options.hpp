@@ -1,5 +1,6 @@
 #include "strix/deploy/resident_pair.hpp"
 #include "strix/pair/mode.hpp"
+#include "strix/pair/disaggregate_serve.hpp"
 #include "strix/ctx_exact_memory.hpp"
 #include "strix/q4k_a8_runtime.hpp"
 #include "strix/deploy/binding.hpp"
@@ -43,6 +44,7 @@
 #include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
 #include "strix/onfly_i4.hpp"
 #include "strix/qwen_onfly_i4.hpp"
+#include "strix/rot_lut_manifest_plan.hpp"
 #include "strix/moe_w4a4_images.hpp"
 #include "strix/moe/h32_image.hpp"
 #include "qwen_mtp_bundle.hpp"
@@ -52,6 +54,8 @@
 #include "strix/spec/verify/wide_window.hpp"
 #include "strix/spec/mtp/mtp_depth_window_controller.hpp"
 #include "strix/spec/lookup/history_copy.hpp"
+#include "strix/paged_levers.hpp"
+#include "strix/profiles/qwen_drafter.hpp"
 #include "strix/spec/mtp/mtp_depth_window_controller.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
 #include "strix/spec/mtp/mtp_depth_policy.hpp"
@@ -217,6 +221,14 @@ struct MtpCliOptions {
     // Greedy lookup draft (history copy): opt-in, STRIX_MTP_HISTORY_COPY=gpu (FAST / TURBO greedy native windows).
     lookup::HistoryCopyMode history_copy=lookup::history_copy_default;
     bool history_copy_ordinary_controller=true;
+    // Opt-in draft sources and schedules of the greedy window route (FAST / TURBO; drafts only, the target verifies
+    // every row): the paged-history trigram lookup (STRIX_PAGED_TRIGRAM_LOOKUP=1), the burst depth selector
+    // (STRIX_MTP_BURST_DEPTH=1, the model's [drafter.policy.burst]) and a block drafter checkpoint checked against
+    // the model's [drafter.policy.block_contract] (--block-drafter-file FILE.gguf / STRIX_BLOCK_DRAFTER_FILE).
+    lookup::PagedLookupMode paged_lookup=lookup::paged_lookup_default;
+    bool paged_lookup_oracle=false; // STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE=1 (diagnostic): device rows against the host statement
+    bool burst_depth=false;
+    std::string block_drafter;
     // =ctx / =copy (experimental, never by default): the context drafter (strix/mtp_context_draft.hpp) replaces
     // the extension, required like =on; copy also lets long context spans replace confident drafts.
     bool ngram_context=false,ngram_copy_edit=false;
@@ -456,6 +468,10 @@ struct Options {
     std::string qwen_decode_f32_residual_route, qwen_decode_f32_residual_reason;
     std::string qwen_decode_q4_pack, qwen_decode_q4_tap;
     bool qwen_hc_q4_only = false;
+    // rot-lut pack (strix/rot_lut_manifest_plan.hpp): as typed (CLI) and as resolved by initialize_prefill_config
+    // (CLI + environment; rot_lut_source is the checkpoint the pack is bound to, the model file unless given).
+    strix::rot_lut_manifest::Request rot_lut_request;
+    std::string rot_lut_pack, rot_lut_source;
     // TURBO+ onfly INT4 weights: as typed (CLI) and as resolved by initialize_prefill_config (CLI + environment).
     strix::onfly_i4::Request turbo_request;
     strix::onfly_i4::Resolved turbo;
@@ -813,7 +829,10 @@ struct Options {
     bool http_anthropic_thinking_budget_enforce = false;  // --http-anthropic-thinking-budget enforce|note
     std::uint32_t http_port = 8080;
     std::string http_bind = "127.0.0.1";
+    // The served model name (/api/status, /v1/models, receipts). Without --http-model-id the launcher replaces this
+    // Flash Next name by the described contract the model file resolves to (ModelContract::name).
     std::string http_model_id = "qwen3.8-flash-next";
+    bool http_model_id_explicit = false;
     // Per idle, already built slot. Includes only the target KV allocation.
     std::optional<std::uint64_t> http_slot_kv_bytes{};
     std::string http_api_key_file;
@@ -849,6 +868,25 @@ struct Options {
     std::vector<std::string> image_rows;
     // --vision MMPROJ.gguf (--http-serve): image_url content parts through the shared media bridge (Qwen4 projector).
     std::string vision_projector;
+    // --dflash DIR: the block drafter's directory (config.json + model.safetensors) for the acceptance arm of the
+    // serial route (qwen_dflash_binding.hpp). Empty: no drafter is loaded, no tap is taken, no step is wrapped.
+    std::string dflash_directory;
+    // --dflash-rot-lut PACK: rot-lut images of the drafter's projection matrices, coded from DIR/model.safetensors
+    // (strix/spec/dflash/rot_lut_projector.hpp). Empty: the drafter's BF16 matrices.
+    std::string dflash_rot_lut_pack;
+    // --dflash-speculate: the drafter's block feeds the MTP route's verify window (speculation arm; every emitted id
+    // stays the target's greedy selection). Default with --dflash under --profile fast / turbo on the MTP route.
+    bool dflash_speculate = false;
+    // --dflash-score-only: the acceptance arm (proposals scored, never verified); the serial route (--no-mtp).
+    bool dflash_score_only = false;
+    // --dflash-tap stream0|mean|block-input: which H-wide row of a tapped layer the drafter reads
+    // (strix/spec/target_tap.hpp; qwen_dflash_binding.hpp). Empty: the model's declared row
+    // ([drafter.policy] block_drafter_tap), stream0 for a model that declares none.
+    std::string dflash_tap;
+    // --dflash-head auto|stored: the head the drafter scores its proposal rows through. auto (and empty): the image
+    // the target bound for its own output head when there is one (rot-lut pack), otherwise the stored head read in
+    // place. stored: always the stored head. Drafts only: the target verifies every emitted id.
+    std::string dflash_head;
     // Set by the engine setup when the serving route can run image prompts: resolves a request's virtual ids into
     // vocabulary ids and returns the backend's image prompt of that request (vision::plan_image_prompt; open on the
     // calling thread, or deferred for the batch runner).
@@ -864,10 +902,55 @@ struct Options {
 // Qualification only: the bound production MTP command, independent of the
 // storage/certificate identity. Q4 weights derive from the pinned sidecar bytes;
 // auto vocabulary contents are checked separately before constructing FAMILY.
+// The greedy verify-window route the opt-in draft sources bind (history copy, paged lookup, burst depth).
+inline bool mtp_draft_source_window(const Options& o) noexcept {
+    return o.mtp.enabled && o.mtp.draft_chain && o.mtp.window_prefix && o.mtp.window_rows &&
+        !o.baseline && !o.mtp.metadata_only && o.mtp.golden_dump.empty() && o.rotary.mode()!=RotaryMode::yarn;
+}
+inline lookup::paged_engine::Admission mtp_paged_lookup_admission(const Options& o) noexcept {
+    return lookup::paged_engine::resolve(o.mtp.paged_lookup,
+        paged_levers::lookup_tier_admitted(o.product_profile.profile,o.baseline),mtp_draft_source_window(o),
+        o.mtp.window_rows,!mtp_sampling(o.mtp),o.mtp.history_copy_ordinary_controller);
+}
+inline serve::Json mtp_paged_lookup_policy(const Options& o) {
+    const auto admission=mtp_paged_lookup_admission(o);
+    auto json=serve::Json::object();
+    json.set("requested",serve::Json(o.mtp.paged_lookup==lookup::PagedLookupMode::on?"on":"off"));
+    json.set("admitted",serve::Json(admission==lookup::paged_engine::Admission::on));
+    json.set("reason",serve::Json(std::string(lookup::paged_engine::admission_name(admission))));
+    json.set("identity",serve::Json(std::string(lookup::device_paged_lookup_identity)));
+    return json;
+}
+// `model_declares`: the contract has a [drafter.policy.burst] (strix::qwen::drafter::burst_depth_policy).
+inline spec::dflash::BurstDepthAdmission mtp_burst_depth_admission(const Options& o,bool model_declares) noexcept {
+    return spec::dflash::resolve_burst_depth(o.mtp.burst_depth,
+        paged_levers::lookup_tier_admitted(o.product_profile.profile,o.baseline),mtp_draft_source_window(o),
+        !mtp_sampling(o.mtp),o.mtp.history_copy_ordinary_controller,model_declares);
+}
+// The model is not known where the effective configuration is printed: `reason` on is "on where the model declares
+// [drafter.policy.burst]"; the bound route records the model's own answer (startup line, decline record).
+inline serve::Json mtp_burst_depth_policy(const Options& o) {
+    const auto admission=mtp_burst_depth_admission(o,true);
+    auto json=serve::Json::object();
+    json.set("requested",serve::Json(o.mtp.burst_depth));
+    json.set("admitted",serve::Json(admission==spec::dflash::BurstDepthAdmission::on));
+    json.set("reason",serve::Json(std::string(spec::dflash::burst_depth_admission_name(admission))));
+    json.set("needs",serve::Json("drafter.policy.burst"));
+    json.set("identity",serve::Json(std::string(spec::dflash::burst_depth_identity)));
+    return json;
+}
+inline serve::Json mtp_block_drafter_policy(const Options& o) {
+    auto json=serve::Json::object();
+    json.set("requested",serve::Json(!o.mtp.block_drafter.empty()));
+    json.set("tier_admitted",serve::Json(paged_levers::lookup_tier_admitted(o.product_profile.profile,o.baseline)));
+    json.set("needs",serve::Json("drafter.policy.block_contract"));
+    json.set("contract",serve::Json(std::string(spec::dflash::block_drafter_contract_identity)));
+    return json;
+}
+
 inline lookup::HistoryCopyAdmission mtp_history_copy_admission(const Options& o) noexcept {
     const auto tier=o.product_profile.profile;
-    const bool native_window=o.mtp.enabled && o.mtp.draft_chain && o.mtp.window_prefix && o.mtp.window_rows &&
-        !o.baseline && !o.mtp.metadata_only && o.mtp.golden_dump.empty() && o.rotary.mode()!=RotaryMode::yarn;
+    const bool native_window=mtp_draft_source_window(o);
     return lookup::resolve_history_copy(o.mtp.history_copy,
         tier==decltype(o.product_profile.profile)::fast || tier==decltype(o.product_profile.profile)::turbo,
         native_window,!mtp_sampling(o.mtp),o.mtp.history_copy_ordinary_controller);
@@ -1735,7 +1818,8 @@ inline void validate_mtp_pair_handoff_request(const Options& o) {
     static constexpr std::string_view skip[]{"--prompt-ids", "--seqs-file", "--json", "--qual-dump", "--session-dump",
         "--state-out", "--logprob-token", "--chat-logits", "--http-api-key-file", "--http-bind", "--http-model-id",
         "--http-max-connections", "--http-max-queue", "--http-sse-keepalive", "--http-sse-progress-interval",
-        "--http-stream-receipts", "--mtp-ngram-draft", "--mtp-copy-wide-rows", "--image-rows", "--vision"};
+        "--http-stream-receipts", "--mtp-ngram-draft", "--mtp-copy-wide-rows", "--image-rows", "--vision",
+        "--block-drafter-file"};
     for (const auto s : skip) if (s == name) return false;
     return true;
 }
@@ -1828,15 +1912,52 @@ inline std::string http_batch_incompatibility(const Options& o) {
     return o.pair_form == deploy::resident::Form::layer_pair_serve;
 }
 
+// --pair-mode=disaggregate on the HTTP server: rank 0 serves and decodes, both ranks prefill an admitted prompt and
+// rank 1 hands its state over (strix/pair/disaggregate_serve.hpp). It shares the resident layer pair's serving envelope.
+[[nodiscard]] inline bool disaggregate_http_requested(const Options& o) {
+    return o.http_serve && o.pair_mode == pair::StartupMode::disaggregate;
+}
+
+// The serial target-only pair HTTP executors: one fresh greedy request at a time, rank 0 owns the listener.
+[[nodiscard]] inline bool serial_pair_http(const Options& o) {
+    return resident_pair_requested(o) || disaggregate_http_requested(o);
+}
+
+// Why the HTTP disaggregate executor cannot serve this launch ("" when it can). The pair-mode decision carries it as
+// the refusal of an explicit --pair-mode=disaggregate, in inspection and on both live ranks.
+[[nodiscard]] inline std::string disaggregate_executor_refusal(const Options& o) {
+    using pair::disaggregate::Requirement;
+    const Requirement requirements[] = {
+        {o.http_serve, "the handoff executor serves HTTP (--http-serve); one CLI prompt uses the pair prefill launch "
+                       "(STRIX_QWEN_PF_PIPE=1 STRIX_QWEN_PF_PIPE_DECODE=1)"},
+        {!o.mtp.enabled && !o.mtp.supplied, "HTTP disaggregate decodes target-only; pass --no-mtp"},
+        {o.http_batch == 0U && o.http_batch_cap <= 1U && !o.http_build_slots_at_admission,
+         "HTTP disaggregate serves one request at a time; pass --http-batch 0"},
+        {o.known_prefix_prefill_rows != 0U && o.known_prefix_window && o.known_prefix_full_rows &&
+             o.known_prefix_output_policy != strix::KnownWindowOutputPolicy::state_only,
+         "HTTP disaggregate needs a tiled prefill plan with terminal logits "
+         "(--known-prefix-window --known-prefix-full-rows --known-prefix-prefill-rows T)"},
+        {o.execution.mode == strix::DecodeExecutionMode::eager && o.execution.integer_head == strix::DecodeIntegerHead::none,
+         "HTTP disaggregate runs the eager target route (no graph or integer head)"},
+        {o.rotary.mode() == strix::RotaryMode::native, "HTTP disaggregate runs native rotary (no YaRN)"},
+        {!o.session_options_requested && !o.rtx_state_import && !o.prompt_lookup && o.image_rows.empty(),
+         "HTTP disaggregate serves fresh text prompts (no sessions, state import, prompt lookup or vision)"},
+        {!o.supplied_options.contains("--prefix-cache-host-bytes") && !o.prefix_cache_roundtrip,
+         "HTTP disaggregate has no prefix-cache owner; clear --prefix-cache-host-bytes"},
+    };
+    return pair::disaggregate::executor_refusal(requirements);
+}
+
 inline void resolve_http_route(Options& o) {
     if (!o.http_serve) return;
-    if (resident_pair_requested(o)) {
+    if (serial_pair_http(o)) {
+        const std::string form = resident_pair_requested(o) ? "layer-pair-serve" : "--pair-mode=disaggregate";
         if (o.http_batch_cap > 1 || o.http_build_slots_at_admission)
-            throw std::invalid_argument("layer-pair-serve supports one HTTP slot");
+            throw std::invalid_argument(form + " supports one HTTP slot");
         if (o.http_sampling && *o.http_sampling != "greedy" && *o.http_sampling != "reject")
-            throw std::invalid_argument("layer-pair-serve serves greedy requests");
+            throw std::invalid_argument(form + " serves greedy requests");
         o.http_batch = 0;
-        o.http_slot_reason = "resident pair C1";
+        o.http_slot_reason = resident_pair_requested(o) ? "resident pair C1" : "disaggregate pair C1";
         o.http_sampling_policy = o.http_sampling == "greedy" ? "greedy" : "reject";
         o.http_constraints = o.http_thinking_budget = o.http_logprobs = o.http_logit_transforms = false;
         return;
@@ -1870,7 +1991,7 @@ inline void resolve_http_route(Options& o) {
 // spelling, state import without a slot cap) or admit_http_batch_slots returns 0 at every capacity (live session
 // control). This lets the synthesized bundle use the correct window policy before the fit.
 [[nodiscard]] inline bool http_route_known_single(const Options& o) noexcept {
-    return o.http_serve && (resident_pair_requested(o) || (o.http_batch_explicit && !o.http_batch_cap) ||
+    return o.http_serve && (serial_pair_http(o) || (o.http_batch_explicit && !o.http_batch_cap) ||
                             (o.rtx_state_import && !o.http_batch_explicit) || o.session_live_control);
 }
 
@@ -1979,7 +2100,7 @@ inline void validate_http_serve(const Options& o, bool defer_prefill = false) {
     if ((pair && std::string_view(pair) == "1") ||
         (o.deployment_spec && deploy::staged_topology(o.deployment_spec->topology)))
         throw std::invalid_argument("Qwen pipeline is a CLI prefill/handoff route; HTTP pipeline is unavailable");
-    if (!resident_pair_requested(o) && ((!defer_prefill && !mtp_tiled_prompt(o)) || !o.mtp.enabled || !o.mtp.golden_dump.empty() || o.mtp.metadata_only))
+    if (!serial_pair_http(o) && ((!defer_prefill && !mtp_tiled_prompt(o)) || !o.mtp.enabled || !o.mtp.golden_dump.empty() || o.mtp.metadata_only))
         throw std::invalid_argument("--http-serve requires the tiled MTP route (--mtp with a calibration golden, "
             "--known-prefix-window --known-prefix-full-rows --known-prefix-prefill-rows T)");
     if (o.http_port > 65535U || o.http_bind.empty() || o.http_model_id.empty() || !o.http_default_max_tokens ||
@@ -2177,7 +2298,8 @@ inline void validate_resolved_known_prefix_window(const Options& options) {
     if (options.known_prefix_expert_union && !exact_prefix_union && (!options.q4k_a8g32_gate_up ||
         !options.grouped_exact_q51_down || !options.q51_slot_parallel_down || !options.deferred_moe_status))
         throw std::invalid_argument("known-prefix expert union requires resolved A8/grouped Q5_1/slot-parallel/D1");
-    if ((!options.generate_tokens && !resident_layer_pair(options) && !(options.known_prefix_prefill_rows &&
+    if ((!options.generate_tokens && !resident_layer_pair(options) && !disaggregate_http_requested(options) &&
+         !(options.known_prefix_prefill_rows &&
           options.known_prefix_output_policy == strix::KnownWindowOutputPolicy::state_only)) ||
         options.execution.mode != strix::DecodeExecutionMode::eager ||
         options.execution.integer_head != strix::DecodeIntegerHead::none || options.gpu_greedy_token ||

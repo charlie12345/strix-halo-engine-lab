@@ -10,6 +10,10 @@
 // device part, the trailer for a host part), and no early receive is posted, so no scratch
 // payload ever travels in the unused direction. With device CRC the staging computes the seam CRC-32C on the device
 // at both ends (PipeStaging::route_device with device_checked()), so the piece is never copied to the host.
+// The communicator's route table (STRIX_DIST_ROUTE; the default table sends sizes from 1 MiB up to its host capacity,
+// here one full seam piece, over the host path) decides which path a routed piece takes. The device exchange counts
+// only its own share, so the receipt also states the pieces and bytes per path (strix/pair/piece_routes.hpp): zero
+// device bytes next to host-route pieces is the table's choice, not a link that failed to engage.
 //   STRIX_PAIR_LINK_ONE_WAY=0     the symmetric exchange (a full-size scratch payload in the unused direction); this
 //                                 is only this rank's REQUEST: the ranks agree the mode at the wire-mode exchange or
 //                                 at agree_link() (wire_mode.hpp: one-way only when both allow it) and the link uses
@@ -20,6 +24,7 @@
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/pair/piece_routes.hpp"
 #include "strix/pair/pipe.hpp"
 #include "strix/pair/seam_tag.hpp"
 #include "strix/pair/wire_mode.hpp"
@@ -56,8 +61,9 @@ public:
         try {
             comm_ = std::make_unique<dist::Communicator>(group, std::move(opened.host), std::move(opened.direct), seam_piece_bytes);
         } catch (...) { (void)hipStreamDestroy(stream_); throw; }
-        std::fprintf(stderr, "%s transport routes: %s; seam pieces %s, %s CRC\n", label_.c_str(), comm_->route_text().c_str(),
-            one_way_ ? "one-way" : "symmetric", device_crc_ ? "device" : "host");
+        std::fprintf(stderr, "%s transport routes: %s; seam pieces %s, %s CRC; a full %zu-byte seam piece takes the %s route\n",
+            label_.c_str(), comm_->route_text().c_str(), one_way_ ? "one-way" : "symmetric", device_crc_ ? "device" : "host",
+            seam_piece_bytes, dist::route_path_name(piece_route(comm_->routes(), seam_piece_bytes)));
     }
     // A link that is already open (a deployment handshake exchanged its facts on it): host path only.
     DeviceLink(std::unique_ptr<dist::Transport> link, std::string label) : label_(std::move(label)), host_(std::move(link)) {
@@ -116,10 +122,12 @@ public:
         comm_->check_exchanges();
         const auto* direct = comm_->device_exchange();
         const auto stats = direct ? direct->stats() : dist::DeviceExchangeStats{};
-        std::fprintf(stderr, "%s link: pieces=%llu one-way=%llu device-tx-bytes=%llu device-rx-bytes=%llu prepost-misses=%llu\n",
+        // pieces / one-way / device-*-bytes: the device exchange's own operations. The *-route-* fields: every routed
+        // piece by the path its size took in the route table.
+        std::fprintf(stderr, "%s link: pieces=%llu one-way=%llu device-tx-bytes=%llu device-rx-bytes=%llu prepost-misses=%llu %s\n",
             label_.c_str(), static_cast<unsigned long long>(stats.exchanges), static_cast<unsigned long long>(stats.one_way),
             static_cast<unsigned long long>(stats.bytes_tx), static_cast<unsigned long long>(stats.bytes_rx),
-            static_cast<unsigned long long>(stats.prepost_misses));
+            static_cast<unsigned long long>(stats.prepost_misses), routed_.text().c_str());
     }
     // The size rule of piece(): which pieces this link moves itself.
     [[nodiscard]] bool routes(std::size_t bytes) const noexcept { return comm_ && bytes > eager_bytes; }
@@ -131,6 +139,7 @@ public:
         void* device = staging.device_piece(offset);
         if (!device) throw std::logic_error("pair prefill routed transfer requires device staging on both ranks");
         check(hipSetDevice(device_));
+        routed_.add(piece_route(comm_->routes(), bytes), bytes);
         const dist::Tag tag = tags_.next(sending);
         if (one_way_ && comm_->transfer(stream_, sending, device, bytes, tag)) {
             // The sender does not wait: its snapshot is immutable until the consumption ACK and the receiver's GPU
@@ -161,6 +170,7 @@ private:
     std::unique_ptr<dist::Transport> host_;
     std::unique_ptr<dist::Communicator> comm_;
     SeamTags tags_{0U};
+    PieceRouteCounts routed_;      // routed pieces by route-table path (the receipt of finish())
     dist::Transport& transport() { return comm_ ? comm_->transport() : *host_; }
     static void check(hipError_t status) {
         if (status != hipSuccess) throw std::runtime_error(std::string("pair link: ") + hipGetErrorString(status));

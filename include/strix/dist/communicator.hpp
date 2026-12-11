@@ -225,6 +225,21 @@ struct Route {
     unsigned rings = 0;
     unsigned host_percent = 0;
 };
+// The row of `routes` a message of `bytes` takes (the first whose up_to covers it, else the last). The table must not
+// be empty. Communicator::route() and every reader of a route table (receipts, link policies) resolve through this.
+[[nodiscard]] constexpr std::size_t route_index(std::span<const Route> routes, std::size_t bytes) noexcept {
+    for (std::size_t i = 0; i < routes.size(); ++i)
+        if (bytes <= routes[i].up_to) return i;
+    return routes.size() - 1U;
+}
+// How the bytes of a route travel: the host transport, the device exchange, or a host head with a device tail.
+enum class RoutePath : std::uint8_t { host = 0, device = 1, mixed = 2 };
+[[nodiscard]] constexpr RoutePath route_path(const Route& route) noexcept {
+    return !route.direct ? RoutePath::host : route.host_percent ? RoutePath::mixed : RoutePath::device;
+}
+[[nodiscard]] constexpr const char* route_path_name(RoutePath path) noexcept {
+    return path == RoutePath::host ? "host" : path == RoutePath::device ? "gpu" : "mix";
+}
 
 class Communicator;
 

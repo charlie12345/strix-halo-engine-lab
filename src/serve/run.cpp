@@ -75,6 +75,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             {"prefix_cache_intermediate_limit", "--prefix-cache-intermediate-limit", Kind::value},
             {"all_on", "--all-on", Kind::flag}, {"all_on_band", "--all-on-band", Kind::value},
             {"loop", "--loop", Kind::value}, {"loop_exit", "--loop-exit", Kind::value},
+            {"vision", "--vision", Kind::path},
             session::kv_precision::kServeConfigOption};
         auto file = config_file::expand(argc, argv, shell_options);
         if (file.print) { out << file.effective; return 0; }
@@ -104,10 +105,12 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                     "  (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
                     "  --pair-mode auto|replica|split|disaggregate (native HIP route of every family: the engine's own\n"
                     "              ledger where it reads the option, the model's [multi_device] declaration otherwise)\n"
-                    "  --pair --replica URL --replica URL (route to two running workers)\n"
+                    "  --pair --replica URL --replica URL [--placement replica] [-- ROUTER_OPTIONS]\n"
+                    "              (route to two running workers through strix-router, e.g. -- --preset optimal)\n"
                     "  Family options: --pair-form --pair-cut --pair-placement --pair-split-tail\n"
                     "                  --pair-receipt --pair-timing --pair-port --pair-mbps --pair-decode-batch\n"
                     "  --prefix-cache-intermediate-limit N\n"
+                    "  --vision FILE (image input: the model's projector file, passed to the engine as --vision FILE)\n"
                     "  --registry-root DIR --registry PATH --description PATH\n"
                     "  --list-models --inspect --family-inspect --bind ADDRESS --port N\n"
                     "Use -- before family arguments that overlap shell options.\n"
@@ -196,6 +199,12 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 if (!request.placement.placement)
                     throw std::invalid_argument("--placement requires single, replica, layers, tensor, speculation, hybrid_ep_tp or prefill_decode");
             }
+            else if (arg == "--vision") {
+                if (!request.vision.empty()) throw std::invalid_argument("duplicate --vision");
+                request.vision = value(i);
+                if (request.vision.empty() || request.vision.starts_with('-'))
+                    throw std::invalid_argument("--vision requires the projector file");
+            }
             else if (arg == "--print-effective-config") request.print = true;
             else if (arg == "--list-models") list = true;
             else if (arg == "--inspect") inspect = true;
@@ -249,6 +258,10 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         if (selected.empty()) throw std::invalid_argument("unknown model family or description: " + model);
         if (selected.size() != 1) throw std::invalid_argument("ambiguous model family; choose --description or a registry ID");
         ServiceSelection selection{*selected[0], load(*selected[0]), root, std::move(family_args), {}};
+        // --vision is a shell option: it does not count as a family argument (the model's local launch defaults
+        // still apply) and reaches the engine once, on either exit below.
+        if (!request.vision.empty() && std::ranges::find(selection.arguments, "--vision") != selection.arguments.end())
+            throw std::invalid_argument("duplicate --vision");
         const auto* factory = factories.find(selection.model.family);
         if (inspect) {
             out << selection.model.id << '\t' << selection.model.name << '\t' << selection.model.family
@@ -257,10 +270,14 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         }
         if (request.pair || !request.pair_replicas.empty()) {
             if (!request.pair) throw std::invalid_argument("--replica requires --pair");
+            if (!request.vision.empty())
+                throw std::invalid_argument("--vision is a worker option: start each replica with it, not the pair router");
             if (!shell.launch) throw std::invalid_argument("this server shell has no pair router launcher");
             if (pair_mode || std::ranges::any_of(selection.arguments, pair::is_mode_option))
                 throw std::invalid_argument("set --pair-mode when starting workers before launching their router");
-            if (family_inspect || device_count.value_or(1U) > 1U || request.placement.placement ||
+            // --placement replica is forwarded to the router's admission (strix/serve/router_options.hpp).
+            if (family_inspect || device_count.value_or(1U) > 1U ||
+                (request.placement.placement && request.placement.placement != profile::multi_device::Form::replica) ||
                 request.placement.prompt_rows || request.placement.ready_requests > 1)
                 throw std::invalid_argument("--pair has its own placement and cannot be combined with worker inspection");
             return shell.launch(selection, request, out);
@@ -360,6 +377,11 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             return 3;
         }
         if (external_cuda) throw std::invalid_argument("no CUDA launcher in this build");
+        if (!request.vision.empty()) {
+            if (std::ranges::find(selection.arguments, "--vision") != selection.arguments.end())
+                throw std::invalid_argument("duplicate --vision");   // the model's local launch defaults already name one
+            selection.arguments.insert(selection.arguments.end(), {"--vision", request.vision});
+        }
         if (!request.topology.empty() && !request.print)
             selection.arguments.insert(selection.arguments.end(), {"--topology", request.topology});
         std::optional<profile::PresetScope> scope;

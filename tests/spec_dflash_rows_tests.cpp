@@ -985,9 +985,372 @@ void test_replay_lane_ladder() {
            rc.submissions() == 7U, "every result is counted once, mismatches included");
 }
 
+// The Q8_0 head (Q8HeadRows): one element per token id scores every hidden row of the launch, so a call reads the
+// table once per launch of up to kRows rows, not once per hidden row. Each logit is the scalar statement, bit for bit,
+// whatever the row count and however the rows are grouped into launches.
+void test_q8_head_rows() {
+    constexpr std::uint32_t ids = 37U, width = 96U;
+    std::mt19937 rng(11U);
+    std::uniform_int_distribution<int> code(-127, 127);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    // GGML Q8_0 rows: per 32 values an FP16 scale (little endian) then 32 signed bytes.
+    std::vector<std::uint8_t> table(Q8Rows::byte_size(ids, width));
+    constexpr std::array<std::uint16_t, 4U> scales{0x3c00U, 0x3800U, 0xbc00U, 0x2e66U};  // 1, 0.5, -1, ~0.1
+    for (std::size_t block = 0U; block < table.size() / 34U; ++block) {
+        const auto scale = scales[rng() % scales.size()];
+        table[block * 34U] = static_cast<std::uint8_t>(scale & 0xffU);
+        table[block * 34U + 1U] = static_cast<std::uint8_t>(scale >> 8U);
+        for (unsigned c = 0U; c < 32U; ++c) table[block * 34U + 2U + c] = static_cast<std::uint8_t>(code(rng));
+    }
+    const Q8Rows head{table.data(), ids, width};
+    expect(head.valid(), "the Q8_0 head fixture is a valid table");
+    // The statement, written independently: blocks in order, each scale times its column-order partial sum.
+    const auto oracle = [&](const float* x, std::uint32_t id) {
+        float sum = 0.0F;
+        for (std::uint32_t b = 0U; b < width / 32U; ++b) {
+            const auto* block = table.data() + (std::size_t{id} * (width / 32U) + b) * 34U;
+            float part = 0.0F;
+            for (std::uint32_t c = 0U; c < 32U; ++c)
+                part += static_cast<float>(static_cast<std::int8_t>(block[2U + c])) * x[b * 32U + c];
+            const auto half = static_cast<std::uint16_t>(block[0] | (block[1] << 8U));
+            sum += strix::weight::ieee_half::decode(half) * part;
+        }
+        return sum;
+    };
+    for (const unsigned count : {1U, 7U, 8U, 9U, 16U, 17U}) {
+        std::vector<float> hidden(std::size_t{count} * width), logits(std::size_t{count} * ids, -7.0F);
+        for (auto& x : hidden) x = normal(rng);
+        unsigned launches = 0U, covered = 0U;
+        std::size_t elements = 0U;
+        q8_head_launches(count, [&](unsigned first, unsigned take) {
+            expect(first == covered && take >= 1U && take <= Q8HeadRows::kRows, "launches cover the rows in order");
+            const Q8HeadRows launch{head, hidden.data() + std::size_t{first} * width,
+                                    logits.data() + std::size_t{first} * ids, take};
+            for (std::uint32_t id = 0U; id < ids; ++id) launch(id);
+            elements += ids;  // one element per id: the table is read once by this launch
+            covered += take;
+            ++launches;
+        });
+        expect(covered == count && launches == (count + Q8HeadRows::kRows - 1U) / Q8HeadRows::kRows,
+               "a call takes ceil(rows / kRows) launches");
+        // The regression: the element count does not grow with the hidden rows of a launch (it was rows * ids, one
+        // full pass over the table per hidden row).
+        expect(elements == std::size_t{launches} * ids, "one table pass per launch");
+        bool exact = true;
+        for (unsigned row = 0U; row < count; ++row)
+            for (std::uint32_t id = 0U; id < ids; ++id)
+                exact = exact && std::bit_cast<std::uint32_t>(logits[std::size_t{row} * ids + id]) ==
+                                     std::bit_cast<std::uint32_t>(oracle(hidden.data() + std::size_t{row} * width, id));
+        expect(exact, "each logit is the scalar statement, bit for bit, at any row count");
+    }
+    // A row's logits do not depend on its neighbours in the launch.
+    std::vector<float> hidden(std::size_t{8U} * width), together(std::size_t{8U} * ids), alone(ids);
+    for (auto& x : hidden) x = normal(rng);
+    const Q8HeadRows all{head, hidden.data(), together.data(), 8U};
+    for (std::uint32_t id = 0U; id < ids; ++id) all(id);
+    bool same = true;
+    for (unsigned row = 0U; row < 8U; ++row) {
+        const Q8HeadRows one{head, hidden.data() + std::size_t{row} * width, alone.data(), 1U};
+        for (std::uint32_t id = 0U; id < ids; ++id) one(id);
+        same = same && std::memcmp(alone.data(), together.data() + std::size_t{row} * ids, ids * sizeof(float)) == 0;
+    }
+    expect(same, "a row scored alone equals the row scored in a full launch");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Tables read in place in their checkpoint layout (TableRows): the embedding of a target whose token_embd.weight is
+// not Q8_0, and its head. The oracle decodes whole blocks the way the formats are laid out (sub-block loops), written
+// without the per-value decoders the functors call.
+float half_value(const std::uint8_t* p) {
+    return strix::weight::ieee_half::decode(static_cast<std::uint16_t>(p[0] | (p[1] << 8U)));
+}
+void oracle_q5_1(const std::uint8_t* b, float* y) {
+    const float d = half_value(b), m = half_value(b + 2);
+    const std::uint32_t qh = std::uint32_t{b[4]} | (std::uint32_t{b[5]} << 8U) | (std::uint32_t{b[6]} << 16U) |
+                             (std::uint32_t{b[7]} << 24U);
+    for (unsigned j = 0U; j < 16U; ++j) {
+        const std::uint32_t lo = (b[8U + j] & 0x0fU) | (((qh >> j) & 1U) << 4U);
+        const std::uint32_t hi = (static_cast<std::uint32_t>(b[8U + j]) >> 4U) | (((qh >> (j + 16U)) & 1U) << 4U);
+        y[j] = static_cast<float>(lo) * d + m;
+        y[j + 16U] = static_cast<float>(hi) * d + m;
+    }
+}
+void oracle_q4_k(const std::uint8_t* b, float* y) {
+    const float d = half_value(b), dmin = half_value(b + 2);
+    const std::uint8_t* scales = b + 4;
+    const std::uint8_t* q = b + 16;
+    for (unsigned pair = 0U; pair < 4U; ++pair, q += 32) {
+        for (unsigned side = 0U; side < 2U; ++side) {
+            const unsigned j = pair * 2U + side;
+            int sc = 0, mn = 0;
+            if (j < 4U) {
+                sc = scales[j] & 63;
+                mn = scales[j + 4U] & 63;
+            } else {
+                sc = (scales[j + 4U] & 0x0f) | ((scales[j - 4U] >> 6) << 4);
+                mn = (scales[j + 4U] >> 4) | ((scales[j] >> 6) << 4);
+            }
+            for (unsigned l = 0U; l < 32U; ++l) {
+                const int code = side == 0U ? q[l] & 0x0f : q[l] >> 4;
+                y[j * 32U + l] = d * static_cast<float>(sc * code) - dmin * static_cast<float>(mn);
+            }
+        }
+    }
+}
+void oracle_q6_k(const std::uint8_t* b, float* y) {
+    const float d = half_value(b + 208);
+    const auto* sc = reinterpret_cast<const std::int8_t*>(b + 192);
+    for (unsigned half = 0U; half < 2U; ++half) {
+        const std::uint8_t* ql = b + half * 64U;
+        const std::uint8_t* qh = b + 128U + half * 32U;
+        for (unsigned l = 0U; l < 32U; ++l) {
+            const unsigned is = half * 8U + l / 16U;
+            const int q1 = ((ql[l] & 0x0f) | (((qh[l] >> 0) & 3) << 4)) - 32;
+            const int q2 = ((ql[l + 32U] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            const int q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+            const int q4 = ((ql[l + 32U] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+            y[half * 128U + l] = d * static_cast<float>(sc[is] * q1);
+            y[half * 128U + l + 32U] = d * static_cast<float>(sc[is + 2U] * q2);
+            y[half * 128U + l + 64U] = d * static_cast<float>(sc[is + 4U] * q3);
+            y[half * 128U + l + 96U] = d * static_cast<float>(sc[is + 6U] * q4);
+        }
+    }
+}
+
+struct TableFixture {
+    TableFormat format;
+    std::uint32_t ggml_type;
+    std::vector<std::uint8_t> bytes;
+    std::vector<float> dense;  // [rows][width], the oracle's values
+};
+// Random blocks of each layout with finite FP16 scales; BF16 / FP16 / FP32 elements are finite values.
+TableFixture table_fixture(TableFormat format, std::uint32_t ggml_type, std::uint32_t rows, std::uint32_t width,
+                           std::mt19937& rng) {
+    TableFixture f{format, ggml_type, std::vector<std::uint8_t>(TableRows::byte_size(format, rows, width)),
+                   std::vector<float>(std::size_t{rows} * width)};
+    constexpr std::array<std::uint16_t, 6U> halves{0x3c00U, 0x3800U, 0xbc00U, 0x2e66U, 0x0000U, 0x3555U};
+    const auto put_half = [&](std::uint8_t* at) {
+        const auto h = halves[rng() % halves.size()];
+        at[0] = static_cast<std::uint8_t>(h & 0xffU);
+        at[1] = static_cast<std::uint8_t>(h >> 8U);
+    };
+    for (auto& byte : f.bytes) byte = static_cast<std::uint8_t>(rng() & 0xffU);
+    const std::uint32_t values = TableRows::block_values(format), block = TableRows::block_bytes(format);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    for (std::size_t b = 0U; b < f.bytes.size() / block; ++b) {
+        auto* at = f.bytes.data() + b * block;
+        float* y = f.dense.data() + b * values;
+        switch (format) {
+        case TableFormat::q8_0:
+            put_half(at);
+            for (unsigned c = 0U; c < 32U; ++c)
+                y[c] = half_value(at) * static_cast<float>(static_cast<std::int8_t>(at[2U + c]));
+            break;
+        case TableFormat::q5_1:
+            put_half(at);
+            put_half(at + 2);
+            oracle_q5_1(at, y);
+            break;
+        case TableFormat::q4_k:
+            put_half(at);
+            put_half(at + 2);
+            oracle_q4_k(at, y);
+            break;
+        case TableFormat::q6_k:
+            put_half(at + 208);
+            oracle_q6_k(at, y);
+            break;
+        case TableFormat::bf16: {
+            const auto bits = to_bf16(normal(rng));
+            at[0] = static_cast<std::uint8_t>(bits & 0xffU);
+            at[1] = static_cast<std::uint8_t>(bits >> 8U);
+            y[0] = std::bit_cast<float>(std::uint32_t{bits} << 16U);
+            break;
+        }
+        case TableFormat::f16:
+            put_half(at);
+            y[0] = half_value(at);
+            break;
+        case TableFormat::f32: {
+            const float value = normal(rng);
+            std::memcpy(at, &value, sizeof(value));
+            y[0] = value;
+            break;
+        }
+        }
+    }
+    return f;
+}
+bool same_bits(float a, float b) { return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b); }
+
+void test_table_rows() {
+    constexpr std::uint32_t ids = 11U, width = 512U;  // two 256-blocks, sixteen 32-blocks per row
+    std::mt19937 rng(29U);
+    struct Kind {
+        TableFormat format;
+        std::uint32_t ggml_type;
+        std::uint32_t values, bytes;
+    };
+    constexpr std::array<Kind, 7U> kinds{{{TableFormat::q8_0, 8U, 32U, 34U}, {TableFormat::q5_1, 7U, 32U, 24U},
+                                          {TableFormat::q4_k, 12U, 256U, 144U}, {TableFormat::q6_k, 14U, 256U, 210U},
+                                          {TableFormat::bf16, 30U, 1U, 2U}, {TableFormat::f16, 1U, 1U, 2U},
+                                          {TableFormat::f32, 0U, 1U, 4U}}};
+    TableFormat unread{};
+    expect(!table_format_of_ggml(2U, unread) && !table_format_of_ggml(13U, unread) && !table_format_of_ggml(15U, unread),
+           "a tensor type the view does not read is refused");
+    for (const auto& kind : kinds) {
+        TableFormat format{};
+        expect(table_format_of_ggml(kind.ggml_type, format) && format == kind.format, "the GGML type names the format");
+        expect(TableRows::block_values(format) == kind.values && TableRows::block_bytes(format) == kind.bytes &&
+               TableRows::byte_size(format, ids, width) == std::uint64_t{ids} * (width / kind.values) * kind.bytes,
+               "block geometry of the format");
+        const auto f = table_fixture(format, kind.ggml_type, ids, width, rng);
+        const TableRows table{f.bytes.data(), ids, width, format};
+        expect(table.valid(), "the table fixture is valid");
+        expect(!TableRows{f.bytes.data(), ids, width + 8U, format}.valid() || kind.values == 1U,
+               "a row that is not whole blocks is not a table");
+        // Every value is the checkpoint's decoded value, bit for bit.
+        bool exact = true;
+        for (std::uint32_t r = 0U; r < ids; ++r)
+            for (std::uint32_t c = 0U; c < width; ++c)
+                exact = exact && same_bits(table.value(r, c), f.dense[std::size_t{r} * width + c]);
+        if (!exact) std::fprintf(stderr, "  format %s\n", table_format_name(format));
+        expect(exact, "a table value is the block decode of its layout, bit for bit");
+        // The embedding block: row 0 the anchor's row, the others the fill token's row.
+        constexpr unsigned block_rows = 4U;
+        constexpr std::uint32_t anchor = 7U, fill = 3U;
+        std::vector<float> block(std::size_t{block_rows} * width, -1.0F);
+        run(block.size(), TableEmbedBlock{table, anchor, fill, width, block.data()});
+        bool rows_ok = true;
+        for (unsigned r = 0U; r < block_rows; ++r)
+            rows_ok = rows_ok && std::memcmp(block.data() + std::size_t{r} * width,
+                                             f.dense.data() + std::size_t{r == 0U ? anchor : fill} * width,
+                                             width * sizeof(float)) == 0;
+        expect(rows_ok, "the embedding block holds the anchor's row then the fill token's rows");
+        // Lanes: each lane's block starts with its own anchor.
+        std::array<LaneInput, 3U> lanes{};
+        lanes[0].anchor = 2U;
+        lanes[1].anchor = 10U;
+        lanes[2].anchor = 0U;
+        std::vector<float> batch(lanes.size() * block.size(), -1.0F);
+        run(batch.size(), TableEmbedBlocks{TableEmbedBlock{table, 0U, fill, width, batch.data()}, lanes.data(), block_rows});
+        bool lanes_ok = true;
+        for (std::size_t lane = 0U; lane < lanes.size(); ++lane)
+            for (unsigned r = 0U; r < block_rows; ++r)
+                lanes_ok = lanes_ok && std::memcmp(batch.data() + (lane * block_rows + r) * width,
+                                                   f.dense.data() + std::size_t{r == 0U ? lanes[lane].anchor : fill} * width,
+                                                   width * sizeof(float)) == 0;
+        expect(lanes_ok, "batched embedding blocks start with each lane's anchor");
+        // The head: per 32-column group a column-order partial sum, the groups summed in order.
+        std::normal_distribution<float> normal(0.0F, 1.0F);
+        for (const unsigned count : {1U, 5U, 8U}) {
+            std::vector<float> hidden(std::size_t{count} * width), logits(std::size_t{count} * ids, -7.0F);
+            for (auto& x : hidden) x = normal(rng);
+            const TableHeadRows launch{table, hidden.data(), logits.data(), count};
+            for (std::uint32_t id = 0U; id < ids; ++id) launch(id);
+            bool head_ok = true;
+            for (unsigned r = 0U; r < count; ++r)
+                for (std::uint32_t id = 0U; id < ids; ++id) {
+                    float sum = 0.0F;
+                    for (std::uint32_t g = 0U; g < width / 32U; ++g) {
+                        float part = 0.0F;
+                        for (std::uint32_t c = 0U; c < 32U; ++c)
+                            part += f.dense[std::size_t{id} * width + g * 32U + c] *
+                                    hidden[std::size_t{r} * width + g * 32U + c];
+                        sum += part;
+                    }
+                    head_ok = head_ok && same_bits(logits[std::size_t{r} * ids + id], sum);
+                }
+            expect(head_ok, "a head logit is the grouped dot product of the decoded row, bit for bit");
+        }
+        if (format == TableFormat::q8_0) {
+            // The Q8_0 table through either view: the same embedding bits.
+            std::vector<float> q8(block.size(), -2.0F);
+            run(q8.size(), Q8EmbedBlock{table.q8(), anchor, fill, width, q8.data()});
+            expect(std::memcmp(q8.data(), block.data(), block.size() * sizeof(float)) == 0,
+                   "a Q8_0 table embeds to the bits of the Q8_0 view");
+        }
+    }
+}
+
+// The shortlist plane over a head read in place: a candidate's logit is the full head's logit of the same (row, id),
+// every other id holds the masked value, and an empty tail slot scores nothing.
+void test_shortlist_head_rows() {
+    constexpr std::uint32_t vocab = 64U, width = 512U, static_rows = 24U, tail_rows = 6U;
+    constexpr unsigned count = 5U;
+    std::mt19937 rng(31U);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<float> hidden(std::size_t{count} * width);
+    for (auto& x : hidden) x = normal(rng);
+    // Tail slots: two control ids, two hot-rare ids, two empty slots (one in the middle).
+    const std::array<std::uint32_t, tail_rows> tail{60U, 61U, kShortlistNoToken, 33U, 47U, kShortlistNoToken};
+    const ShortlistIds ids{static_rows, tail_rows, vocab, tail.data()};
+    expect(ids.candidates() == static_rows + tail_rows && ids.id(3U) == 3U && ids.id(static_rows + 3U) == 33U,
+           "candidate index -> id");
+    const auto candidate = [&](std::uint32_t id) {
+        return id < static_rows || std::find(tail.begin(), tail.end(), id) != tail.end();
+    };
+    const auto masked = std::bit_cast<std::uint32_t>(shortlist_masked_logit());
+    expect(std::isfinite(shortlist_masked_logit()) && shortlist_masked_logit() == -std::numeric_limits<float>::max(),
+           "the masked logit is finite and below every score");
+    const auto judge = [&](const std::vector<float>& plane, const std::vector<float>& full, const char* what) {
+        bool ok = true;
+        for (unsigned r = 0U; r < count; ++r)
+            for (std::uint32_t id = 0U; id < vocab; ++id) {
+                const auto got = std::bit_cast<std::uint32_t>(plane[std::size_t{r} * vocab + id]);
+                ok = ok && got == (candidate(id) ? std::bit_cast<std::uint32_t>(full[std::size_t{r} * vocab + id]) : masked);
+            }
+        expect(ok, what);
+    };
+    for (const auto& [format, ggml] : {std::pair{TableFormat::q8_0, 8U}, std::pair{TableFormat::q4_k, 12U},
+                                       std::pair{TableFormat::q6_k, 14U}, std::pair{TableFormat::bf16, 30U}}) {
+        const auto f = table_fixture(format, ggml, vocab, width, rng);
+        const TableRows table{f.bytes.data(), vocab, width, format};
+        std::vector<float> full(std::size_t{count} * vocab), plane(full.size(), 123.0F);
+        if (format == TableFormat::q8_0) {
+            const Q8HeadRows head{table.q8(), hidden.data(), full.data(), count};
+            for (std::uint32_t id = 0U; id < vocab; ++id) head(id);
+        } else {
+            const TableHeadRows head{table, hidden.data(), full.data(), count};
+            for (std::uint32_t id = 0U; id < vocab; ++id) head(id);
+        }
+        run(std::size_t{count} * (vocab - static_rows), MaskShortlistTail{plane.data(), static_rows, vocab});
+        if (format == TableFormat::q8_0)
+            run(ids.candidates(), Q8ShortlistHeadRows{Q8HeadRows{table.q8(), hidden.data(), plane.data(), count}, ids});
+        else
+            run(ids.candidates(), TableShortlistHeadRows{TableHeadRows{table, hidden.data(), plane.data(), count}, ids});
+        judge(plane, full, "a shortlist pass scores its candidates with the full head's bits and masks the rest");
+        // A head image that scores row windows into compact buffers: the two scatters place the same plane.
+        std::vector<float> statics(std::size_t{count} * static_rows), tails(std::size_t{count} * tail_rows, 9.0F);
+        for (unsigned r = 0U; r < count; ++r) {
+            for (std::uint32_t id = 0U; id < static_rows; ++id)
+                statics[std::size_t{r} * static_rows + id] = full[std::size_t{r} * vocab + id];
+            for (std::uint32_t t = 0U; t < tail_rows; ++t)
+                if (tail[t] != kShortlistNoToken) tails[std::size_t{r} * tail_rows + t] = full[std::size_t{r} * vocab + tail[t]];
+        }
+        std::vector<float> scattered(full.size(), 123.0F);
+        run(std::size_t{count} * (vocab - static_rows), MaskShortlistTail{scattered.data(), static_rows, vocab});
+        run(statics.size(), ScatterShortlistStatic{statics.data(), scattered.data(), static_rows, vocab});
+        run(tails.size(), ScatterShortlistTail{tails.data(), scattered.data(), ids});
+        judge(scattered, full, "window scores scatter to the same plane; an empty slot stores nothing");
+    }
+    // The tail id list follows its updates.
+    struct Update {
+        std::uint32_t row, token;
+    };
+    std::array<std::uint32_t, tail_rows> list = tail;
+    const std::array<Update, 3U> updates{{{2U, 50U}, {3U, kShortlistNoToken}, {5U, 41U}}};
+    run(updates.size(), StoreShortlistTailIds<Update>{updates.data(), list.data()});
+    expect(list == std::array<std::uint32_t, tail_rows>{60U, 61U, 50U, kShortlistNoToken, 47U, 41U},
+           "tail updates rewrite their rows only");
+}
+
 }  // namespace
 
 int main() {
+    test_q8_head_rows();
+    test_table_rows();
+    test_shortlist_head_rows();
     test_block_row_window();
     test_block_key_splits();
     test_draft_graph_metadata();

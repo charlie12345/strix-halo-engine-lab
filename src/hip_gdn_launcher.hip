@@ -35,6 +35,7 @@ static_assert(strix::gdn_row_span_cohort_max_segments >= strix::kCohortOperatorM
 #include "ops/recur/gated_delta_prologue.hpp"
 #include "ops/recur/gated_delta_projection_tile.hpp"
 #include "ops/recur/gated_delta_chunk_plan.hpp"
+#include "ops/recur/gated_delta_core_grid.hpp"
 #include "ops/recur/gated_delta_rows.hpp"
 #include "ops/recur/gated_delta_step.hpp"
 #include "ops/recur/gated_delta_input16_rows.hpp"
@@ -4483,6 +4484,19 @@ void qpf2k_core_launch(const void* kernel, std::uint32_t blocks, unsigned thread
         ? hipLaunchCooperativeKernel(kernel, dim3(blocks), dim3(threads), args, 0, stream)
         : hipLaunchKernel(kernel, dim3(blocks), dim3(threads), args, 0, stream), what);
 }
+// STRIX_QPF2K_GDN_CORE_PAIRWISE=1 (default OFF) requests pairwise grid admission of the fused core
+// (ops/recur/gated_delta_core_grid.hpp): on a plain launch the grid may exceed the co-resident capacity, because a
+// block only ever waits for the other half of its value head and arrival tickets make the halves consecutive. A model
+// with more value heads than half the capacity (two blocks per head) otherwise runs the unfused row kernels. Same
+// kernels and per-row arithmetic as a whole-grid launch. It stays opt-in until a same-build device receipt shows
+// logits and state bit-identical to the unfused kernels and an ABAB shows a win. Off under the baseline and
+// STRIX_QPF2K_DEFAULTS=0; the cooperative launch (STRIX_QPF2K_GDN_COOP_LAUNCH=1) and the witness core keep
+// whole-grid admission.
+bool qpf2k_gdn_core_pairwise() {
+    static const bool on = strix::envcfg::flag("STRIX_QPF2K_GDN_CORE_PAIRWISE", false) &&
+        qpf2k::long_context_item_enabled("STRIX_QPF2K_GDN_CORE_PAIRWISE", false);
+    return on;
+}
 // Keep the historical admission in both modes so only the launch call changes. Capacity (co-resident blocks)
 // is computed once per process (one device per engine process) and compared with every call's block count.
 template <GdnRecurrentStorage S, unsigned G, unsigned Opt = kQpf2kKrOpt<G>, bool F16 = false>
@@ -4516,22 +4530,41 @@ bool qpf2k_core_fits(std::uint32_t blocks) {
     // Opt 6 (post-order tree) for the 4-column core and for the dispatched kernels (Nan 1 / 2); Opt 2 for the default Nan 3
     constexpr unsigned Waves = Cc == 4U ? 2U : kQpf2kCoreWaves, Chunk = Rows != 0U ? Rows : Cc == 4U ? 4U : 8U,
         Opt = (Cc == 4U || Nan == 1U || Nan == 2U ? 6U : 2U) | OptBits;
-    static const bool fits = [&] {
-        int device = 0, cooperative = 0, units = 0, per_unit = 0;
-        if (hipGetDevice(&device) != hipSuccess) return false;
-        if (hipDeviceGetAttribute(&cooperative, hipDeviceAttributeCooperativeLaunch, device) != hipSuccess || !cooperative) return false;
-        if (hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount, device) != hipSuccess) return false;
-        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_unit,
+    // As qpf2k_kr_fits: the device capacity of this kernel form is cached once per process and every call's block
+    // count is admitted against it (owners may alternate models with different value-head counts). An unknown
+    // capacity declines without a line, as before; the residency line is printed once per distinct block count.
+    struct Capacity { int units = 0, per_unit = 0; std::uint64_t blocks = 0U; };
+    static const Capacity capacity = [] {
+        Capacity c;
+        int device = 0, cooperative = 0;
+        if (hipGetDevice(&device) != hipSuccess) return Capacity{};
+        if (hipDeviceGetAttribute(&cooperative, hipDeviceAttributeCooperativeLaunch, device) != hipSuccess || !cooperative) return Capacity{};
+        if (hipDeviceGetAttribute(&c.units, hipDeviceAttributeMultiprocessorCount, device) != hipSuccess) return Capacity{};
+        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&c.per_unit,
                 reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, Cc, Waves, Chunk, Opt, false, Lean, Nan, F16, Compact>),
-                static_cast<int>(Waves * 32U), 0) != hipSuccess) return false;
-        if (units < 1 || per_unit < 1) return false;
-        const bool ok = static_cast<std::uint64_t>(units) * static_cast<std::uint64_t>(per_unit) >= blocks;
+                static_cast<int>(Waves * 32U), 0) != hipSuccess) return Capacity{};
+        if (c.units < 1 || c.per_unit < 1) return Capacity{};
+        c.blocks = static_cast<std::uint64_t>(c.units) * static_cast<std::uint64_t>(c.per_unit);
+        return c;
+    }();
+    if (capacity.blocks == 0U) return false;
+    const auto grid = ops::recur::gdn_core::core_grid(capacity.blocks, blocks, qpf2k_gdn_coop_launch(), qpf2k_gdn_core_pairwise());
+    const bool ok = grid != ops::recur::gdn_core::CoreGrid::declined;
+    static std::mutex printed_mutex;
+    static std::vector<std::uint32_t> printed;
+    bool first = false;
+    {
+        const std::lock_guard<std::mutex> lock(printed_mutex);
+        first = std::find(printed.begin(), printed.end(), blocks) == printed.end();
+        if (first) printed.push_back(blocks);
+    }
+    if (first)
         std::fprintf(stderr, "QPF2K GDN core residency (%u columns per lane group, nan %u%s%s): units %d blocks/unit %d need %u -> %s\n", Cc,
             Nan, Rows != 16U ? "" : (OptBits & 2048U) != 0U ? ", chunk 16 single stage unpadded" : ", chunk 16 single stage",
-            Compact ? ", BF16 workspace" : "", units, per_unit, blocks, ok ? "fused core" : Rows == 16U ? "not this variant" : "unfused kernels");
-        return ok;
-    }();
-    return fits;
+            Compact ? ", BF16 workspace" : "", capacity.units, capacity.per_unit, blocks,
+            grid == ops::recur::gdn_core::CoreGrid::pairwise ? "fused core (pairwise grid: more blocks than fit at once)"
+            : ok ? "fused core" : Rows == 16U ? "not this variant" : "unfused kernels");
+    return ok;
 }
 // The decay-NaN dispatch core (lean, 2 columns, Nan 1 / 2) in the workspace format of the call. The BF16 workspace
 // (STRIX_GDN_PREFILL_BF16_WORKSPACE, opt-in) is instantiated for these cores only, the default parts route; under it

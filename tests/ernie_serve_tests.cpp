@@ -7,10 +7,12 @@
 // with pair::cohort_config) on a host pair-slot fixture, with and without lone-lane speculation.
 #include "ernie/serve/session_service.hpp"
 #include "strix/ernie/pair_speculation.hpp"
+#include "strix/ernie/rot_lut.hpp"
 #include "strix/env_arms.hpp"
 #include "strix/profile/decline.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -83,6 +85,170 @@ void shell_tests(const std::filesystem::path& root) {
           contains(serial_config, "\"draft\":{\"value\":\"off\",\"origin\":\"cli-opt-out\"}"), "explicit single-slot plan");
     const auto long_context = e::parse_options(std::vector<std::string>{"--ctx", "65536"});
     check(long_context.slots == 1U, "long contexts keep the original per-rank memory bound");
+    // Packed pair rounds are the default wherever they apply: the layer pair with two or more slots. Every other
+    // geometry keeps one row per pass, and `off` restores it on the pair.
+    {
+        const auto parse = [](std::vector<std::string> args) { return e::parse_options(args); };
+        const auto pair_default = parse({});
+        check(pair_default.world == 2U && pair_default.slots == 8U && pair_default.pair_decode_batch &&
+                  !pair_default.pair_decode_batch_given && pair_default.pair_decode_shape == "grouped",
+              "the layer pair packs its decode rounds by default");
+        const auto config = e::effective_config(pair_default).dump();
+        check(contains(config, "\"pair_decode_batch\":true") && contains(config, "\"pair_decode_shape\":\"grouped\"") &&
+                  contains(config, "shared CohortSession over packed pair decode rounds"),
+              "the effective config reports the packed default: " + config);
+        const auto off = parse({"--pair-decode-batch", "off"});
+        check(!off.pair_decode_batch && off.pair_decode_batch_given &&
+                  contains(e::effective_config(off).dump(), "\"pair_decode_batch\":false") &&
+                  contains(e::effective_config(off).dump(), "one physical decode row per pass"),
+              "--pair-decode-batch off restores the per-lane forward");
+        check(!parse({"--slots", "1"}).pair_decode_batch && !parse({"--world", "1"}).pair_decode_batch &&
+                  !parse({"--world", "1", "--slots", "8"}).pair_decode_batch && !parse({"--ctx", "65536"}).pair_decode_batch &&
+                  parse({"--slots", "2"}).pair_decode_batch && parse({"--ctx", "65536", "--slots", "4"}).pair_decode_batch,
+              "one slot, one node and the long-context single slot keep the unpacked route");
+        check(parse({"--pair-decode-shape", "auto"}).pair_decode_shape == "auto" &&
+                  parse({"--pair-decode-shape", "rotated"}).pair_decode_shape == "rotated",
+              "the default packed plan admits the explicit decode shapes");
+        // Greedy requests read ids, not score rows, unless the operator restores the score wire.
+        check(pair_default.pair.greedy_id_only && contains(config, "\"greedy_scores\":\"ids only\"") &&
+                  e::LeaderAssets{}.greedy_id_only,
+              "greedy requests take the ID wire by default: " + config);
+        const auto scores = parse({"--greedy-id-only", "0"});
+        check(!scores.pair.greedy_id_only && contains(e::effective_config(scores).dump(), "\"greedy_scores\":\"full scores\""),
+              "--greedy-id-only 0 restores full greedy score rows");
+        check(!parse({"--profile", "exact", "--greedy-id-only", "0"}).pair.greedy_id_only &&
+                  parse({"--profile", "exact"}).pair.greedy_id_only && parse({"--profile", "exact"}).pair_decode_batch,
+              "EXACT keeps both exact schedules and both off switches");
+    }
+    // The prefill tiles on the served routes. They are FAST / TURBO cells, and the shared ladder rule keeps them off
+    // until a timing receipt covers the regime: the served default reports the incumbent prefill and names the three
+    // declines. The benchmark opt-in runs them on the pair; one node with resident reuse or sessions keeps exact rows.
+    {
+        const auto parse = [](std::vector<std::string> args) { return e::parse_options(args); };
+        const auto tiles = [](const e::Options& o) {
+            return std::array{o.pair.decoded_tile, o.pair.prompt_e4m3_f16, o.pair.index_bf16};
+        };
+        const auto on = std::array{true, true, true}, off = std::array{false, false, false};
+        for (const auto& args : {std::vector<std::string>{}, std::vector<std::string>{"--profile", "turbo"}}) {
+            const auto served = parse(args);
+            const auto config = e::effective_config(served).dump();
+            check(tiles(served) == off && pr::prompt_program(served.pair) == 0U && !served.pair.approximate_prefill() &&
+                      contains(config, "\"decoded_tile\":false") && contains(config, "\"prompt_e4m3_f16\":false") &&
+                      contains(config, "\"index_bf16\":false") && contains(config, "unmeasured regime") &&
+                      served.pair.product.declines().size() == 3U,
+                  "without a timing receipt the served FAST / TURBO default keeps the incumbent prefill: " + config);
+        }
+        const auto bench = parse({"--allow-pending"});
+        const auto bench_config = e::effective_config(bench).dump();
+        check(tiles(bench) == on && pr::prompt_program(bench.pair) != 0U && contains(bench_config, "\"decoded_tile\":true") &&
+                  contains(bench_config, "\"prompt_e4m3_f16\":true") && contains(bench_config, "\"index_bf16\":true"),
+              "the benchmark opt-in runs the three prefill tiles on the layer pair: " + bench_config);
+        const auto pair_exact = parse({"--profile", "exact", "--allow-pending"});
+        const auto exact_config = e::effective_config(pair_exact).dump();
+        check(tiles(pair_exact) == off && pr::prompt_program(pair_exact.pair) == 0U &&
+                  contains(exact_config, "\"decoded_tile\":false") && contains(exact_config, "\"prompt_e4m3_f16\":false") &&
+                  contains(exact_config, "\"index_bf16\":false") && contains(exact_config, "\"prefill_program\":\"0\""),
+              "EXACT keeps the checkpoint-order prefill on the pair: " + exact_config);
+        const auto pair_off = parse({"--allow-pending", "--decoded-tile", "0", "--prompt-e4m3-f16", "0", "--index-bf16", "0"});
+        check(tiles(pair_off) == off && pr::prompt_program(pair_off.pair) == 0U && !pair_off.pair.approximate_prefill(),
+              "the three off switches restore the incumbent FAST prefill");
+        check(tiles(parse({"--allow-pending", "--decoded-tile", "0"})) == std::array{false, true, true} &&
+                  contains(e::effective_config(parse({"--allow-pending", "--decoded-tile", "0"})).dump(), "\"index_bf16\":false"),
+              "index_bf16 has no effect without the flash attend and is reported so");
+        // The rot-lut route of the effective config: no pack requested, no I/O.
+        check(contains(bench_config, "\"rot_lut\":{") && contains(bench_config, "\"requested\":false") &&
+                  contains(e::rot_lut_status(bench, "").dump(), "\"status\":\"off\""),
+              "the effective config reports the rot-lut route, off without a pack: " + bench_config);
+        {
+            namespace rot_family = strix::ernie::rot_lut_family;
+            rot_family::Binding bound;
+            bound.pack = std::make_shared<const strix::weight::LowbitPack>();
+            bound.summary.tag = "rot-lut6-g32-v1@0123456789abcdef";
+            bound.summary.first_gate = "fast";
+            bound.stage_forms = rot_family::stage_bit(rot_family::Stage::head);
+            bound.bound[static_cast<std::size_t>(rot_family::Stage::head)] = 1U;
+            const auto layer = e::rot_lut_status(bench, "head.pack", &bound).dump();
+            const auto node = e::rot_lut_status(parse({"--world", "1"}), "head.pack", &bound).dump();
+            const auto tensor = e::rot_lut_status(parse({"--pair-layout", "tensor"}), "head.pack", &bound).dump();
+            const auto exact = e::rot_lut_status(pair_exact, "head.pack", &bound).dump();
+            check(contains(layer, "\"status\":\"bound\"") && contains(layer, "\"stage\":\"head\"") &&
+                      contains(layer, "\"bound_rank\":1") && contains(layer, "\"pack\":\"head.pack\"") &&
+                      contains(layer, "\"tag\":\"rot-lut6-g32-v1@0123456789abcdef\"") && contains(layer, "\"verified\":true") &&
+                      contains(node, "\"bound_rank\":0") && contains(tensor, "\"status\":\"declined\"") &&
+                      contains(exact, "\"status\":\"refused\""),
+                  "a requested pack reports its stage and rank, the tensor pair's decline and the EXACT refusal: " + layer +
+                      tensor + exact);
+            bound.summary.first_gate = "turbo";
+            check(contains(e::rot_lut_status(bench, "head.pack", &bound).dump(), "\"status\":\"refused\""),
+                  "a 4-bit pack is refused under FAST");
+            bound.summary.first_gate = "fast";
+            bound.bound[static_cast<std::size_t>(rot_family::Stage::head)] = 0U;
+            check(contains(e::rot_lut_status(bench, "dense.pack", &bound).dump(), "\"status\":\"declined\""),
+                  "a pack without a consumed head never reports a bound head");
+            check(contains(e::rot_lut_status(bench, (root / "missing.pack").string()).dump(), "\"status\":\"refused\"") &&
+                      contains(e::rot_lut_status(bench, "").dump(), "\"tag\":null"),
+                  "a missing pack is refused and an absent pack has no tag");
+        }
+        const auto one = parse({"--world", "1"});
+        check(tiles(one) == off && e::prefix_cache_status(one).active &&
+                  contains(e::effective_config(one).dump(), "\"prefix_cache\":true"),
+              "one node keeps exact KV rows and resident reuse by default");
+        const auto one_asked = parse({"--world", "1", "--decoded-tile", "1"});
+        check(one_asked.pair.decoded_tile && !e::prefix_cache_status(one_asked).active &&
+                  contains(e::prefix_cache_status(one_asked).reason, "approximate prefill"),
+              "an explicit tile request on one node keeps its effect: reuse is reported off");
+        bool refused = false;
+        try { (void)parse({"--world", "1", "--decoded-tile", "1", "--session-cache-mb", "8"}); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "an explicit tile request cannot enter named exact-session retention");
+        refused = false;
+        try { (void)parse({"--profile", "exact", "--index-bf16", "1"}); } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "EXACT refuses the BF16 index scores");
+    }
+    // The served pair layout: the layer pair is the default; tensor is one lane on both ranks, by option.
+    {
+        const auto parse = [](std::vector<std::string> args) { return e::parse_options(args); };
+        const auto layout = [](const e::Options& o) {
+            const auto config = e::effective_config(o).dump();
+            return contains(config, "\"pair_layout\":{\"value\":\"tensor\"") ? std::string("tensor")
+                 : contains(config, "\"pair_layout\":{\"value\":\"layer-cut\"") ? std::string("layer-cut")
+                 : contains(config, "\"pair_layout\":{\"value\":\"one-node\"") ? std::string("one-node") : config;
+        };
+        const auto served = parse({});
+        check(!served.tensor_pair && served.pair_layout == "layer-cut" && served.slots == e::kCohortSlots &&
+                  layout(served) == "layer-cut" && std::string_view(e::tensor_pair_refusal(served)) == "serves one lane (--slots 1)",
+              "the served default is the layer pair with its resident lanes: " + layout(served));
+        for (const auto& args : {std::vector<std::string>{"--pair-layout", "tensor"}, std::vector<std::string>{"--tp"},
+                                 std::vector<std::string>{"--pair-layout", "tensor", "--slots", "1", "--rank", "1"},
+                                 std::vector<std::string>{"--tp", "--profile", "exact"},
+                                 std::vector<std::string>{"--tp", "--prompt-e4m3-f16", "1"}}) {
+            const auto tp = parse(args);
+            check(tp.tensor_pair && tp.slots == 1U && !tp.pair_decode_batch && !tp.lane_speculation &&
+                      layout(tp) == "tensor" && e::tensor_pair_refusal(tp) == nullptr && !e::prefix_cache_status(tp).active,
+                  "--pair-layout tensor serves one lane on both ranks: " + layout(tp));
+        }
+        check(!parse({"--tp", "--layer-cut"}).tensor_pair && parse({"--layer-cut", "--tp"}).tensor_pair,
+              "the native rank's spellings are accepted; the last one wins");
+        const auto one_lane = parse({"--pair-layout", "auto", "--slots", "1"});
+        const auto lanes = parse({"--pair-layout", "auto"});
+        const auto windows = parse({"--pair-layout", "auto", "--slots", "1", "--prefill-window", "1024"});
+        const auto tiles = parse({"--pair-layout", "auto", "--slots", "1", "--decoded-tile", "1"});
+        check(one_lane.tensor_pair && layout(one_lane) == "tensor" && !lanes.tensor_pair && lanes.slots == e::kCohortSlots &&
+                  layout(lanes) == "layer-cut" && !windows.tensor_pair && !tiles.tensor_pair && tiles.pair.decoded_tile,
+              "auto takes the tensor pair with one lane and TP-compatible options, and keeps the lanes otherwise");
+        check(!parse({"--pair-layout", "auto", "--world", "1"}).tensor_pair &&
+                  layout(parse({"--pair-layout", "auto", "--world", "1"})) == "one-node", "one node has no pair layout");
+        for (const auto& args : {std::vector<std::string>{"--tp", "--slots", "2"}, std::vector<std::string>{"--tp", "--world", "1"},
+                                 std::vector<std::string>{"--tp", "--decoded-tile", "1"},
+                                 std::vector<std::string>{"--tp", "--prefill-window", "1024"},
+                                 std::vector<std::string>{"--tp", "--pair-decode-batch", "on"},
+                                 std::vector<std::string>{"--pair-layout", "rows"}, std::vector<std::string>{"--pair-layout"}}) {
+            bool refused = false;
+            try { (void)parse(args); } catch (const std::invalid_argument&) { refused = true; }
+            check(refused, "a tensor launch the pair cannot serve is refused: " + args.back());
+        }
+        check(contains(e::usage(), "--pair-layout layer-cut|tensor|auto"), "the usage names the layout option");
+    }
     const auto packed = e::parse_options(std::vector<std::string>{
         "--rank", "0", "--slots", "8", "--pair-decode-batch", "on", "--prompt-u32", "prompt.u32"});
     check(packed.pair_decode_batch && packed.slots == 8U && packed.prompt_u32 == "prompt.u32",
@@ -97,7 +263,9 @@ void shell_tests(const std::filesystem::path& root) {
           "the measured cohort rotation is an explicit decode shape");
     for (const auto& args : std::vector<std::vector<std::string>>{{"--world", "1", "--pair-decode-batch", "on"},
                 {"--slots", "1", "--pair-decode-batch", "on"}, {"--pair-decode-batch", "invalid"},
-                {"--pair-decode-shape", "rotated"}, {"--pair-decode-batch", "on", "--pair-decode-shape", "lanes"}}) {
+                {"--slots", "1", "--pair-decode-shape", "rotated"}, {"--world", "1", "--pair-decode-shape", "auto"},
+                {"--pair-decode-batch", "off", "--pair-decode-shape", "rotated"},
+                {"--pair-decode-batch", "on", "--pair-decode-shape", "lanes"}}) {
         bool refused = false;
         try { (void)e::parse_options(args); } catch (const std::invalid_argument&) { refused = true; }
         check(refused, "reject incompatible packed pair geometry");

@@ -1,4 +1,5 @@
 #include "strix/cohort_step_plan.hpp"
+#include "strix/spec/dflash/block_proposal.hpp"
 #include "strix/spec/mtp/mtp_cohort_partition.hpp"
 #include "strix/spec/mtp/mtp_window_controller.hpp"
 #include "strix/spec/mtp/mtp_batch_window_controller.hpp"
@@ -11,6 +12,8 @@
 #include <cstdlib>
 #include <iostream>
 #include <map>
+#include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -127,9 +130,214 @@ double share(const Run& r,std::uint32_t rows) {
     std::uint64_t total=0;for(const auto& [k,v]:r.rows) total+=v;
     return total?static_cast<double>(r.rows.count(rows)?r.rows.at(rows):0U)/static_cast<double>(total):0.0;
 }
+// An external block source on the verify-window route, as HipMtpGreedyRuntime drives it: the proposer
+// (spec::dflash::BlockProposalController over a host drafter) drafts every row in one pass and hands its per-row
+// acceptance to the controller as external rows from row 0; the controller picks the window; the wall time from
+// commit to commit is the window's cost. Verify costs follow the recorded C1 shape (R2 30, R4 35, R8 44, R16 56 ms),
+// the block pass costs 6 ms and an owner's first window pays 30 ms of first touch.
+struct BlockDraftOps {
+    std::uint32_t depth=7U;
+    [[nodiscard]] bool commit_through(std::uint64_t) {return true;}
+    [[nodiscard]] std::string closed() const {return {};}
+    void restart(std::uint32_t,std::uint64_t) {}
+    void draft(std::uint32_t k,std::vector<std::uint32_t>& out) {out.assign(k,5U);}
+    void accept(std::span<const std::uint32_t>) {}
+    [[nodiscard]] std::uint32_t max_depth() const {return depth;}
+};
+struct BlockRun {
+    std::vector<std::uint32_t> rows;            // the window of every cycle
+    std::map<std::uint32_t,std::uint64_t> used; // rows -> cycles
+    std::uint64_t tokens=0;double ms=0.0;
+    strix::spec::dflash::BlockProposalStats stats;
+    [[nodiscard]] double rate() const {return static_cast<double>(tokens)/ms;}
+};
+// accepted(cycle, proposed): leading proposals the target accepts in that cycle.
+template<class Accepted>
+BlockRun block_run(std::vector<std::uint32_t> owners,bool seeded,bool adaptive,bool gears,std::size_t cycles,Accepted accepted) {
+    using namespace strix::spec::dflash;
+    const auto cost=[](std::uint32_t rows){return rows==2U?30.0:rows==4U?35.0:rows==8U?44.0:56.0;};
+    MtpMinPWindowController c(owners,0.35F,Model::robust,64,false,seeded,seeded);
+    c.set_external_adaptive(adaptive);
+    BlockAdaptation adaptation;
+    adaptation.enabled=adaptive;
+    adaptation.arbitrate=false; // the width choice alone
+    if(gears) {
+        strix::spec::BurstHysteresisConfig burst; // the Qwen4 policy values ([drafter.policy.burst])
+        burst.b8_to_b16_promote=6U;burst.b16_hold_min=5U;burst.b4_enter_ema=1.8;burst.b4_recover_min=3U;
+        burst.ema_alpha=0.25;burst.initial_ema=3.0;
+        adaptation.burst=burst;
+    }
+    BlockProposalController<BlockDraftOps> proposer(BlockDraftOps{owners.back()-1U},adaptation);
+    std::vector<std::uint8_t> fits(owners.size(),1U);
+    std::vector<bool> touched(owners.size(),false);
+    strix::spec::BlockProposal proposal;
+    BlockRun out;
+    std::uint64_t position=100U;
+    for(std::size_t cycle=0;cycle<cycles;++cycle) {
+        proposer.propose(7U,position,owners.back()-1U,proposal);
+        const auto n=proposal.tokens.size();
+        std::vector<float> p;
+        for(const auto a:proposal.acceptance) p.push_back(static_cast<float>(a));
+        c.set_external_rows(0U,proposal.acceptance,true);
+        const auto chosen=c.choose(p,n,fits,0.0);
+        c.clear_external_rows();
+        if(chosen==MtpMinPWindowController::serial) {expect(false,"an external block cycle never falls to serial rows here");break;}
+        const auto rows=owners[chosen];
+        const auto verified=static_cast<std::uint32_t>(std::min<std::size_t>(n,rows-1U));
+        const auto hit=std::min<std::uint32_t>(accepted(cycle,verified),verified);
+        const std::vector<std::uint32_t> emitted(hit+1U,5U);
+        const double ms=cost(rows)+6.0+(touched[chosen]?0.0:30.0);
+        touched[chosen]=true;
+        if(cycle) c.observe(chosen,emitted.size(),ms); // the first cycle is untimed
+        proposer.committed(strix::spec::BlockCycle{7U,position,emitted,verified,hit,true});
+        position+=emitted.size();
+        out.rows.push_back(rows);++out.used[rows];out.tokens+=emitted.size();out.ms+=ms;
+    }
+    out.stats=proposer.stats();
+    return out;
+}
+void external_block_width() {
+    const auto all=[](std::size_t,std::uint32_t proposed){return proposed;};
+    // Low acceptance (prose): 0, 1 or 2 leading proposals right, 1.0 on average.
+    const auto prose=[](std::size_t cycle,std::uint32_t){
+        constexpr std::uint32_t pattern[6]{1U,0U,2U,1U,0U,2U};return pattern[cycle%6U];};
+    for(const bool seeded:{false,true}) {
+        // (1) High acceptance on the 2/4/8 route: the widest window from the first cycle, no narrower window probed.
+        const auto code=block_run({2U,4U,8U},seeded,true,true,48U,all);
+        expect(code.used.size()==1U && code.used.count(8U)==1U,"block width: a text the source follows keeps R8 on every cycle");
+        expect(code.tokens==48U*8U,"block width: full blocks emit 1 + 7 ids per cycle");
+        // The incumbent probes R4 and R2 once each (and pays their first touch) on the same text.
+        const auto probed=block_run({2U,4U,8U},seeded,false,false,48U,all);
+        expect(probed.used.count(2U)==1U && probed.used.count(4U)==1U && code.rate()>probed.rate(),
+            "block width: off (=0) restores the probe of every width; adaptive is not slower on full blocks");
+        // (1b) A route with a 16-row window: the gear promotes B8 to B16 on the first full block and the controller
+        // takes the 16-row window (measured first, then ranked) for the rest of the text.
+        const auto burst=block_run({2U,4U,8U,16U},seeded,true,true,48U,all);
+        expect(burst.rows.front()==8U,"burst: the first cycle drafts B8 (7 proposals, the 8-row window)");
+        expect(burst.rows[1]==16U && burst.rows[2]==16U,"burst: a full block promotes to B16 and the 16-row window is measured");
+        std::uint64_t wide=0;for(std::size_t i=1;i<burst.rows.size();++i) wide+=burst.rows[i]==16U?1U:0U;
+        expect(wide==burst.rows.size()-1U,"burst: every later cycle verifies 16 rows");
+        expect(burst.stats.gear_rounds[2]==47U && burst.stats.gear_rounds[1]==1U && burst.stats.gear_rounds[0]==0U,
+            "burst: one B8 pass, then B16");
+        expect(burst.tokens==8U+47U*16U && burst.rate()>1.5*code.rate(),"burst: 1 + 15 ids per cycle, above 1.5x the R8 rate");
+        // The same route without a 16-row window drafts B16 as B8 (the route bound).
+        expect(code.stats.gear_rounds[2]==0U && code.stats.gear_rounds[1]==48U && code.stats.gear_limited==0U,
+            "burst: a route of 8 rows counts its 7-id passes as B8");
+        // A B16 text that turns hard falls back: B8 at once, B4 once the moving average is low.
+        const auto turn=block_run({2U,4U,8U,16U},seeded,true,true,40U,
+            [](std::size_t cycle,std::uint32_t proposed){return cycle<12U?proposed:std::uint32_t{cycle%3U==0U?1U:0U};});
+        // The gear leaves B16 on the first short round; the window follows the acceptance, which forgets the full
+        // blocks at its keep rate (their fifteen rows a round outweigh one rejected row for a few rounds).
+        std::uint64_t late_wide=0;for(std::size_t i=22U;i<turn.rows.size();++i) late_wide+=turn.rows[i]>4U?1U:0U;
+        expect(turn.rows[11]==16U && turn.rows[13]<=8U,"burst: the first short round ends the 16-row windows");
+        expect(late_wide==0U,"burst: ten cycles after the text turns hard no window is wider than 4 rows");
+        expect(turn.stats.gear_rounds[0]>0U,"burst: the gear reaches B4");
+
+        // (2) Low acceptance: two cycles measure the widest window, the third is already 4 rows or fewer, and the
+        // wide window never returns.
+        const auto cut=block_run({2U,4U,8U},seeded,true,true,48U,prose);
+        expect(cut.rows[0]==8U && cut.rows[1]==8U,"block width: the widest window is measured first (two cycles)");
+        bool narrow=true;for(std::size_t i=2;i<cut.rows.size();++i) narrow=narrow && cut.rows[i]<=4U;
+        expect(narrow,"block width: low acceptance cuts to 4 rows or fewer within 3 cycles and stays there");
+        // The incumbent keeps R8: its narrower owners carry the first touch of their one probe.
+        const auto stuck=block_run({2U,4U,8U},seeded,false,false,48U,prose);
+        // Under the seeded costs (the fast and turbo route) the incumbent stays at R8. Without them it reaches R4
+        // after probing every width, and the two choices then differ by the cycles each spent finding it.
+        expect(seeded?cut.rate()>1.1*stuck.rate():cut.rate()>0.98*stuck.rate(),
+            "block width: the cut beats the incumbent choice on a low-acceptance text");
+        // Without the gears the controller alone makes the same cut (the gears only shorten the pass).
+        const auto plain=block_run({2U,4U,8U},seeded,true,false,48U,prose);
+        bool plain_narrow=true;for(std::size_t i=2;i<plain.rows.size();++i) plain_narrow=plain_narrow && plain.rows[i]<=4U;
+        expect(plain_narrow,"block width: the controller cuts by itself when no gear is bound");
+        // A mid text: every proposal is right with probability one half given the ones before it (a fixed
+        // pseudo-random sequence). At these costs R4 is the best fixed width (1.875 ids per 41 ms against 1.5 per
+        // 36 ms and 1.99 per 50 ms): most cycles take it and the run is within a few percent of always taking it.
+        const auto coin=[](std::size_t cycle,std::uint32_t proposed){
+            std::uint32_t hit=0U;
+            for(;hit<proposed;++hit) {
+                auto x=static_cast<std::uint32_t>(cycle*131U+hit)*2654435761U;x^=x>>15U;x*=2246822519U;x^=x>>13U;
+                if((x&1U)==0U) break;
+            }
+            return hit;};
+        const auto mid=block_run({2U,4U,8U},seeded,true,false,240U,coin);
+        const auto mid4=block_run({4U},seeded,true,false,240U,coin);
+        expect(mid.used.count(4U) && 2U*mid.used.at(4U)>mid.rows.size(),"block width: a mid text takes the 4-row window on most cycles");
+        expect(mid.rate()>0.93*mid4.rate(),"block width: a mid text runs within 7 % of the best fixed width");
+    }
+    // Another sequence (a cycle that does not begin where the last commit ended) starts in B8 again.
+    {
+        using namespace strix::spec::dflash;
+        BlockAdaptation adaptation;
+        adaptation.enabled=true;adaptation.arbitrate=false;
+        strix::spec::BurstHysteresisConfig burst;
+        burst.b8_to_b16_promote=6U;burst.b16_hold_min=5U;burst.b4_enter_ema=1.8;burst.b4_recover_min=3U;
+        burst.ema_alpha=0.25;burst.initial_ema=3.0;
+        adaptation.burst=burst;
+        BlockProposalController<BlockDraftOps> proposer(BlockDraftOps{15U},adaptation);
+        strix::spec::BlockProposal proposal;
+        std::uint64_t position=100U;
+        const std::vector<std::uint32_t> one{5U};
+        for(int i=0;i<8;++i) {
+            proposer.propose(7U,position,15U,proposal);
+            proposer.committed(strix::spec::BlockCycle{7U,position,one,static_cast<std::uint32_t>(proposal.tokens.size()),0U,true});
+            position+=1U;
+        }
+        expect(proposer.gear_block()==4U,"gear: rejected rounds reach B4");
+        proposer.propose(7U,position,15U,proposal);
+        expect(proposal.tokens.size()==3U,"gear: B4 drafts three ids");
+        proposer.committed(strix::spec::BlockCycle{7U,position,one,3U,0U,true});
+        proposer.propose(7U,40U,15U,proposal); // the next request of the lane
+        expect(proposer.gear_block()==8U && proposal.tokens.size()==7U,
+            "gear: the first proposal of a new sequence already starts in B8");
+        expect(proposal.acceptance.front()==0.6,
+            "gear: a new sequence does not inherit the previous text's acceptance");
+        proposer.committed(strix::spec::BlockCycle{7U,40U,one,static_cast<std::uint32_t>(proposal.tokens.size()),0U,true});
+        expect(proposer.gear_block()==8U,"gear: another sequence starts in B8");
+        proposer.propose(7U,41U,15U,proposal);
+        expect(proposal.tokens.size()==7U,"gear: its next pass drafts seven ids");
+    }
+    // Costs: an owner without a clean sample is priced from the clean ones.
+    {
+        MtpMinPWindowController c({2U,4U,8U,16U},0.35F,Model::robust);
+        c.set_external_adaptive(true);
+        const std::vector<double> acceptance(15U,0.9);
+        std::vector<float> p(15U,0.9F);
+        const std::array<std::uint8_t,4> fits{1U,1U,1U,1U};
+        c.set_external_rows(0U,acceptance,true);
+        expect(c.choose(p,15U,fits)==3U,"block width: the widest window the proposal fills is chosen unmeasured");
+        c.observe(3U,16U,90.0);c.observe(3U,16U,56.0); // warm-up, then one clean sample
+        expect(c.choose(p,15U,fits)==3U,"block width: a high acceptance keeps the widest window");
+        const std::vector<double> low(15U,0.2);
+        std::vector<float> q(15U,0.2F);
+        c.set_external_rows(0U,low,true);
+        expect(c.choose(q,15U,fits)==0U,"block width: a low acceptance takes the narrowest window at its inferred cost");
+        // Seven proposals cap the choice at the 8-row window.
+        c.set_external_rows(0U,std::span<const double>(acceptance).first(7U),true);
+        expect(c.choose(std::span<const float>(p).first(7U),7U,fits)==2U,"block width: the proposal bounds the window");
+        // A window that does not fit is never chosen.
+        const std::array<std::uint8_t,4> no16{1U,1U,1U,0U};
+        c.set_external_rows(0U,acceptance,true);
+        expect(c.choose(p,15U,no16)==2U,"block width: an owner that does not fit is skipped");
+        c.clear_external_rows();
+        // A copy span from row 0 is not a block pass: it keeps the incumbent probe of every unmeasured width.
+        c.set_external_rows(0U,low);
+        const auto copy_choice=c.choose(q,15U,fits);
+        MtpMinPWindowController off({2U,4U,8U,16U},0.35F,Model::robust);
+        off.set_external_adaptive(false);
+        off.observe(3U,16U,90.0);off.observe(3U,16U,56.0);
+        off.set_external_rows(0U,low,true);
+        expect(copy_choice!=0U && copy_choice==off.choose(q,15U,fits),
+            "block width: a copy span takes the incumbent choice (the one of the switch off) with the switch on");
+        c.clear_external_rows();
+        // begin_session keeps the switch.
+        c.set_external_adaptive(false);c.begin_session();
+        expect(!c.external_adaptive(),"block width: a new session keeps the configured switch");
+    }
+}
 } // namespace
 
 int main() {
+    external_block_width();
     {
         expect(strix::mtp_seeded_minp(true,false,"seeded-minp") &&
             !strix::mtp_seeded_minp(false,false,"seeded-minp") &&

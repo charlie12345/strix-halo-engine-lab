@@ -53,7 +53,7 @@ def replace_once(path, before, after, label):
     path.write_text(source.replace(before, after))
 
 serve_entry = root/'apps/minimax_serve_main.cpp'
-if serve_entry.exists() and len(serve_entry.read_text().splitlines()) <= 5:
+if serve_entry.exists() and ('legacy_serve(' in serve_entry.read_text() or len(serve_entry.read_text().splitlines()) <= 5):
     runner = root/'src/minimax/serve/serve_runner.hpp'
     runtime = root/'src/minimax/serve/serve_runtime.cpp'
     shared = root/'src/serve/session_runtime.cpp'
@@ -92,15 +92,17 @@ private: strix::dist::Transport& t_; unsigned rank_;
             for (const auto& row : rows) { mm_probe::row(eng, row.slot, row.pos + 1, first ? rows.size() : 1, first, !first); first = false; }
             mm_probe::bytes(eng.rank(), "u32", g.data(), g.size() * 4);
         }'''.replace('\n+','\n'),'runner generation witness')
-    replace_once(control,'    eng.exchange_bytes(o.data(), i.data(), o.size());','    eng.exchange_bytes(o.data(), i.data(), o.size());\n    if (!mm_probe::startup.load()) { mm_probe::bytes(eng.rank(), "send", o.data(), o.size()); mm_probe::bytes(eng.rank(), "receive", i.data(), i.size()); }','ordinary control witness')
+    replace_once(control,'            eng.exchange_bytes(out.data(), peer.data(), out.size());','            eng.exchange_bytes(out.data(), peer.data(), out.size());\n            if (!mm_probe::startup.load()) { mm_probe::bytes(eng.rank(), "send", out.data(), out.size()); mm_probe::bytes(eng.rank(), "receive", peer.data(), peer.size()); }','ordinary control witness')
     replace_once(shared,'        (void)impl_->store.consumed(h); // validate generation even at publication','        (void)impl_->store.consumed(h); // validate generation even at publication\n        mm_probe::bytes(0, "emitted", ids.data(), ids.size() * sizeof(std::uint32_t));','shared publication witness')
     replace_once(shared,'            hooks.serial_queue_protocol ? QueueCompletion::serial : QueueCompletion::taken);','            hooks.serial_queue_protocol ? QueueCompletion::serial : QueueCompletion::taken);\n        if (mm_probe::enabled()) queue.shutdown();','one-request observer shutdown')
     rank = root/'apps/minimax_rank_main.cpp'
     rank_source=rank.read_text()
     if 'mm_default_probe.hpp' in rank_source: raise RuntimeError('overlay already applied to rank main')
     rank_source='#include "mm_default_probe.hpp"\n'+rank_source
-    first=rank_source.index('std::vector<std::uint32_t> session(')
-    last=rank_source.index('// RTX-prefill', first)
+    session_start=rank_source.index('std::vector<std::uint32_t> session(')
+    decode_start=rank_source.rfind('\nstd::vector<double> decode_session_tail(', 0, session_start)
+    first=decode_start + 1 if decode_start >= 0 else session_start
+    last=rank_source.index('// RTX-prefill', session_start)
     region=rank_source[first:last]
     for before, after, label in (
         ('    const double ttft = secs(t0, Clock::now());','    mm_probe::row(eng, 0, prompt.size());\n    const double ttft = secs(t0, Clock::now());','prompt witness'),
@@ -172,8 +174,10 @@ private:
             throw std::runtime_error("probe requires a live session runtime");
         if (opt.rank != 0) {''')
     if name == 'apps/minimax_rank_main.cpp':
-        start=source.index('std::vector<std::uint32_t> session(')
-        end=source.index('// RTX-prefill', start)
+        session_start=source.index('std::vector<std::uint32_t> session(')
+        decode_start=source.rfind('\nstd::vector<double> decode_session_tail(', 0, session_start)
+        start=decode_start + 1 if decode_start >= 0 else session_start
+        end=source.index('// RTX-prefill', session_start)
         prefix, source, suffix = source[:start], source[start:end], source[end:]
     for before, after in replacements:
         if source.count(before)!=1: raise RuntimeError('ambiguous/missing observer anchor: '+before)

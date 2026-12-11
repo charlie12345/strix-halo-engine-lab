@@ -8,6 +8,7 @@
 #include "inkling2_mini_drafters.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
 #include "inkling2_mini_resident_cohort.hpp"
+#include "inkling2_mini_multipliers.hpp"
 #include "inkling2_mini_serve_lanes.hpp"
 #include "inkling2_mini_serve_options.hpp"
 #include "inkling2_mini_weight_device.hpp"
@@ -198,6 +199,8 @@ inline MiniServeCohort make_mini_device_cohort(
     serve::ResidentSlotFootprint admitted_footprint{};
     serve::ResidentDensePolicy dense_policy;
     auto bound_grouped_moe = wide_grouped_moe;
+    // STRIX_ROT_LUT_PACK, bound once per load (the checkpoint digest is a full read): every candidate decoder takes it.
+    std::optional<weight::rot_lut::family::Binding> rot_lut_pack;
     serve::ResidentKvMode selected_kv{opt.kv, opt.kv_paged};
     auto cohort = load_mini_weights(opt.checkpoint, weights, opt.tier, weight_options, scope.view(), extent, "serve", [&](MiniLowBitRows lowbit) {
         selected_kv = {opt.kv, opt.kv_paged};
@@ -274,6 +277,15 @@ inline MiniServeCohort make_mini_device_cohort(
                 cold_layers, mixed_verify_rows, mode.paged, tensor_formats, opt.expert_nvfp4_policy,
                 opt.expert_affine4_dir, resident_draft, wide, live_experts,
                 serve::ResidentHeadScreenPolicy::served(opt.tier, kServeHip));
+            // The shared engine multipliers that bind to the decoder itself (inkling2_mini_multipliers.hpp), the same
+            // calls as the command line and before a drafter or a program records the head: STRIX_PAGED_KV_MODE is
+            // refused by name (no paged reader on this decoder), STRIX_ROT_LUT_PACK binds the pack's vocabulary head
+            // on HIP for every lane (the other stage classes are declined by record), and the block drafter gets its
+            // rot-lut images (--dflash-rot-lut, or the pack beside the drafter) and shortlist head rows.
+            static_cast<void>(mini_require_paged_kv(opt.tier));
+            if (!rot_lut_pack) rot_lut_pack = mini_bind_rot_lut_pack(opt.checkpoint, opt.tier, std::cerr, kServeHip);
+            mini_bind_rot_lut_head(*decoder, *rot_lut_pack, std::cerr);
+            mini_bind_draft(*decoder, opt.dflash_rot_lut, drafters.block.path, opt.tier, std::cerr);
             decoder->bind_decode_step(opt.decode_step);
             decoder->set_resident_device_budget(slot_budget.device_limit);
             decoder->set_sampling_profile(opt.tier);
@@ -403,6 +415,10 @@ inline MiniServeCohort make_mini_device_cohort(
                         block_arm.wins_ties, opt.tier, slot_cap, mixed_dspark, mixed_dflash, served_block && resident_draft,
                         lane_policy.round_proposer && model_round, opt.weight_options.tier.env, adaptive_draft);
                 });
+            // The draft multipliers (inkling2_mini_multipliers.hpp), opt-in, decorate the lone lane's chain arms.
+            if (binding)
+                binding->bind_draft_multipliers(mini_multiplier_request(opt.tier, "serve-lane", binding->block_rows(),
+                    opt.context, decoder->max_verify_rows()), std::cerr);
             if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
             cohort_window_program = lane_policy.round_proposer && (mixed_dflash || mixed_dspark) &&
                 decoder->bind_cohort_window_program();
@@ -814,7 +830,9 @@ inline MiniServeCohort make_mini_device_cohort(
         : nullptr;
     return {std::move(cohort), weights, std::move(projected_bias_dispatches), chunk_rows, pieces, served_route,
             admitted_lane_policy, std::move(selected_kv.precision), std::move(scalar_depth_calibration),
-            lanes_bound ? adaptive_draft : spec::AdaptiveDraftPolicy{}};
+            lanes_bound ? adaptive_draft : spec::AdaptiveDraftPolicy{},
+            rot_lut_pack && rot_lut_pack->consumes(weight::rot_lut::family::Stage::head) ? rot_lut_pack->summary.tag
+                                                                                         : std::string{}};
 }
 
 } // namespace strix::inkling2

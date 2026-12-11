@@ -42,7 +42,37 @@ int main() {
         try { (void)ds::parse_mode(value); } catch (const std::invalid_argument&) { rejected = true; }
         check(rejected, "strict mode parser");
     }
-    check(ds::parse_inflight(nullptr) == 1 && ds::parse_inflight("8") == 8 && ds::parse_inflight("0") == 0, "inflight guard");
+    check(ds::parse_inflight(nullptr) == 8 && ds::parse_inflight("8") == 8 && ds::parse_inflight("0") == 0 &&
+              ds::parse_inflight("1") == 1, "inflight guard (model default 8; 1 and 0 stay explicit)");
+    {
+        // probe-v1: the serving default; prose gets a context only where the route gates drafts on live acceptance.
+        check(ds::serve_prior(nullptr, false) == ds::Prior::probe_v1 && ds::serve_prior(nullptr, true) == ds::Prior::structural_v1 &&
+                  ds::serve_prior("structural-v1", false) == ds::Prior::structural_v1 &&
+                  ds::serve_prior("unqualified-v1", false) == ds::Prior::unqualified_v1 &&
+                  ds::parse_prior("probe-v1") == ds::Prior::probe_v1 && ds::parse_prior(nullptr) == ds::Prior::structural_v1 &&
+                  std::string_view(ds::prior_name(ds::Prior::probe_v1)) == "probe-v1",
+              "probe prior: serving default, baseline and explicit versions");
+        const auto prose = ds::features("An ordinary paragraph of prose without any structure at all.");
+        for (const bool gate : {false, true})
+            for (const auto prior : {ds::Prior::structural_v1, ds::Prior::probe_v1, ds::Prior::unqualified_v1}) {
+                ds::AutoRequest request;
+                request.admit({ds::Mode::automatic, true, 0U, false, 100U, 4096U, 64U, true, prior, prose, gate});
+                const bool probes = prior == ds::Prior::probe_v1 && gate;
+                check((request.state == ds::AutoRequest::State::active) == probes &&
+                          std::string_view(request.reason) == (probes ? "auto:probe_v1" :
+                              prior == ds::Prior::unqualified_v1 ? "plain:prior_unqualified" : "plain:structural_v1_prose"),
+                      "probe prior: prose is promoted only with a live acceptance gate");
+            }
+        ds::AutoRequest code;
+        code.admit({ds::Mode::automatic, true, 0U, false, 100U, 4096U, 64U, true, ds::Prior::probe_v1,
+                    ds::features("```\nint main() { return 0; }\n```"), false});
+        check(code.state == ds::AutoRequest::State::active && std::string_view(code.reason) == "auto:structural_v1_code",
+              "probe prior: structural cells keep their reasons");
+        ds::AutoRequest busy;
+        busy.admit({ds::Mode::automatic, true, 1U, false, 100U, 4096U, 64U, true, ds::Prior::probe_v1, prose, true});
+        check(busy.state == ds::AutoRequest::State::plain_final && std::string_view(busy.reason) == "plain:concurrency",
+              "probe prior: the safety guards come first");
+    }
     for (const auto& value : {"", "-1", "9", "1.5", "nan", "4294967296", "1x"}) {
         bool rejected = false;
         try { (void)ds::parse_inflight(value); } catch (const std::invalid_argument&) { rejected = true; }

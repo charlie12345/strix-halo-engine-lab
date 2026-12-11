@@ -58,6 +58,39 @@ strix::decode_cli::Options parse(std::vector<std::string> args){
     std::vector<char*> argv;for(auto& value:args)argv.push_back(value.data());
     return strix::decode_cli::parse_options(static_cast<int>(argv.size()),argv.data());
 }
+void graph_off_contract() {
+    Env window("STRIX_MTP_WINDOW_GRAPH", "1"), accept("STRIX_MTP_COHORT_ACCEPT_GRAPH", "1"),
+        dflash("STRIX_DFLASH_GRAPH", "1");
+    const auto off = parse({"decoder", "target.gguf", "1", "--execution-mode", "graph", "--no-graph"});
+    require(off.execution.mode == strix::DecodeExecutionMode::eager, "--no-graph restores serial eager execution");
+    require(std::string_view(strix::levers::raw("STRIX_MTP_WINDOW_GRAPH")) == "0" &&
+        std::string_view(strix::levers::raw("STRIX_MTP_COHORT_ACCEPT_GRAPH")) == "0" &&
+        std::string_view(strix::levers::raw("STRIX_DFLASH_GRAPH")) == "0",
+        "--no-graph overrides explicit MTP and DFlash graph controls");
+    const auto reversed = parse({"decoder", "target.gguf", "1", "--no-graph", "--execution-mode", "graph"});
+    require(reversed.execution.mode == strix::DecodeExecutionMode::eager, "--no-graph wins in either argv order");
+    // A complete graph command (resident model, four ceilings) is valid by itself; the switch appended or
+    // prepended turns it off instead of tripping the eager refusal of graph ceilings.
+    const std::vector<std::string> graph_command{"decoder", "target.gguf", "1", "--execution-mode", "graph",
+        "--residency", "copy", "--graph-workspace-bytes", "1", "--graph-executable-bytes", "1",
+        "--graph-capture-peak-bytes", "1", "--graph-budget-bytes", "3"};
+    const auto graph_on = parse(graph_command);
+    require(graph_on.execution.mode == strix::DecodeExecutionMode::graph && graph_on.execution.graph_budget_bytes == 3U,
+        "the graph command with its four ceilings is admitted without the switch");
+    for (const bool first : {false, true}) {
+        auto args = graph_command;
+        args.insert(first ? args.begin() + 3 : args.end(), "--no-graph");
+        const auto ceilings = parse(args);
+        require(ceilings.execution.mode == strix::DecodeExecutionMode::eager &&
+            !ceilings.execution.graph_workspace_bytes && !ceilings.execution.graph_executable_bytes &&
+            !ceilings.execution.graph_capture_peak_bytes && !ceilings.execution.graph_budget_bytes &&
+            ceilings.residency == graph_on.residency,
+            "--no-graph switches off a graph command that carries its four ceilings");
+    }
+    const auto plain = parse({"decoder", "target.gguf", "1", "--no-graph"});
+    require(!plain.route_owned && !plain.route_owned_beyond_mtp,
+        "--no-graph preserves automatic route ownership");
+}
 std::vector<std::string> request(){
     const std::string sha(64,'1');
     return {"decoder","target.gguf","1","2","3","--generate","512","--mtp",
@@ -101,6 +134,54 @@ std::vector<std::string> experts_request(){
         "--optimization-profile","auto","--model-copy-tier","experts",
         "--model-copy-payload-bytes","24656","--model-retained-budget","131072",
         "--model-setup-peak-budget","131072","--coalesce-gap","0"};
+}
+// Paged lookup, burst depth and the block drafter checkpoint file: off by default, read from their governed
+// switches, admitted by FAST / TURBO and declined by EXACT (docs/engine/speculative/burst-depth-and-block-drafter-contract.md).
+void draft_source_options_contract(){
+    using namespace strix::decode_cli;
+    namespace paged=strix::lookup::paged_engine;
+    using strix::spec::dflash::BurstDepthAdmission;
+    {
+        const auto off=parse(request());
+        require(off.mtp.paged_lookup==strix::lookup::PagedLookupMode::off && !off.mtp.paged_lookup_oracle &&
+            !off.mtp.burst_depth && off.mtp.block_drafter.empty(),"draft sources default off");
+        require(mtp_paged_lookup_admission(off)==paged::Admission::off,"paged lookup admission defaults off");
+        require(mtp_burst_depth_admission(off,true)==BurstDepthAdmission::off,"burst depth admission defaults off");
+        require(mtp_paged_lookup_policy(off).dump().find("\"admitted\":false")!=std::string::npos &&
+            mtp_burst_depth_policy(off).dump().find("\"admitted\":false")!=std::string::npos &&
+            mtp_block_drafter_policy(off).dump().find("\"requested\":false")!=std::string::npos,"draft source policies report off");
+    }
+    {
+        auto args=request();args.insert(args.end(),{"--block-drafter-file","block.gguf"});
+        require(parse(args).mtp.block_drafter=="block.gguf","block drafter file from the command line");
+        args.insert(args.end(),{"--block-drafter-file","other.gguf"});reject(args,"block drafter file named twice");
+        args=request();args.push_back("--block-drafter-file");reject(args,"block drafter file needs a value");
+        Env file("STRIX_BLOCK_DRAFTER_FILE","env.gguf");
+        require(parse(request()).mtp.block_drafter=="env.gguf","block drafter file from the environment");
+        args=request();args.insert(args.end(),{"--block-drafter-file","block.gguf"});
+        require(parse(args).mtp.block_drafter=="block.gguf","the command line names the block drafter file first");
+    }
+    {
+        // STRIX_PAGED_TRIGRAM_LOOKUP is read once per process (strix::paged_levers::lookup_mode): requested here by field.
+        Env oracle("STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE","1"),burst("STRIX_MTP_BURST_DEPTH","1");
+        auto fast=parse(request());
+        require(fast.mtp.paged_lookup_oracle && fast.mtp.burst_depth,"draft source switches are read");
+        fast.mtp.paged_lookup=strix::lookup::PagedLookupMode::on;
+        require(mtp_paged_lookup_admission(fast)!=paged::Admission::off &&
+            mtp_burst_depth_admission(fast,true)!=BurstDepthAdmission::off,"a requested draft source is resolved");
+        require(mtp_burst_depth_admission(fast,false)!=BurstDepthAdmission::on,
+            "burst depth needs the model's [drafter.policy.burst]");
+        auto args=request();args.insert(args.end(),{"--profile","exact"});
+        auto exact=parse(args);exact.mtp.paged_lookup=strix::lookup::PagedLookupMode::on;
+        require(mtp_paged_lookup_admission(exact)!=paged::Admission::on &&
+            mtp_burst_depth_admission(exact,true)!=BurstDepthAdmission::on,"EXACT declines the draft sources");
+        require(mtp_block_drafter_policy(exact).dump().find("\"tier_admitted\":false")!=std::string::npos,
+            "EXACT declines a block drafter file");
+        std::cout<<"draft sources fast: lookup="<<paged::admission_name(mtp_paged_lookup_admission(fast))<<" burst="
+                 <<strix::spec::dflash::burst_depth_admission_name(mtp_burst_depth_admission(fast,true))<<" exact: lookup="
+                 <<paged::admission_name(mtp_paged_lookup_admission(exact))<<" burst="
+                 <<strix::spec::dflash::burst_depth_admission_name(mtp_burst_depth_admission(exact,true))<<'\n';
+    }
 }
 void expert_copy_cli_contract(){
     using namespace strix;
@@ -1044,5 +1125,7 @@ int main(){try{
     expert_copy_cli_contract();
     depth_policy_options_contract();
     draft_profile_min_p_contract();
+    draft_source_options_contract();
+    graph_off_contract();
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

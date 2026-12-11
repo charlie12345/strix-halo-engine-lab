@@ -3,9 +3,16 @@
 # (cmake/StrixSession.cmake), which links it into the serve shell. The HIP session (pair protocol over the device rank) is
 # linked only when the HIP rank is built (target strix_ernie_hip_session).
 if(TARGET strix_serve AND TARGET strix_session_runtime AND NOT TARGET strix_ernie_session_service)
-    add_library(strix_ernie_session_service STATIC "${_strix_session_root}/src/ernie/serve/session_service.cpp")
+    if(TARGET strix_ernie_inventory)
+        add_library(strix_ernie_session_service STATIC "${_strix_session_root}/src/ernie/serve/session_service.cpp")
+        target_link_libraries(strix_ernie_session_service PUBLIC strix_ernie_inventory)
+    else()
+        add_library(strix_ernie_session_service STATIC
+            "${_strix_session_root}/src/ernie/serve/session_service.cpp"
+            "${_strix_session_root}/src/ernie/inventory.cpp")
+    endif()
     target_include_directories(strix_ernie_session_service PUBLIC "${_strix_session_root}/src")
-    target_link_libraries(strix_ernie_session_service PUBLIC strix_session_runtime strix_serve)
+    target_link_libraries(strix_ernie_session_service PUBLIC strix_session_runtime strix_serve strix-weight)
     # one resident shared cohort serves the requests (src/serve/cohort_session.cpp, cmake/servespec/p7_cohort_decode.cmake)
     if(TARGET strix_cohort_session)
         target_link_libraries(strix_ernie_session_service PUBLIC strix_cohort_session)

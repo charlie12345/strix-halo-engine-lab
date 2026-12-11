@@ -4,6 +4,9 @@ Status: the binding layer and its switches exist; no launcher reads them yet. Ev
 opt-in and unset by default, so a run without them is the incumbent path, byte for byte. The host
 suite and the HIP fixture cover the binding with no model; no device receipt, gate or timing exists.
 
+The model families that bind these switches, and what each route refuses or declines by name, are
+listed in [engine multipliers on the model families](family-multipliers.md).
+
 ## Switches
 
 | switch | values | default | tier |
@@ -52,6 +55,8 @@ The resolver is `include/strix/paged_levers.hpp`; the resolved values are record
 | statements and HIP launches of that page work | `src/attn_core/paged_kv_engine_exec.hpp` |
 | lookup admission, sizing, history lifecycle, lane retirement | `include/strix/spec/lookup/paged_lookup_engine_adapter.hpp` |
 | HIP mirror of the lookup images | `src/spec/lookup/paged_lookup_engine_hip.hpp` |
+| lookup decode binding (owner, slots, queued appends, device seam) | `include/strix/spec/lookup/paged_lookup_draft.hpp` |
+| HIP device of that owner | `src/spec/mtp/hip/hip_mtp_paged_lookup.hip` |
 
 ### KV lifecycle
 

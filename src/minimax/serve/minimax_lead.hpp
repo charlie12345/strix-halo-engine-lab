@@ -63,6 +63,7 @@ struct Policy : ms::RequestPolicy {
     ds::Prior dspark_prior = ds::Prior::structural_v1;
     std::uint32_t inflight = static_cast<std::uint32_t>(ms::draft_data::inflight);  // maximum live requests with DSpark contexts
     std::uint32_t draft_slots = 8;  // at most this many slots draft in one cycle
+    std::uint64_t context_rows = 0;  // longest prompt that may hold a DSpark context (0 = one engine chunk, max_rows)
     bool lookup = ms::draft_data::lookup;             // prompt-lookup windows (STRIX_MM_LOOKUP at startup; /admin/sched "lookup")
     std::uint64_t epoch = 0;      // bumped by every change (the lead resets its cost tables / gates)
 };
@@ -402,7 +403,8 @@ private:
                 r->context = false;
                 r->x.context = false;
                 r->x.dspark_reason = "plain:policy_epoch";
-                if (!r->prefilling && pol_.lookup != sh_.policy.lookup)
+                // Retired contexts must also drop their captured model proposal callback.
+                if (!r->prefilling)
                     start_speculation(*r, sh_.policy.lookup);
             }
             costs_.reset();
@@ -700,7 +702,8 @@ private:
                            (pol_.dspark_mode == ds::Mode::on || pol_.dspark_prior != ds::Prior::unqualified_v1) &&
                            inflight() + 1 <= pol_.inflight && !nested &&
                            (lease.stats.cached_tokens == 0 || pol_.dspark_mode == ds::Mode::on) &&
-                           prompt.size() <= max_rows_ && prompt.size() + ds::block + 1 < capacity_ &&
+                           prompt.size() <= (pol_.context_rows != 0 ? pol_.context_rows : max_rows_) &&
+                           prompt.size() + ds::block + 1 < capacity_ &&
                            t->job.max_tokens > 2;
         if (wants && !taps_ && !eng_.prefill_open() && parked_slot_ >= slots_) {
             Control c; c.command = static_cast<std::uint32_t>(Command::taps); c.pflags = 1;
@@ -708,7 +711,7 @@ private:
         }
         r.context = wants && taps_;
         r.x.dspark_mode = ds::mode_name(pol_.dspark_mode);
-        r.x.dspark_reason = r.context ? "auto:selector" : "plain:ineligible";
+        r.x.dspark_reason = r.context ? "auto:selector" : !run_.dd ? "plain:assets_missing" : "plain:ineligible";
         r.reused = lease.stats.cached_tokens;
         if (reuse_rows_) {  // reported only when resident reuse is on, so the default response is unchanged
             r.x.resident_reported = true;
@@ -912,10 +915,12 @@ private:
     void cycle() {
         const auto op0 = Time::now();
         std::vector<std::uint32_t> order;
+        // Lookup can select an unconsumed pending ID from the last physical row.
+        // Keep the incumbent serial/model boundary when lookup is disabled.
         for (std::uint32_t s = 0; s < slots_; ++s)
             if (plans_[s] && !plans_[s]->prefilling) {
                 const auto action = ms::decode_action(plans_[s]->policy.sched == Sched::interleave && plans_[s]->job.ticket->cancelled(),
-                                                       plans_[s]->pos + 1 >= capacity_);
+                                                       plans_[s]->pos + (pol_.lookup ? 0U : 1U) >= capacity_);
                 if (action != ms::DecodeAction::step) {
                     finish(plans_[s], action == ms::DecodeAction::cancel ? "cancelled" : "context");
                     continue;
@@ -939,7 +944,7 @@ private:
             auto& r = plans_[s];
             const auto first = c.rows;
             const auto lanes_left = n - static_cast<std::uint32_t>(i);
-            const auto rows = std::min<std::uint64_t>((kStepRows - first) / lanes_left, capacity_ - r->pos - 1);
+            const auto rows = std::min<std::uint64_t>((kStepRows - first) / lanes_left, capacity_ - r->pos - (pol_.lookup ? 0U : 1U));
             const auto remaining = static_cast<std::uint32_t>(r->job.job.max_tokens - r->stats.generated_tokens);
             r->drafted = false;
             if (r->chain) r->chain->position(r->last, r->pos);

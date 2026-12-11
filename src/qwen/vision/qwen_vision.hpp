@@ -96,6 +96,9 @@ public:
     vision::SpanLayout layout(const vision::PatchGrid& grid) const override;
     std::vector<std::pair<vision::Tensor, vision::Tensor>> projector_linears() const override;
     unsigned max_encoder_rows() const override;
+    // project() reads the hidden rows only through DenseOps::merge_project (packed cells): they stay on the device
+    // when the runner's packed-cell device projector is on (vision::EncoderForms::packed_project, default off).
+    bool device_resident_hidden() const override;
 
     // Canvas of a width x height image (the whole image is resampled to it, no padding). Throws std::invalid_argument.
     [[nodiscard]] vision::Size target(int width, int height) const;

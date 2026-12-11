@@ -1,11 +1,12 @@
 #include "ernie/serve/session_service.hpp"
 
 #include "strix/serve/serial_session_owner.hpp"
-#include "strix/ernie/inventory.hpp"
+#include "strix/ernie/rot_lut.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/session/kv_form_matrix.hpp"
+#include "strix/weight/rot_lut_family.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -70,6 +71,12 @@ class LeaderService final : public sv::SessionService {
     static sv::ApiConfig api_config(const Options& options, const LeaderAssets& assets, const sv::CohortSession& session) {
         sv::ApiConfig config;
         bind_api(config, options, assets.tokenizer);
+        if (assets.rot_lut) {
+            config.capabilities_extra = [extra = std::move(config.capabilities_extra), rot_lut = *assets.rot_lut](sv::Json& out) {
+                if (extra) extra(out);
+                out.set("rot_lut", rot_lut);
+            };
+        }
         session.configure_api(config);
         config.sessions_enabled = static_cast<bool>(assets.turn);
         bind_router_identity(config, options);
@@ -100,7 +107,12 @@ public:
     }
     std::optional<int> startup() override { return startup_; }
     sv::SessionRuntime& runtime() override { return owner_.session().runtime(); }
-    void handle(const sv::HttpRequest& r, sv::HttpResponseWriter& w) override { api_.handle(r, w); }
+    void handle(const sv::HttpRequest& r, sv::HttpResponseWriter& w) override {
+        // The provider latches a broken pair. Set the API state before handling each request, including concurrent
+        // health probes, so /health returns 503 as soon as the pair has failed.
+        if (assets_.healthy && !assets_.healthy()) api_.set_state("failed");
+        api_.handle(r, w);
+    }
 };
 
 class FollowerService final : public sv::SessionService {
@@ -181,11 +193,19 @@ Options parse_options(std::span<const std::string> arguments) {
             const auto& mode = value();
             if (mode != "on" && mode != "off") throw std::invalid_argument(a + " needs on or off");
             o.pair_decode_batch = mode == "on";
+            o.pair_decode_batch_given = true;
         } else if (a == "--pair-decode-shape") {
             const auto& mode = value();
             if (mode != "grouped" && mode != "rotated" && mode != "auto")
                 throw std::invalid_argument(a + " needs grouped, rotated or auto");
             o.pair_decode_shape = mode;
+        } else if (a == "--pair-layout") {
+            const auto& mode = value();
+            if (mode != "layer-cut" && mode != "tensor" && mode != "auto")
+                throw std::invalid_argument(a + " needs layer-cut, tensor or auto");
+            o.pair_layout = mode;
+        } else if (a == "--tp" || a == "--layer-cut") {
+            o.pair_layout = a == "--tp" ? "tensor" : "layer-cut";
         } else if (a == "--session-prompt" || a == "--session-suffix" || a == "--session-save" ||
                    a == "--session-load" || a == "--session-output" || a == "--session-control-output") {
             if (!o.session_cli) o.session_cli.emplace();
@@ -225,9 +245,12 @@ Options parse_options(std::span<const std::string> arguments) {
         else if (a == "--help" || a == "-h") o.help = true;
         else throw std::invalid_argument("unknown ernie option: " + a + " (see --help)");
     }
-    if (!o.slots_given && o.pair.context > pair::kContextLimit) o.slots = 1U;
+    if (!o.slots_given && (o.pair.context > pair::kContextLimit || (o.pair_layout == "tensor" && o.world == 2U))) o.slots = 1U;
     if (o.mixed_rounds.requested && (o.slots < 2U || o.pair.draft_depth == 0U || pair::draft_mode(o.pair) == "off"))
         o.lane_speculation = false;
+    // Packed pair rounds are the default wherever they apply (the layer pair with two or more slots); both ranks
+    // resolve the same plan from the same options and agree it in the cohort hello (pair::agree_cohort).
+    if (!o.pair_decode_batch_given) o.pair_decode_batch = o.world == 2U && o.slots >= 2U;
     if (o.pair_decode_batch && (o.world != 2U || o.slots < 2U))
         throw std::invalid_argument("--pair-decode-batch on needs --world 2 and at least two slots");
     if (o.pair_decode_shape != "grouped" && !o.pair_decode_batch)
@@ -239,6 +262,19 @@ Options parse_options(std::span<const std::string> arguments) {
     if (o.world != 1U && (o.session_cache_mb != 0U || o.session_cli))
         throw std::invalid_argument("--session-cache-mb and the session CLI need --world 1");
     pair::resolve_prefill_iu4(o.pair);
+    // The served layout. An explicit tensor request that the launch cannot serve is an error; auto keeps the layer pair.
+    {
+        const char* const refusal = tensor_pair_refusal(o);
+        if (o.pair_layout == "tensor" && refusal != nullptr)
+            throw std::invalid_argument(std::string("--pair-layout tensor ") + refusal);
+        o.tensor_pair = o.pair_layout != "layer-cut" && refusal == nullptr;
+    }
+    // One node with resident reuse or named sessions keeps exact KV rows: a prefill tile a tier column admitted as
+    // provisional is declined there by name (an explicit tile request keeps its incumbent effect: reuse is reported off).
+    if (o.world == 1U && (o.prefix_reuse || o.session_cache_mb != 0U || o.session_cli))
+        (void)pair::decline_provisional_prefill(
+            o.pair, "exact KV retention on one node (--prefix-cache / --session-cache-mb) keeps the incumbent prefill rows",
+            std::cerr);
     if (o.session_cache_mb != 0U && o.pair.approximate_prefill())
         throw std::invalid_argument("--session-cache-mb requires exact KV rows");
     if (o.session_cli) {
@@ -252,6 +288,17 @@ Options parse_options(std::span<const std::string> arguments) {
     namespace kvf = session::kv_forms;
     o.kv = kvf::resolve(kvf::Engine::ernie, kvf::Backend::hip, o.pair.product.profile, kv_request);
     return o;
+}
+
+const char* tensor_pair_refusal(const Options& o) {
+    if (o.world != 2U) return "needs --world 2";
+    if (o.slots != 1U) return "serves one lane (--slots 1)";
+    if (o.lane_speculation) return "does not run grouped lane speculation";
+    if (!o.pair.expert_pack.empty()) return "does not read an expert pack";
+    if (o.pair.prefill_iu4.any()) return "does not run the integer prefill tiles";
+    if (o.pair.decoded_tile) return "runs the checkpoint-order rows (no --decoded-tile)";
+    if (o.pair.window_given || !o.pair.window_costs.empty()) return "has no layer pipeline windows";
+    return nullptr;
 }
 
 std::string tokenizer_path(const Options& options) {
@@ -284,6 +331,59 @@ sv::Json prefix_cache_capability(const Options& options) {
     return cache;
 }
 
+sv::Json rot_lut_status(const Options& options, const std::string& pack, const rot_lut_family::Binding* bound) {
+    auto out = sv::Json::object();
+    out.set("tag", sv::Json());  // no identity until a pack index or a verified binding supplies it
+    out.set("switch", sv::Json(std::string(::strix::weight::rot_lut::family::kPackEnv)));
+    out.set("requested", sv::Json(!pack.empty()));
+    const auto state = [&](const char* status, std::string reason) {
+        out.set("status", sv::Json(status));
+        out.set("reason", sv::Json(std::move(reason)));
+    };
+    if (pack.empty()) {
+        state("off", "no pack requested: the incumbent weights");
+        return out;
+    }
+    out.set("pack", sv::Json(pack));
+    ::strix::weight::LowbitPack index;
+    ::strix::weight::rot_lut::PackSummary summary;
+    bool head = false;
+    if (bound != nullptr) {
+        summary = bound->summary;
+        head = bound->consumes(rot_lut_family::Stage::head);
+    } else {
+        if (const auto status = ::strix::weight::LowbitPack::inspect(pack, index); !status) {
+            state("refused", status.detail);
+            return out;
+        }
+        if (const auto status = ::strix::weight::rot_lut::summarise(index, summary); !status) {
+            state("refused", status.detail);
+            return out;
+        }
+        const auto schema = checkpoint_schema_inventory();
+        for (const auto& matrix : index.entries())
+            if (rot_lut_stage(schema, matrix.tensor) == rot_lut_family::Stage::head) head = true;
+    }
+    out.set("tag", sv::Json(summary.tag));
+    out.set("verified", sv::Json(bound != nullptr));
+    out.set("first_gate", sv::Json(std::string(summary.first_gate)));
+    const auto tier = options.pair.product.profile;
+    if (const auto refusal = rot_lut_family::tier_refusal(summary.first_gate, summary.tag, tier, false); !refusal.empty()) {
+        state("refused", refusal);
+    } else if (options.world == 2U && options.tensor_pair) {
+        state("declined", "the tensor-parallel pair has no rot-lut stage form: every stage stays on the incumbent weights");
+    } else if (!head) {
+        state("declined", "the pack has no head entry; dense and moe have no rot-lut stage form");
+    } else {
+        // The head form only: the rank that owns the whole head evaluates the vocabulary projection from the pack.
+        state(bound != nullptr ? "bound" : "pending-load",
+              bound != nullptr ? "verified head pack agreed between ranks" : "index inspected; checkpoint and payload verification pending load");
+        out.set("stage", sv::Json("head"));
+        out.set("bound_rank", sv::Json(std::uint64_t{options.world == 1U ? 0U : 1U}));
+    }
+    return out;
+}
+
 sv::Json effective_config(const Options& options) {
     auto values = sv::Json::object();
     values.set("world", sv::Json(std::uint64_t{options.world}));
@@ -293,6 +393,12 @@ sv::Json effective_config(const Options& options) {
     values.set("prefix_cache_reason", sv::Json(std::string(prefix_cache.reason)));
     values.set("prefix_cache_requested", entry(sv::Json(options.prefix_reuse), options.prefix_reuse_given ? "cli" : "builtin"));
     values.set("prefill_program", sv::Json(std::to_string(pair::prompt_program(options.pair))));
+    // The prefill arithmetic this route runs (after any decline of a provisional cell; the product profile lists those).
+    values.set("decoded_tile", sv::Json(options.pair.decoded_tile));
+    values.set("prompt_e4m3_f16", sv::Json(options.pair.prompt_e4m3_f16));
+    values.set("index_bf16", sv::Json(options.pair.decoded_tile && options.pair.index_bf16));
+    // A bound rot-lut pack changes every logit of the head: the route's status is part of the effective config.
+    values.set("rot_lut", rot_lut_status(options, ::strix::weight::rot_lut::family::pack_from_environment()));
     if (options.pair.prefill_iu4.any()) {
         values.set("prefill_iu4_layers", entry(sv::Json(std::uint64_t{options.pair.prefill_iu4.gate_up}), "env"));
         values.set("prefill_iu4_down_layers", entry(sv::Json(std::uint64_t{options.pair.prefill_iu4.down}), "env"));
@@ -311,6 +417,8 @@ sv::Json effective_config(const Options& options) {
     values.set("http_slots", entry(sv::Json(std::uint64_t{options.slots}), options.slots_given ? "cli" : "builtin"));
     values.set("pair_decode_batch", sv::Json(options.pair_decode_batch));
     values.set("pair_decode_shape", sv::Json(options.pair_decode_shape));
+    values.set("pair_layout", entry(sv::Json(std::string(options.world == 1U ? "one-node" : options.tensor_pair ? "tensor" : "layer-cut")),
+                                    options.pair_layout == "layer-cut" ? "builtin" : options.pair_layout == "auto" ? "auto" : "cli"));
     values.set("max_tokens", entry(sv::Json(std::uint64_t{options.max_tokens}), options.max_tokens_given ? "cli" : "builtin"));
     values.set("tokenizer", entry(sv::Json(tokenizer_path(options)), options.tokenizer.empty() ? "model dir" : "cli"));
 
@@ -383,8 +491,11 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
     config.capabilities_extra = [batch = options.pair_decode_batch, shape = options.pair_decode_shape,
                                  slots = options.slots, world = options.world,
                                  lane_spec = options.lane_speculation, kv = sv::parse_json(options.kv.json()),
-                                 prefix_cache = prefix_cache_capability(options)](sv::Json& out) {
+                                 prefix_cache = prefix_cache_capability(options),
+                                 rot_lut = rot_lut_status(options,
+                                     ::strix::weight::rot_lut::family::pack_from_environment())](sv::Json& out) {
         out.set("prefix_cache", prefix_cache);
+        out.set("rot_lut", rot_lut);
         out.set("pair_decode_batch", sv::Json(batch));
         out.set("pair_decode_shape", sv::Json(shape));
         out.set("kv", kv);
@@ -414,16 +525,24 @@ const char* usage() {
            "  --prompt-u32 FILE         run one greedy request using this server's route and exit\n"
            "  --slots N                 resident pair lanes (1..8, auto: 8 through 16K context, else 1); match both ranks\n"
            "  STRIX_ERNIE_LANE_SPEC=1   up to 32 slots with grouped verification on one node or both ranks\n"
-           "  --pair-decode-batch on|off  pack decode rows into one forward per rank, match both ranks (default off)\n"
+           "  --pair-decode-batch on|off  pack decode rows into one forward per rank, match both ranks (default on\n"
+           "                            with --world 2 and two or more slots; off = one row per pass)\n"
            "  --pair-decode-shape grouped|rotated|auto  rank 0 with packed rounds: one round (default), two cohorts\n"
            "                            per step, or chosen from measured stage times\n"
+           "  --pair-layout layer-cut|tensor|auto  --world 2: the 22/21 layer pair (default), or both ranks on all\n"
+           "                            layers of one lane (tensor: --slots 1, match both ranks; --tp / --layer-cut\n"
+           "                            are accepted). auto = tensor with one lane and TP-compatible options\n"
            "  --profile exact|fast|turbo fast is the default\n"
            "  --kv native|bf16         use the native BF16 KV cache\n"
            "  --prefill-window ROWS     fixed width fallback, 2048 by default\n"
            "  --draft MODE              auto (default), lookup, dspark or off; greedy requests only (also --no-mtp or STRIX_MTP=0)\n"
            "  --draft-depth N           maximum draft tokens (0 disables drafting; default 7)\n"
-           "  --greedy-id-only 0|1      send IDs alone for greedy requests (default 0)\n"
-           "  --decoded-tile 0|1        candidate shared kernels under FAST/TURBO (default 0)\n"
+           "  --greedy-id-only 0|1      send IDs alone for greedy requests (default 1; 0 = full score rows)\n"
+           "  --decoded-tile 0|1        shared projection tiles, grouped MXFP4 experts and the flash attend on prompt\n"
+           "                            windows; FAST/TURBO only, default 0 until its timing receipt is registered\n"
+           "  --prompt-e4m3-f16 0|1     E4M3 projection tiles on prompt windows; FAST/TURBO only, default 0\n"
+           "  --index-bf16 0|1          BF16 tensor scores of the sparse index under --decoded-tile; FAST/TURBO only,\n"
+           "                            default 0. --allow-pending runs all three as one benchmark arm\n"
            "  --expert-grouping 0|1    group MXFP4 experts when the decoded tile is eligible (default 1)\n"
            "  --expert-pack FILE        checked SP2 sidecar under TURBO\n"
            "  --model-id NAME           model id reported by the API\n"

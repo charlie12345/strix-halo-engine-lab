@@ -1,6 +1,8 @@
 #include "strix/env_flags.hpp"
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/ds41_decode_xport.hpp"
+#include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/family_unbound_levers.hpp"
 #include <map>
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/deepseek41_pair_profile_table.hpp"
@@ -413,6 +415,12 @@ std::span<const strix::profile::DefaultItem> default_items() {
         // 2026-11-14 DS41 prefill schedule (bitwise): one MoE window per pass, cap 8192 (ABAB -218 ms at 11,594, hashes equal)
         {"moe_pass_window", "STRIX_DS41_PREFILL_MOE_PASS_WINDOW", "", "0", ""},
         {"decode_xport", "STRIX_DS41_DECODE_XPORT", "", "0", ""},
+        // Bitwise schedules on by default: the attention A8 hand-off of the decode forwards (o_a / o_b inputs written by
+        // their producers) and the joint routed-MoE pass of layers with at most STRIX_DS41_PREFILL_JOINT_LAYER_ROWS rows.
+        {"attn_a8", "STRIX_DS41_ATTN_A8", "", "0", ""},
+        {"prefill_joint_layer", "STRIX_DS41_PREFILL_JOINT_LAYER", "", "0", ""},
+        // Served cold prompts: optional agent checkpoints deferred when the whole-prompt prefill is admitted.
+        {"defer_unshared_snapshots", "STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS", "", "0", ""},
     };
     return items;
 }
@@ -428,12 +436,20 @@ strix::profile::ExecutionReceipt host_receipt(App app, const Resolved& resolved,
     return out;
 }
 
-Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_env, const Probe& probe, const Build& build,
-                 const ::strix::session::kv_precision::Request& kv_request) {
+Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inherited_env, const Probe& probe, const Build& build,
+                 const ::strix::session::kv_precision::Request& kv_request,
+                 std::optional<strix::profile::Name> implicit_profile) {
     Resolved r;
+    // The preset-enabled serving boundary consumes this switch; legacy measurement callers keep it for their parser.
+    const bool baseline_cli = implicit_profile && has(in, "--baseline");
+    const Getenv raw_env = [&](const char* name) -> const char* {
+        if (baseline_cli && std::string_view(name) == "STRIX_DS41_BASELINE") return "1";
+        return inherited_env(name);
+    };
     std::vector<std::string> user;
     for (const auto& a : in) {
         if (a == "--print-effective-config") r.print_only = true;
+        else if (baseline_cli && a == "--baseline") {}
         else user.push_back(a);
     }
     // Product profile first: its switches are environment for everything below (an explicit one wins).
@@ -444,6 +460,14 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
     namespace fp = strix::fast_profile;
     const auto& bundle = strix::ds41::fast_profile::kBundle;
     strix::profile::take_options(profile_engine(), user, profile_inputs);
+    // No profile word: the entry point's preset (Effective passes the model's presets.default for the serve). The
+    // baseline switch keeps the exact tier; an explicit word, '--profile exact' included, is never replaced.
+    if (const char* base = raw_env("STRIX_DS41_BASELINE");
+        implicit_profile && !profile_inputs.profile && !(set(base) && !zero(base))) {
+        profile_inputs.profile = implicit_profile;
+        r.notices.push_back(std::string("deepseek41 defaults: no --profile: the ") + std::string(strix::profile::name(*implicit_profile)) +
+                            " preset (--profile exact or STRIX_DS41_BASELINE=1 keeps the exact tier)");
+    }
     auto fast_env = fp::expand(bundle, raw_env);
     if (const char* value = raw_env("STRIX_DS41_FAST_DENSE_MIN_ROWS");
         fp::set(value) || fp::switch_on(raw_env(bundle.env)) || fp::switch_on(raw_env("STRIX_DS41_FAST_DENSE")))
@@ -468,6 +492,7 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
     r.kv = strix::session::kv_precision::resolve(r.profile->profile, kv_request, kKvCaps);
     const auto profile_env = strix::profile::exports(*r.profile, fast_env);
     r.set_env = profile_env;
+    if (baseline_cli) r.set_env.emplace_back("STRIX_DS41_BASELINE", "1");
     if (auto extra = strix::profile::profile_args(*r.profile); !extra.empty())
         user.insert(user.begin() + (!user.empty() && !user[0].empty() && user[0][0] != '-' ? 1 : 0), extra.begin(), extra.end());
     for (auto& n : r.profile->notices()) r.notices.push_back(std::move(n));
@@ -484,6 +509,21 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
     };
     const auto notice = [&](const std::string& s) { r.notices.push_back(std::string("deepseek41 defaults: ") + s); };
     const bool baseline = set(env("STRIX_DS41_BASELINE")) && !zero(env("STRIX_DS41_BASELINE"));
+    {   // Hybrid sidecar overlay (STRIX_HYBRID_ROT_LUT_PACK, strix/weight/hybrid_rot_lut_overlay.hpp): opt-in, off when
+        // unset. The shared resolver with this run's tier, for one rank and for the pair alike; the device forward opens
+        // the pack and gates it with the tier exported here (its load writes the decline record of a refused tier).
+        namespace hy = strix::weight::hybrid_rot_lut;
+        const hy::Resolution hybrid = hy::resolve(strix::ds41::hybrid_rot_lut::kFamily, env, r.profile->profile, baseline);
+        if (!hybrid.tier_export.empty()) put(hy::kTierEnv, hybrid.tier_export);
+        if (hybrid.request.on() || hybrid.decline) notice(hy::describe(strix::ds41::hybrid_rot_lut::kFamily, hybrid));
+    }
+    {   // The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): a set
+        // STRIX_PAGED_KV_MODE or STRIX_ROT_LUT_PACK is refused by name here, for the rank and the server alike; a set
+        // STRIX_BLOCK_DRAFT_BURST or STRIX_PAGED_TRIGRAM_LOOKUP is a decline the process side records.
+        static constexpr strix::family_unbound::Route route{"deepseek41", "device forward", false, false, false, false,
+                                                             strix::weight::hybrid_rot_lut::kPackEnv};
+        r.declines = strix::family_unbound::resolve(route, env, r.profile->profile, baseline).declines;
+    }
     bool automatic_cohort = false;
     if (app == App::serve) {
         const auto route = last_value(user, "--serve-route");
@@ -620,7 +660,14 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
         }
     }
     if (app == App::serve) {
-        def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", "device", "--slots", "8", "--prefill-rows", "auto"});
+        // --vision: its peak footprint is not in the automatic sizing's admission (the app refuses an explicit
+        // --prefill-rows auto beside it), so use a conservative explicit piece by default.
+        const bool vision_rows = has(user, "--vision") && !has(user, "--prefill-rows");
+        def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", "device", "--slots", "8", "--prefill-rows",
+                               vision_rows ? "512" : "auto"});
+        if (vision_rows)
+            notice("--vision: --prefill-rows 512 instead of auto (the vision peak footprint is outside the automatic "
+                   "sizing; an explicit --prefill-rows N on both ranks chooses another piece)");
         if (automatic_cohort)
             def.insert(def.end(), {"--serve-route", std::string(serve::decode_route_name(serve::DecodeRoute::automatic))});
         if (has(user, "--no-dspark") || has(user, strix::session::speculation_opt_out_flag.data()) || has(user, "--dspark") ||
@@ -685,6 +732,7 @@ std::string describe(App app, const Resolved& r) {
       << "session directory " << r.session.directory << "\n"
       << "session reason " << r.session.reason << "\n";
     for (const auto& n : r.notices) o << "notice " << n << '\n';
+    for (const auto& d : r.declines) o << "decline " << strix::profile::decline_line(d) << '\n';
     return o.str();
 }
 
@@ -738,7 +786,8 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
         for (std::filesystem::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) out.push_back(it->path().filename().string());
         return out;
     };
-    auto r = resolve(app, in, [](const char* n) { return static_cast<const char*>(std::getenv(n)); }, probe, build, kv_request);
+    auto r = resolve(app, in, [](const char* n) { return static_cast<const char*>(std::getenv(n)); }, probe, build, kv_request,
+                     app == App::serve ? std::optional<strix::profile::Name>(kImplicitServeProfile) : std::nullopt);
     kvp::emit_receipt(r.kv);
     if (!r.print_only && r.profile) r.profile->weights.require_honoured();
     for (const auto& [k, v] : r.set_env) {
@@ -747,7 +796,7 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
 #else
         const bool governed = std::any_of(profile_table.begin(), profile_table.end(),
             [&](const auto& row) { return row.env == k; });
-        ::setenv(k.c_str(), v.c_str(), governed ? 1 : 0);
+        ::setenv(k.c_str(), v.c_str(), (governed || k == "STRIX_DS41_BASELINE") ? 1 : 0);
 #endif
     }
     for (const auto& k : r.unset_env) {
@@ -766,6 +815,7 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
         std::exit(0);
     }
     for (const auto& n : r.notices) std::cerr << n << '\n';
+    for (const auto& d : r.declines) (void)strix::profile::record_decline(d, std::cerr);
     // Receipt line on stderr (stdout stays the app's own, e.g. --describe-json); the serve also reports it in its
     // capabilities.
     std::cerr << "profile " << profile_json_storage() << '\n';

@@ -214,6 +214,8 @@ void loader_tests() {
     auto altered = sj::parse_json_unique(json); altered.set("hidden_size", 6);
     check(!sw::index_block_draft(source, altered.dump(), checkpoint), "shape mismatch rejected");
     altered = sj::parse_json_unique(json); altered.set("is_causal", true);
+    check(sw::parse_block_draft_config(altered.dump()).causal && !c.causal, "is_causal selects the causal block form");
+    altered = sj::parse_json_unique(json); altered.set("attention_value_scale", 0.5);
     rejects([&] { static_cast<void>(sw::parse_block_draft_config(altered.dump())); });
     altered = sj::parse_json_unique(json); altered.set("output_multiplier", 2);
     rejects([&] { static_cast<void>(sw::parse_block_draft_config(altered.dump())); });

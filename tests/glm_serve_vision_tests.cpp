@@ -12,6 +12,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -190,6 +191,78 @@ void test_stack_and_frames(const std::string& fixtures) {
 
 }  // namespace
 
+// Where the tower runs (strix/vision/tower_backend.hpp) and what the GLM stack binds for it. The toy tower has head
+// dimension 16, which the HIP runner does not take, so a host build can walk every branch of the rule.
+void test_tower_choice() {
+    namespace vis = strix::vision;
+    const strix::test::PrivateTestDir dir("strix-glm-serve-vision-tower");
+    const auto path = write_file(dir, glm_vision_toy::small_file(false, true, glm::kLanguageHidden), "vision.gguf");
+    serve::media::Limits limits;
+    const auto any_shape = [](const vis::EncoderConfig&, std::string*) { return true; };
+
+    // The rule, in order: build, STRIX_VISION_CPU, reference tier, shape; else the device tower.
+    auto host = gs::make_vision_stack(path, encode, limits);
+    const vis::EncoderConfig config = host->adapter->config();
+    CHECK(!host->tower.device && host->tower.reason.find("links no device tower") != std::string::npos);
+    CHECK(std::strcmp(host->encoder->arithmetic(), "vision-ref-f32") == 0);
+    vis::TowerRequest request;
+    request.device_linked = true;
+    CHECK(vis::choose_tower(config, request, any_shape).device);
+    request.cpu = true;
+    CHECK(vis::choose_tower(config, request, any_shape).reason == "STRIX_VISION_CPU=1");
+    request.cpu = false;
+    request.reference_tier = true;
+    const vis::TowerChoice exact = vis::choose_tower(config, request, any_shape);
+    CHECK(!exact.device && exact.reason.find("exact profile") != std::string::npos);
+    request.reference_tier = false;
+    const vis::TowerChoice shape = vis::choose_tower(config, request);  // the HIP shape test
+    CHECK(!shape.device && shape.reason.find("head dimension") != std::string::npos);
+
+    // The stack: a device request the runner cannot take falls back to the host reference and says why; the factory
+    // is not called. Without a factory the request's device_linked does not stand.
+    int built = 0;
+    const vis::DeviceTowerFactory counting = [&built](vis::VisionAdapter& a, const vis::EncoderWeights& w, vis::TowerLazyLoad&) {
+        ++built;
+        return std::unique_ptr<vis::EncoderBackend>(std::make_unique<vis::ReferenceEncoder>(a.config(), w));
+    };
+    auto refused = gs::make_vision_stack(path, encode, limits, request, counting);
+    CHECK(!refused->tower.device && built == 0 && refused->tower.reason.find("does not take this tower") != std::string::npos);
+    CHECK(refused->bridge->identity().find("vision-ref-f32") != std::string::npos);
+    auto unlinked = gs::make_vision_stack(path, encode, limits, request);
+    CHECK(!unlinked->tower.device && unlinked->tower.reason.find("links no device tower") != std::string::npos);
+
+    // The shared binding: a chosen device tower comes from the factory with its lazy hooks; any other choice is the
+    // host reference and leaves the hooks empty.
+    int loads = 0;
+    const vis::DeviceTowerFactory lazy_tower = [&](vis::VisionAdapter& a, const vis::EncoderWeights& w, vis::TowerLazyLoad& lazy) {
+        ++built;
+        lazy.load = [&loads] { ++loads; };
+        return std::unique_ptr<vis::EncoderBackend>(std::make_unique<vis::ReferenceEncoder>(a.config(), w));
+    };
+    vis::TowerLazyLoad lazy;
+    auto device = vis::make_tower_backend(*host->adapter, host->weights, vis::TowerChoice{true, "device tower"}, lazy_tower, lazy);
+    CHECK(device && built == 1 && static_cast<bool>(lazy.load) && !lazy.rollback);
+    lazy.load();
+    CHECK(loads == 1);
+    auto reference = vis::make_tower_backend(*host->adapter, host->weights, vis::TowerChoice{false, "host"}, lazy_tower, lazy);
+    CHECK(reference && built == 1 && !lazy.load && std::strcmp(reference->arithmetic(), "vision-ref-f32") == 0);
+
+    // The plan the server judges before it loads the language model: the host reference holds no device bytes and
+    // names the reference arithmetic.
+    const gs::VisionTowerPlan plan = gs::plan_vision_tower(path, request);
+    CHECK(!plan.choice.device && plan.device_bytes == 0 && plan.arithmetic == "vision-ref-f32");
+
+    // The identity the device runner reports for this family: the projector runs its own host steps, so no device
+    // projector suffix under any projector switch.
+    vis::EncoderOptions options = host->adapter->device_options();
+    CHECK(options.host_projector);
+    options.forms = vis::EncoderForms{};
+    options.attention_terms = 1U;
+    CHECK(std::strcmp(vis::Encoder::effective_arithmetic(options), "vision-f16-v1") == 0);
+    options.forms.packed_project = true;
+    CHECK(std::strcmp(vis::Encoder::effective_arithmetic(options), "vision-f16-v1") == 0);
+}
+
 int main(int argc, char** argv) {
 #ifdef STRIX_VISION_FIXTURE_DIR
     const std::string fixtures = argc >= 2 ? argv[1] : STRIX_VISION_FIXTURE_DIR;
@@ -202,6 +275,7 @@ int main(int argc, char** argv) {
 #endif
     try {
         test_stack_and_frames(fixtures);
+        test_tower_choice();
     } catch (const std::exception& e) {
         std::printf("FAIL exception: %s\n", e.what());
         return 1;

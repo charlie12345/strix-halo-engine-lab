@@ -43,6 +43,20 @@ std::size_t serve_slots(std::size_t requested, bool single_pass) {
     return std::clamp<std::size_t>(
         requested != 0 ? requested : env_count("STRIX_G4_SERVE_SLOTS", kDecodePassRows, maximum), 1U, maximum);
 }
+ServePrefixPolicy serve_prefix_policy() {
+    ServePrefixPolicy policy;
+    policy.enabled = serve_batched() && strix::env_flag_default_on("STRIX_G4_SERVE_PREFIX");
+    policy.max_bytes = std::uint64_t{env_count("STRIX_G4_SERVE_PREFIX_MB", 4096, 1U << 20U)} << 20U;
+    return policy;
+}
+std::size_t cohort_serve_slots(std::size_t requested) {
+    if (!serve_batched()) return 1;
+    // The default width stays one native frame (memory: one KV stream per slot); a deployment or STRIX_G4_SERVE_SLOTS
+    // may ask for every lane of the cohort decoder's pass.
+    const std::size_t maximum = Gemma4CohortDecoder::kPassRows;
+    return std::clamp<std::size_t>(
+        requested != 0 ? requested : env_count("STRIX_G4_SERVE_SLOTS", kDecodePassRows, maximum), 1U, maximum);
+}
 std::size_t serve_slots(std::size_t requested, const Backend& backend, bool has_drafts) {
     // Packed serving and input continuation are limited to one physical pass.
     const bool single_pass = backend.uses_packed_serve() || (!has_drafts && backend.input_continuation_supported());
@@ -160,8 +174,9 @@ struct Api::Impl {
     // Prompt prefix cache (STRIX_G4_SERVE_PREFIX=0 off): committed states at the end of each prompt and of each
     // finished request, reused by a later prompt that starts with exactly those tokens (a conversation's next turn).
     // LRU within STRIX_G4_SERVE_PREFIX_MB (default 4096) of KV and 16 entries.
-    const bool prefix_cache = batched && strix::env_flag_default_on("STRIX_G4_SERVE_PREFIX");
-    const std::size_t prefix_bytes = env_count("STRIX_G4_SERVE_PREFIX_MB",4096,1U << 20U) << 20U;
+    const ServePrefixPolicy prefix_policy = serve_prefix_policy();
+    const bool prefix_cache = batched && prefix_policy.enabled;
+    const std::size_t prefix_bytes = static_cast<std::size_t>(prefix_policy.max_bytes);
     std::uint64_t steps=0;
     // An optional field this server does not know is ignored with one warning per name (the other engines' shared
     // API layer ignores them); STRIX_G4_SERVE_STRICT_FIELDS=1 restores the refusal. Fields that change sampling or
@@ -194,7 +209,7 @@ struct Api::Impl {
             auto decoder = std::make_unique<Gemma4CohortDecoder>(backend, drafts, defaults.draft_k);
             config = cohort_config(backend, *decoder);
             packed_backend = std::make_unique<Gemma4Cohort>(std::move(decoder), backend.config().max_positions,
-                Gemma4CohortDecoder::kPassRows, static_cast<std::uint32_t>(slots));
+                Gemma4CohortDecoder::kFrameRows, static_cast<std::uint32_t>(slots));
         } else {
             packed_slots = std::make_unique<CohortSlots>(backend, &backend_mutex);
             auto plain = std::make_unique<PackedSlotCohort<CohortSlots>>(*packed_slots,

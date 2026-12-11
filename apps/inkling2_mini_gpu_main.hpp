@@ -13,6 +13,7 @@
 #include "inkling2/inkling2_mini_program_cuda.hpp"
 #endif
 #include "inkling2/inkling2_mini_drafters.hpp"
+#include "inkling2/inkling2_mini_multipliers.hpp"
 #include "inkling2/inkling2_mini_verify_cost.hpp"
 #include "inkling2/inkling2_mini_draft_model.hpp"
 #include "spec/verify/resident_block_pass.hpp"
@@ -183,7 +184,8 @@ public:
                      bool expert_width_route = false, std::string_view cost_device = {},
                      CliGroupedMoeRequest grouped_moe = {}, const profile::Lookup& tier_env = {},
                      bool route_ksplit = false, std::string_view hip_decode_wmma_unset = "0",
-                     spec::AdaptiveDraftPolicy adaptive_draft = {}, [[maybe_unused]] bool decode_step_attention = false)
+                     spec::AdaptiveDraftPolicy adaptive_draft = {}, [[maybe_unused]] bool decode_step_attention = false,
+                     const dflash_rot_lut::PackRequest& dflash_rot_lut = {})
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
@@ -233,6 +235,15 @@ public:
         std::cerr << "Inkling verify_rows " << mini_verify_rows_name(levers.verify_rows, verify_rows);
         if (load.verify_rows > 1U) std::cerr << " window_rows " << decoder_.max_verify_rows();
         std::cerr << '\n';
+        // The shared engine multipliers that bind to the decoder itself, before a drafter or a program records its
+        // head: STRIX_PAGED_KV_MODE is refused by name (no paged reader on this decoder), STRIX_ROT_LUT_PACK binds
+        // the pack's vocabulary head on HIP (the other stage classes are declined by record), and the block drafter
+        // gets its rot-lut images (--dflash-rot-lut, or the pack beside the drafter) and shortlist head rows.
+        static_cast<void>(mini_require_paged_kv(tier_));
+        mini_bind_rot_lut_head(decoder_,
+            mini_bind_rot_lut_pack(load.checkpoint, tier_, std::cerr, kMiniBuildBackend == "hip"), std::cerr);
+        mini_bind_draft(decoder_, dflash_rot_lut, dflash ? std::filesystem::path(dflash) : std::filesystem::path{}, tier,
+                        std::cerr);
         if (dspark) drafter_.emplace(decoder_, load.positions, dspark);
         // The block-diffusion drafter (--dflash DIR): the shared device forward over the same tap plane.
         if (dflash) {
@@ -242,6 +253,7 @@ public:
                       << dflash_->config().layers << " window " << dflash_->config().window << " selector top-k "
                       << dflash_->config().selector_top_k << '\n';
         }
+        bind_multipliers(load);
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
         // The speculator's one-row steps on the CUDA step program (the program route's forms and fusion) over this
         // decoder's own state: same KV / histories / DSpark taps, so drafting passes on the resident verify windows
@@ -317,6 +329,7 @@ public:
         if (decoder_.window_programs())
             std::cerr << "inkling2 verify window programs captured " << decoder_.window_program_captures() << '\n';
         resident_owner_.report(adaptive_draft_.enabled() ? "adaptive" : can_resident_dflash() ? "dflash" : "dspark");
+        if (multipliers_) std::cerr << multipliers_->stats_line() << '\n';
         dump_taps();
     }
     DeviceCliDecoder(const DeviceCliDecoder&) = delete;
@@ -326,7 +339,10 @@ public:
         // Provenance: the prompt is registered as a window before its rows are captured, every captured row counts
         // against it, and the window closes with the prefill (the packer refuses windows shared with held-out sets).
         if (calibration_) decoder_.set_calibration_window(calibration_->add_window(ids));
-        if (!taps_path_.empty()) prompt_ids_.assign(ids.begin(), ids.end());
+        if (!taps_path_.empty() || (multipliers_ && multipliers_->wants_prompt()))
+            prompt_ids_.assign(ids.begin(), ids.end());
+        // The shortlist head's hot-rare table follows the stream from the prompt on (a no-op while it is not bound).
+        if (dflash_) dflash_->observe_prompt_tokens(0U, std::span<const std::uint32_t>(ids.data(), ids.size()));
         const auto next = decoder_.prefill(ids, logits);
         if (calibration_) {
             decoder_.set_calibration_window(std::nullopt);
@@ -382,6 +398,9 @@ public:
 
     exec::ResidentDraftVerifyOutput resident_speculation_step(std::uint32_t anchor, std::uint32_t first,
         std::uint32_t room, std::uint32_t eos, TokenSampler* sampler) override {
+        // The resident device round drafts and verifies without the chain arms: the draft multipliers do not run here.
+        if (multipliers_)
+            multipliers_->decline_route("resident-block", "the resident device round drafts without the chain arms", std::cerr);
         return resident_owner_.step_with_drafters(decoder_, can_resident_dflash() ? dflash_.get() : nullptr,
             drafter_ ? &*drafter_ : nullptr, adaptive_draft_, anchor, first, room,
             std::span(&eos, 1U), sampler, served_block_verify_);
@@ -425,21 +444,49 @@ public:
     std::vector<ChainArm> chain_arms(std::uint32_t anchor, std::uint32_t position) override {
         if (drafter_) drafter_->start(anchor, position);
         if (dflash_) dflash_->start(anchor, position);
-        return mini_draft_arms(drafter_ ? &*drafter_ : nullptr, dflash_.get(), block_wins_ties_,
-                              kMiniBuildBackend == "hip");
+        auto arms = mini_draft_arms(drafter_ ? &*drafter_ : nullptr, dflash_.get(), block_wins_ties_,
+                                    kMiniBuildBackend == "hip");
+        if (multipliers_) {
+            multipliers_->begin(anchor, position, prompt_ids_);
+            multipliers_->apply(arms, dflash_.get());
+        }
+        return arms;
     }
 
     spec::ChainDrafter* chain_drafter(std::uint32_t anchor, std::uint32_t position) override {
+        spec::ChainDrafter* chain = nullptr;
         if (dflash_) {
             dflash_->start(anchor, position);
-            return dflash_.get();
+            chain = dflash_.get();
+        } else if (drafter_) {
+            drafter_->start(anchor, position);
+            chain = &*drafter_;
         }
-        if (!drafter_) return nullptr;
-        drafter_->start(anchor, position);
-        return &*drafter_;
+        if (chain == nullptr || !multipliers_) return chain;
+        multipliers_->begin(anchor, position, prompt_ids_);
+        return multipliers_->wrap(chain, chain == dflash_.get());
     }
 
 private:
+    // The draft multipliers of this load (inkling2_mini_multipliers.hpp), opt-in: unset, nothing is built and every
+    // route is the incumbent. STRIX_BLOCK_DRAFT_BURST / STRIX_PAGED_TRIGRAM_LOOKUP decorate the chain arms of the auto
+    // route. The multipliers that bind to the decoder (paged KV refusal, rot-lut pack, drafter images) are bound in
+    // the constructor, before the drafters.
+    void bind_multipliers(const serve::SerialGenerationLoad& load) {
+        auto& owner = multipliers_.emplace(mini_multiplier_request(tier_, "cli", dflash_ ? dflash_->config().block : 0U,
+            load.positions, decoder_.max_verify_rows()), std::cerr);
+        if (!owner.active()) {
+            multipliers_.reset();
+            return;
+        }
+        std::cerr << owner.describe() << '\n';
+        // The SCL controller asks for one draft per row through chain_drafter: it reschedules the forward.
+        if (load.scl) {
+            owner.decline_route("scl", "the SCL controller reschedules the forward", std::cerr);
+            multipliers_.reset();
+        }
+    }
+
     // File: "INKTAPS1", u32 positions, u32 row width (taps x hidden), u32 prompt ids, u32 0, the prompt ids (u32), then
     // the BF16 tap rows [position][tap][hidden] of every committed position (the generated ids are the CLI's output).
     void dump_taps() noexcept {
@@ -475,6 +522,7 @@ private:
     spec::EngineVerifyTarget<MiniResidentDecoder> target_{decoder_};
     std::optional<MiniResidentDSpark> drafter_;
     std::unique_ptr<MiniResidentDFlash> dflash_;
+    std::optional<spec::multipliers::DraftMultipliers> multipliers_;  // unset: both draft multipliers off
     spec::ResidentBlockOwner resident_owner_;
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
     std::optional<MiniCudaProgramDecoder> plain_;  // after decoder_: destroyed first (it holds the decoder)
@@ -654,6 +702,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
     }
     std::unique_ptr<MiniResidentDFlash> draft;
     if (options.dflash) {
+        mini_bind_draft(decoder, options.dflash_rot_lut, options.dflash, options.tier.profile, std::cerr);
         draft = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder}, options.dflash, options.tier.profile,
             strix::spec::dflash::BlockSplitQualification{}, 1U, 0U, 0U, options.weights.tier.env);
         std::cerr << "strix-dflash-gate/v1 scores first-proposal-preselector\n";
@@ -853,6 +902,7 @@ int main(int argc, char** argv) {
                   << " MODEL_FILE_OR_DIR (TOKEN [TOKEN ...] | --prompt TEXT | --messages FILE) [--tokenizer FILE]"
                      " [--prefill-chunk N] [--packed-decode | --expert-batch-decode] [--generate N] [--logits FILE]"
                      " [--speculation off|auto|verify|lookup] [--dspark FILE|off] [--dflash DIR|off]"
+                     " [--dflash-rot-lut PACK|off]"
                      " [--step-graph | --no-step-graph"
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
                      " | --step-program (default for decode)"
@@ -1158,7 +1208,8 @@ int main(int argc, char** argv) {
                             loaded->scope.cost_device,
                             cli::cli_grouped_moe_request(options.tier, hip_moe_fp16, loaded->scope.device_class,
                                 options.cuda_fixed_grouped_bound), options.weights.tier.env, route_ksplit,
-                            mini_hip_decode_wmma_unset(options.tier), adaptive_draft, options.decode_step.attention);
+                            mini_hip_decode_wmma_unset(options.tier), adaptive_draft, options.decode_step.attention,
+                            options.dflash_rot_lut);
                         const auto slots = capacity_probe && mode.paged ? candidate->resident_paged_kv_slots() : 1U;
                         return serve::ChunkAdmission<std::unique_ptr<cli::DeviceCliDecoder>>{std::move(candidate), slots};
                     });

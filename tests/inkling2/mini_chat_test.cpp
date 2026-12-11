@@ -126,8 +126,31 @@ bool check_cli_server_parity() {
            matches("CLI request with reasoning_effort high (explicit override)", cli_high, expected_high);
 }
 
+bool check_http_image_frames() {
+    const auto source = parse_json(R"([{"role":"user","content":[{"type":"text","text":"Look"},{"type":"image_url","image_url":{"url":"unused"}},{"type":"text","text":"Again"},{"type":"image_url","image_url":{"url":"unused"}}]}])");
+    const auto normalized = parse_json(R"([{"role":"user","content":[{"type":"text","text":"Look"},{"type":"text","text":"<|unused_200054|>"},{"type":"text","text":"Again"},{"type":"text","text":"<|unused_200054|>"}]}])");
+    const auto before = normalized.dump();
+    const auto http = render_inkling2_http_chat(normalized, {}, Json("none"));
+    if (!matches("HTTP/CLI image frame parity", http, render_inkling2_chat(source, {}, Json("none"), true)) ||
+        normalized.dump() != before) return false;
+    try { (void)render_inkling2_http_chat(source); return false; }
+    catch (const ChatTemplateError&) {}
+    const auto text = parse_json(R"([{"role":"user","content":"hello"}])");
+    // Only a part that is exactly the placeholder (what the media normalizer writes) is an image frame. Text that
+    // merely contains it stays a text frame; the service refuses the reserved token in a prompt without rows.
+    const auto holds = parse_json(R"([{"role":"user","content":[{"type":"text","text":"see <|unused_200054|> here"}]}])");
+    const auto plain = parse_json(R"([{"role":"user","content":"<|unused_200054|>"}])");
+    for (const auto* literal : {&holds, &plain}) {
+        const auto rendered = render_inkling2_http_chat(*literal, {}, Json("none"));
+        if (rendered.find("<|content_image|>") != std::string::npos ||
+            !matches("HTTP literal placeholder text", rendered, render_inkling2_chat(*literal, {}, Json("none"))))
+            return false;
+    }
+    return matches("HTTP text unchanged", render_inkling2_http_chat(text), render_inkling2_chat(text));
+}
+
 int main() {
-    return check_template() && check_errors() && check_images() && check_cli_server_parity() &&
+    return check_template() && check_errors() && check_http_image_frames() && check_images() && check_cli_server_parity() &&
            matches("shared compact JSON", chat_kit::compact_json(parse_json(R"({"z":[1e-4,1e-5,1e15,1e16,-0.0,-0],"a":0})"),
                                                                  chat_kit::JsonKeyOrder::recursive),
                    R"({"a":0,"z":[0.0001,1e-05,1000000000000000.0,1e+16,-0.0,0]})") ? 0 : 1;

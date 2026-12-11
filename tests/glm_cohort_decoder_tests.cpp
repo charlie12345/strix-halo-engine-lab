@@ -9,6 +9,7 @@
 #include "strix/exec/linear_workspace.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/cohort_lane_store.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/serve/step_planner.hpp"
 
@@ -1066,8 +1067,106 @@ void seeded_draft_pricing() {
     check(plan.max_draft_by_live[7] == 1U, "G2 uses supplied width cost and admits any positive gain");
 }
 
+struct RetentionEngine : GroupEngine {
+    using GroupEngine::GroupEngine;
+    bool allow_store = true;
+    bool wmma = false;
+    unsigned media_calls = 0;
+    mutable std::uint32_t selection_lanes = 0;
+    bool select_turbo_prefill(std::uint64_t, unsigned, bool, std::uint32_t lanes, std::uint32_t) const {
+        selection_lanes = lanes;
+        return wmma;
+    }
+    std::uint64_t bound_request = 0;
+    void bind_cohort_slot(std::uint32_t, std::uint64_t request, std::span<const std::uint32_t>) {
+        bound_request = request;
+    }
+    static std::uint64_t prefix_state_bound(std::uint64_t rows) { return rows * sizeof(std::uint32_t); }
+    bool prefix_store_allowed(std::uint64_t) const { return allow_store; }
+    std::vector<std::uint8_t> state_bytes_upto(std::uint32_t slot, std::uint64_t rows) {
+        if (rows != ctx.at(slot).size()) throw std::logic_error("snapshot at a wrong frontier");
+        std::vector<std::uint8_t> bytes(ctx[slot].size() * sizeof(std::uint32_t));
+        std::memcpy(bytes.data(), ctx[slot].data(), bytes.size());
+        return bytes;
+    }
+    void restore_state(std::uint32_t slot, const std::vector<std::uint8_t>& bytes, std::uint64_t rows) {
+        if (bytes.size() != prefix_state_bound(rows)) throw std::logic_error("snapshot size");
+        ctx.at(slot).resize(static_cast<std::size_t>(rows));
+        std::memcpy(ctx[slot].data(), bytes.data(), bytes.size());
+    }
+    std::uint32_t cohort_prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens,
+                                 std::uint64_t pos, bool last, bool mtp) {
+        ++media_calls;
+        return mtp ? Engine::prefill_mtp(slot, tokens, pos, last) : Engine::prefill(slot, tokens, pos);
+    }
+};
+
+void prompt_retention_and_media_binding() {
+    for (const bool mtp : {false, true}) {
+        RetentionEngine engine(64U, 4U), cold(64U, 4U);
+        gs::CohortDecoderConfig cfg;
+        cfg.slots = 64U;
+        cfg.capacity = 128U;
+        cfg.prefill_chunk = 4U;
+        cfg.mtp = mtp;
+        cfg.lane_spec = sv::PairLaneSpec::plain;
+        cfg.media = true;
+        auto backend = gs::make_glm_cohort(engine, cfg);
+        auto reference = gs::make_glm_cohort(cold, cfg);
+        check(backend->lane_state_supported() && !backend->decode_rows_reusable(), "prompt-only trunk retention");
+        check(backend->lane_restore_alignment() == 4U && backend->prompt_group_capacity().members == 1U,
+              "chunk-aligned restores and media prompts keep independent splice calls");
+        sv::CohortRetention retention;
+        retention.identity = {"toy-glm", "exact", "glm-prompt-trunk-v1", 1U};
+        retention.policy.max_entries = 4U;
+        retention.policy.max_bytes = 4096U;
+        sv::CohortLaneStore home(*backend, retention);
+        sv::CohortRequest first;
+        first.id = 41U;
+        first.prompt = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+        backend->bind_lane(63U, first.id, {});
+        check(engine.bound_request == first.id, "media request id reaches its physical slot (including slot 63)");
+        check(home.admit(63U, first) == 0U, "cold prompt misses the shared home");
+        backend->prefill(63U, first.prompt, true);
+        home.prompt_read(63U, first, first.prompt);
+        home.retire(63U, first, first.prompt, true);
+        backend->release(63U);
+        auto next = first;
+        next.id = 42U;
+        next.prompt.insert(next.prompt.end(), {9U, 10U});
+        const auto restored = home.admit(0U, next);
+        check(restored == 8U, "shared home restores the immutable trunk into a different slot");
+        backend->prefill(0U, std::span(next.prompt).subspan(static_cast<std::size_t>(restored)), false);
+        reference->prefill(0U, next.prompt, true);
+        check(engine.ctx[0] == cold.ctx[0] && engine.spec[0].drafts == cold.spec[0].drafts && engine.chunk_ok,
+              "restored suffix and MTP bootstrap equal the cold prompt");
+        check(engine.media_calls == 3U, "each prompt chunk dispatches through the media binding");
+        const auto before = engine.ctx[1];
+        check(!backend->restore_lane(1U, {}, 8U) && engine.ctx[1] == before,
+              "missing snapshot declines before mutation");
+        engine.allow_store = false;
+        check(!backend->capture_lane(63U, 8U, sv::CohortBackend::LaneStatePurpose::prompt).owner,
+              "host pressure refuses an aligned snapshot");
+        engine.allow_store = true;
+        check(!backend->capture_lane(0U, 10U, sv::CohortBackend::LaneStatePurpose::prompt).owner,
+              "unaligned prompt frontiers do not capture state");
+        // The decoder's own selection keeps a WMMA-arithmetic trunk out of the exact-identity home.
+        engine.wmma = true;
+        backend->prefill(2U, first.prompt, true);
+        check(!backend->capture_lane(2U, 8U, sv::CohortBackend::LaneStatePurpose::prompt).owner,
+              "a WMMA-prefilled trunk declines capture at the decoder boundary");
+        check(cfg.slots == 64U && engine.selection_lanes == 1U,
+              "a lone prompt asks for the single-lane prefill row in a 64-slot cohort (capacity is not a lane)");
+        engine.wmma = false;
+        backend->prefill(3U, first.prompt, true);
+        check(backend->capture_lane(3U, 8U, sv::CohortBackend::LaneStatePurpose::prompt).owner != nullptr,
+              "the same aligned frontier captures under the exact arithmetic");
+    }
+}
+
 int main() {
     try {
+        prompt_retention_and_media_binding();
         seeded_draft_pricing();
         (void)run_pair(4U, 3U, true, true, true, sv::PairLaneSpec::speculate, false, true);
         deferred_draft_context();

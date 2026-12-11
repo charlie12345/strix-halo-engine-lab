@@ -80,8 +80,9 @@ Options parse_options(
                     if (argv[i-1]==std::string_view("--generate")) generate=std::strtoull(arg.c_str(),nullptr,10);
                     else if (argv[i-1]==std::string_view("--prompt-ids")) prompt_ids_path=arg;
                 } else if ((sample_flag && eq==std::string::npos) || arg=="--generate" || arg=="--context" || arg=="--prefill-moe-route-bf16" ||
+                           arg=="--dflash" || arg=="--dflash-rot-lut" || arg=="--dflash-tap" || arg=="--dflash-head" ||
                            strix::session::speculation_neutral_value_option(arg) ||
-                           strix::onfly_i4::weight_format_value_option(arg)) {
+                           strix::onfly_i4::weight_format_value_option(arg) || strix::rot_lut_manifest::value_option(arg)) {
                     value_next=true;
                     if (arg!="--generate" && arg!="--context") leading=false;
                     prompt_ids_file |= arg=="--prompt-ids";
@@ -91,7 +92,9 @@ Options parse_options(
                     leading=false;
                     http_serve |= arg=="--http-serve";
                     plain &= sample_flag || draft_policy_flag || arg.starts_with("--context=") || arg=="--unqualified-context" ||
+                        arg=="--dflash-speculate" || arg=="--no-graph" ||
                         strix::session::speculation_neutral_inline_option(arg) || strix::onfly_i4::weight_format_inline_option(arg) ||
+                        strix::rot_lut_manifest::inline_option(arg) ||
                         arg=="--print-effective-config" || arg=="--mtp-bundle" || arg.starts_with("--mtp-bundle=");
                 } else {
                     ++prompt_tokens;
@@ -126,9 +129,12 @@ Options parse_options(
         // Shared default resolution; this engine declares an exact, faster path that needs a drafter bundle.
         constexpr strix::session::SpeculationCapability capability{"qwen",true,true,true,true};
         strix::session::SpeculationRequest speculation;
-        const bool pair_owns_route = pair_form && deploy::resident::split_state(*pair_form);
+        // The serial pair HTTP executors (resident layer pair, HTTP --pair-mode=disaggregate) decode target-only.
+        const bool pair_owns_route = (pair_form && deploy::resident::split_state(*pair_form)) ||
+            (http_serve && pair_mode == pair::StartupMode::disaggregate);
         if (pair_owns_route && (explicit_mtp || !bundle.empty()))
-            throw std::invalid_argument("resident pair currently requires target-only generation");
+            throw std::invalid_argument(std::string(pair_form ? "resident pair" : "--pair-mode=disaggregate") +
+                                        " currently requires target-only generation");
         speculation.cli_opt_out=no_mtp || pair_owns_route;
         speculation.environment=parse_options_speculation_environment();
         speculation.baseline=baseline;
@@ -273,7 +279,7 @@ Options parse_options(
             "[--mtp --mtp-sidecar FILE --mtp-sidecar-sha256 HEX (--mtp-golden FILE --mtp-golden-sha256 HEX | --mtp-golden-dump FILE) [--mtp-window-expert-union --mtp-window-expert-union-bytes N] [--mtp-window-hyper-mix] [--mtp-window-qsa-rows] [--mtp-window-prefix] [--mtp-draft-chain [--mtp-draft-vocab FILE[,FILE...]|auto:DIR] [--mtp-draft-context-vocab N] [--mtp-draft-exact] [--mtp-draft-q4] [--mtp-ngram-draft[=on|off|auto|ctx|copy|wide|first]] [--mtp-confidence-cut=P]] [--mtp-draft-profile base|distill-d|distill-g|qwen4-1207] (explicit source/conversion/cast/budget options required)] "
             "[--profile exact|fast|turbo] [--allow-pending] [--optimization-profile auto|manual] [--prefill-moe-route-bf16 on|off] [--baseline] [--print-effective-config] [--prefill-exact-fp16] [--prefill-disable NAME[,NAME...]] [--config FILE] [--execution-inventory] [--host-dispatch-telemetry] [--execution-telemetry-trace] [--device-queue-trace] "
             "[--numerical-profile exact-v5|hc-splitk-f32-v1|q51-a8-down-v1|hc-splitk-f32+q51-a8-down-v1|q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-deferred-norm-f32+q51-q80-a8-down-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1] [--prefill-numerical-profile NAME] "
-            "[--teacher-forced-score[=prompt] --generate 1 [--teacher-logits-file PATH [--teacher-logits-rows PATH]]] [--dense-q6p-pack PATH] [--dense-trellis-pack PATH] "
+            "[--teacher-forced-score[=prompt] --generate 1 [--teacher-logits-file PATH [--teacher-logits-rows PATH]]] [--dense-q6p-pack PATH] [--dense-trellis-pack PATH] [--rot-lut-pack PACK [--rot-lut-source CHECKPOINT]] "
             "[--gpu-greedy-token] [--logprob-token ID ...] [--offline-tuning-cache FILE [--offline-compile-provenance FILE]] [--gdn-recurrent-layout baseline|stride32|stride33|transposed] [--gdn-recurrent-storage key-value|value-key] [--kv native|bf16|int8 (= legacy --attention-kv-storage bf16|kv-int8-tok-v1)] [--known-prefix-window --known-prefix-rows 2|4|8 --known-prefix-expert-union] [--known-window-router-rows] [--known-prefix-prefill-rows 16..32768 --known-prefix-workspace-budget-bytes N --known-prefix-host-metadata-budget-bytes N --known-prefix-uma-budget-bytes N --known-prefix-host-headroom-bytes N] [--prompt-lookup [--prompt-lookup-depth 0|1|2 | --prompt-lookup-adaptive] [--prompt-lookup-snapshot occupied-kv-v1 --prompt-lookup-snapshot-bytes N]] [--serve-prefix-u32le FILE ... --serve-concurrency 1|2|4 [--serve-tensor-cohort-rows 2|4 | --serve-prefill-rows 2|4|8|16..2048 --serve-prefill-workspace-budget-bytes N --serve-prefill-host-metadata-budget-bytes N] --serve-memory-budget-bytes N --serve-request-budget-bytes N --serve-headroom-bytes N] [--gdn-islands] [--qsa-hierarchical-selection] [--qsa-gqa-heads-per-block 1|2|4] [--prepared-eager] [--moe-shared-overlap [--moe-token-cost-policy]] [--moe-overlap-arena-budget-bytes N] [--batched-moe-activation] [--validation-final-state DIR] [--validation-final-state-max-bytes N] [--reference FILE] [--max-logit-error X] "
             "[--context N [--unqualified-context]] [--residency register|copy] [--coalesce-gap BYTES] [--model-copy-tier none|normalization|hot_nonexpert|experts --model-copy-payload-bytes N --model-retained-budget N --model-setup-peak-budget N] "
             "[--planned-ple-io] [--ple-cpu-helper-threads 1..8] [--ple-cache-rows N --ple-cache-budget-bytes N] [--ple-max-rows-per-io N] [--ple-max-inflight-ios N] "
@@ -285,6 +291,7 @@ Options parse_options(
     }
 
     Options options;
+    bool graph_disabled = false;
     options.pair_form = pair_form;
     options.pair_mode = pair_mode;
     if (const char* value = ::strix::levers::raw("STRIX_PRINT_MODEL_GRAPH")) options.print_model_graph = std::string_view(value) == "1";
@@ -359,6 +366,44 @@ Options parse_options(
         if (argument == "--image-rows") {
             if (index + 1 >= argc || std::string_view(argv[index + 1]).empty()) throw std::invalid_argument("missing --image-rows value");
             options.image_rows.emplace_back(argv[++index]);
+            continue;
+        }
+        if (argument == "--block-drafter-file") {
+            if (!options.mtp.block_drafter.empty() || index + 1 >= argc || std::string_view(argv[index + 1]).empty())
+                throw std::invalid_argument("duplicate or missing --block-drafter-file value");
+            options.mtp.block_drafter = argv[++index];
+            continue;
+        }
+        if (argument == "--dflash") {
+            if (!options.dflash_directory.empty() || index + 1 >= argc || std::string_view(argv[index + 1]).empty())
+                throw std::invalid_argument("duplicate or missing --dflash value");
+            options.dflash_directory = argv[++index];
+            continue;
+        }
+        if (argument == "--dflash-speculate" || argument == "--dflash-score-only") {
+            if (options.dflash_speculate || options.dflash_score_only)
+                throw std::invalid_argument("duplicate or conflicting --dflash-speculate / --dflash-score-only");
+            (argument == "--dflash-speculate" ? options.dflash_speculate : options.dflash_score_only) = true;
+            continue;
+        }
+        if (argument == "--dflash-tap") {
+            const std::string_view value = index + 1 < argc ? std::string_view(argv[index + 1]) : std::string_view{};
+            if (!options.dflash_tap.empty() || (value != "stream0" && value != "mean" && value != "block-input"))
+                throw std::invalid_argument("duplicate --dflash-tap, or a value that is not stream0, mean or block-input");
+            options.dflash_tap = argv[++index];
+            continue;
+        }
+        if (argument == "--dflash-head") {
+            const std::string_view value = index + 1 < argc ? std::string_view(argv[index + 1]) : std::string_view();
+            if (!options.dflash_head.empty() || (value != "auto" && value != "stored"))
+                throw std::invalid_argument("duplicate --dflash-head, or a value that is not auto or stored");
+            options.dflash_head = argv[++index];
+            continue;
+        }
+        if (argument == "--dflash-rot-lut") {
+            if (!options.dflash_rot_lut_pack.empty() || index + 1 >= argc || std::string_view(argv[index + 1]).empty())
+                throw std::invalid_argument("duplicate or missing --dflash-rot-lut value");
+            options.dflash_rot_lut_pack = argv[++index];
             continue;
         }
         if (argument == "--vision") {
@@ -445,10 +490,27 @@ Options parse_options(
             }
             if (turbo_flag) continue;
         }
+        // rot-lut pack (strix/rot_lut_manifest_plan.hpp): a weight-format switch like the one above, not a route.
+        {
+            using Req = strix::rot_lut_manifest::Request;
+            bool rot_lut_flag = false;
+            for (const auto& [flag, field] : {std::pair<std::string_view, std::string Req::*>{strix::rot_lut_manifest::kPackOption, &Req::pack},
+                                              {strix::rot_lut_manifest::kSourceOption, &Req::source}}) {
+                if (argument != flag && !(argument.starts_with(flag) && argument.size() > flag.size() && argument[flag.size()] == '=')) continue;
+                const auto value = argument == flag ? (index + 1 < argc ? std::string_view(argv[++index]) : std::string_view{})
+                                                    : argument.substr(flag.size() + 1U);
+                if (value.empty() || value.starts_with("--")) throw std::invalid_argument(std::string(flag) + " requires a value");
+                if (!(options.rot_lut_request.*field).empty()) throw std::invalid_argument("duplicate " + std::string(flag));
+                options.rot_lut_request.*field = std::string(value);
+                rot_lut_flag = true;
+                break;
+            }
+            if (rot_lut_flag) continue;
+        }
         // --kv is the shared KV precision toggle (strix/session/kv_precision.hpp), not a route: it keeps the automatic
         // organization (the TURBO 8-bit tier default resolves the same run without the flag).
         if (argument.starts_with("--") && argument != "--generate" && !argument.starts_with("--generate=") &&
-            argument != "--kv" && !argument.starts_with("--kv=") &&
+            argument != "--kv" && !argument.starts_with("--kv=") && argument != "--no-graph" &&
             argument != "--context" && !argument.starts_with("--context=") && argument != "--unqualified-context" &&
             !argument.starts_with("--optimization-profile") && argument != "--prefill-moe-route-bf16" &&
             !argument.starts_with("--numerical-profile") &&
@@ -987,7 +1049,7 @@ Options parse_options(
                 if (options.http_sse_keepalive < 0.0) throw std::invalid_argument("HTTP SSE keepalive must be >= 0");
             } else if (argument == "--http-port") options.http_port = u32("HTTP port");
             else if (argument == "--http-bind") options.http_bind = value;
-            else if (argument == "--http-model-id") options.http_model_id = value;
+            else if (argument == "--http-model-id") { options.http_model_id = value; options.http_model_id_explicit = true; }
             else if (argument == "--release-manifest") options.release_manifest = value;
             else if (argument == "--http-api-key-file") options.http_api_key_file = value;
             else if (argument == "--http-sampling") options.http_sampling = value;
@@ -1497,6 +1559,12 @@ Options parse_options(
             continue;
         }
 
+        if (argument == "--no-graph") {
+            if (!execution_option_names.insert(argument).second)
+                throw std::invalid_argument("duplicate --no-graph option");
+            graph_disabled = true;
+            continue;
+        }
         if (argument == "--execution-mode" || argument == "--integer-lm-head" ||
             argument == "--graph-workspace-bytes" || argument == "--graph-executable-bytes" ||
             argument == "--graph-capture-peak-bytes" || argument == "--graph-budget-bytes" ||
@@ -1750,12 +1818,24 @@ Options parse_options(
                 token));
     }
 
+    // The explicit off switch wins independently of argv order, before execution-mode admission.
+    // Shared MTP graph readers cache at first use, after startup option resolution.
+    if (graph_disabled) {
+        options.execution.mode = DecodeExecutionMode::eager;
+        // The graph ceilings belong to the mode they bound: eager admission refuses them, so a complete graph
+        // command with --no-graph appended would otherwise be rejected instead of switched off.
+        options.execution.graph_workspace_bytes = options.execution.graph_executable_bytes = 0;
+        options.execution.graph_capture_peak_bytes = options.execution.graph_budget_bytes = 0;
+        for (const char* key : {"STRIX_MTP_WINDOW_GRAPH", "STRIX_MTP_COHORT_ACCEPT_GRAPH", "STRIX_DFLASH_GRAPH"})
+            if (!levers::publish_and_export(key, "0"))
+                throw std::runtime_error("--no-graph: cannot publish graph off control");
+    }
     validate_release_manifest(options);
 
     // Baseline keeps the same semantic validators as historical argv resolution.
     validate_model_copy_cli(options);
     if (!options.print_model_graph && !options.print_plan && options.tokens.empty() && options.serving_prefix_files.empty() &&
-        !(options.http_serve && resident_pair_requested(options)) &&
+        !(options.http_serve && serial_pair_http(options)) &&
         options.reference_path.empty()) {
         throw std::invalid_argument(
             "at least one token id or --reference is required");
@@ -2053,7 +2133,14 @@ Options parse_options(
     // contract whose rows families qualify (capability_prompt_candidate); the qualified Flash Next content never enters.
     if (const char* history = strix::envcfg::lookup_unrecorded("STRIX_MTP_HISTORY_COPY"))
         options.mtp.history_copy = lookup::parse_history_copy_mode(history);
-    if (options.mtp.history_copy==lookup::HistoryCopyMode::gpu) {
+    options.mtp.paged_lookup = paged_levers::lookup_mode();
+    options.mtp.paged_lookup_oracle = strix::envcfg::flag("STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE", false);
+    options.mtp.burst_depth = strix::envcfg::flag("STRIX_MTP_BURST_DEPTH", false);
+    if (options.mtp.block_drafter.empty())
+        if (const char* file = strix::envcfg::text("STRIX_BLOCK_DRAFTER_FILE"); file != nullptr && file[0] != 0)
+            options.mtp.block_drafter = file;
+    if (options.mtp.history_copy==lookup::HistoryCopyMode::gpu || options.mtp.paged_lookup==lookup::PagedLookupMode::on ||
+        options.mtp.burst_depth) {
         const char* controller=strix::envcfg::lookup_unrecorded("STRIX_MTP_CONTROLLER");
         options.mtp.history_copy_ordinary_controller=(!controller || std::string_view(controller)!="survival") &&
             !strix::envcfg::flag("STRIX_MTP_DIAG_FULL_CHAIN",false);

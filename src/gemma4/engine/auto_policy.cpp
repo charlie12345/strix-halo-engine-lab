@@ -167,10 +167,11 @@ bool wide_lane_speculation() {
 std::size_t coordinator_slots() {
     return wide_lane_speculation() ? strix::serve::kCohortServingSlots : kDecodePassRows;
 }
-MultiStreamConfig MultiStreamConfig::from_environment() {
+MultiStreamConfig MultiStreamConfig::from_environment() { return from_environment(wide_lane_speculation()); }
+MultiStreamConfig MultiStreamConfig::from_environment(bool shared_rows) {
     MultiStreamConfig c;
-    c.shared_rows = wide_lane_speculation();
-    if (c.shared_rows) c.max_k = 7;
+    c.shared_rows = shared_rows;
+    c.max_k = shared_rows ? kSharedRowsMaxK : kLegacyMaxK;  // an explicit STRIX_G4_DRAFT_MULTI_K wins on both
     if (const auto* v = strix::envcfg::lookup_unrecorded("STRIX_G4_DRAFT_MULTI")) c.enabled = std::string(v) != "0";
     const double k = strix::env_number<double>("STRIX_G4_DRAFT_MULTI_K",c.max_k,1,7);
     if (k != std::floor(k)) throw std::invalid_argument("STRIX_G4_DRAFT_MULTI_K must be an integer 1..7");
@@ -230,7 +231,7 @@ BatchPlan MultiStreamPolicy::plan(std::span<const StreamCandidate> streams, doub
     // Mirrors Coordinator::step's row allocation: slot order, every later stream keeps at least one row.
     BatchPlan p;
     const double share_ms = config_.max_draft_share*plain_ms/double(streams.size());
-    std::size_t remaining = 8, pending = streams.size();
+    std::size_t remaining = kDecodePassRows, pending = streams.size();
     for (std::size_t i = 0; i < streams.size(); ++i) {
         const auto& s = streams[i];
         const auto capacity = remaining-(--pending);

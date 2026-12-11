@@ -3,6 +3,7 @@
 #include "strix/q51_known_rows.hpp"
 #include "strix/moe_route_prune.hpp"
 #include "strix/moe_prompt_pass_plan.hpp"
+#include "strix/moe_routed_merge.hpp"
 #include <array>
 #include <span>
 #include <stdexcept>
@@ -276,6 +277,9 @@ struct KQuantPromptRows {
     bool compact_rawdots = false;  // BF16 rounding of each slot dot before the FP32 weighted sum.
     // Non-null: the routed experts run the integer W4A4 g64 body on this resident image (see enqueue_prefill).
     const ::strix::moe_core::grouped_iu4_g64::LayerImage* w4a4 = nullptr;
+    // PF-2 (STRIX_QPF2K_MOE_FUSED_INJECT=1, strix/moe_routed_merge.hpp): the owner armed this step, so a one-pass call
+    // may leave its merge to the folded HC inject + norm step (kquant_prompt_deferred_merge). Ignored otherwise.
+    bool defer_merge = false;
 };
 [[nodiscard]] bool kquant_prompt_supported(const KQuantPromptRows&) noexcept;
 // Supported and reserved for its geometry and row count (what enqueue_kquant_prompt requires).
@@ -284,6 +288,21 @@ struct KQuantPromptRows {
 void reserve_kquant_prompt(unsigned rows, unsigned hidden, unsigned intermediate, unsigned experts, unsigned top_k,
     bool compact_bf16 = false, bool compact_activation = false);
 void enqueue_kquant_prompt(const KQuantPromptRows&, hipStream_t);
+// PF-2: STRIX_QPF2K_MOE_FUSED_INJECT (governed flag, default on, =0 off, read once).
+[[nodiscard]] bool kquant_prompt_fused_inject_enabled();
+// The merge the last enqueue_kquant_prompt left unlaunched (null: none). Its operands stay valid until the next
+// enqueue_kquant_prompt; exactly one of the three calls below ends it (each returns whether one was pending).
+[[nodiscard]] const ::strix::moe_merge::DeferredMerge* kquant_prompt_deferred_merge() noexcept;
+bool kquant_prompt_deferred_merge_fused() noexcept;    // the fused HC prologue ran it
+bool kquant_prompt_flush_deferred_merge();             // launches the standalone merge on the pass's stream
+bool kquant_prompt_drop_deferred_merge() noexcept;     // the run failed: its rows are abandoned
+// The combine takes the pending merge: one launch of routed top-k merge + shared add on the pass's stream writes the
+// combined BF16 rows (the bits of the standalone merge followed by the combine kernel) and ends the pending merge; the
+// routed rows are neither written nor read. `routed` is the combine's routed read view, which must be the view the
+// merge was deferred for; the combined rows may be the shared rows themselves. Returns nullptr when launched, else
+// the reason (static text; nothing enqueued, the merge stays pending).
+[[nodiscard]] const char* kquant_prompt_combine_deferred_merge(const void* shared, std::uint64_t shared_stride,
+    const void* routed, std::uint64_t routed_stride, void* combined, std::uint64_t combined_stride, unsigned rows);
 std::array<std::uint64_t, 2> prefill_test_image_generations();
 void prefill_test_poison_da16(hipStream_t stream, unsigned rows);
 // qpf2k/moe-mi test hooks: STRIX_QPF2K_MOE_SMALL override (batches with <= rows assignments take the depth-3 body; 0 = off,

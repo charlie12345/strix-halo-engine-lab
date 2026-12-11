@@ -1,4 +1,5 @@
 #include "strix/serve/replica_router.hpp"
+#include "strix/serve/json.hpp"
 
 #include <array>
 #include <atomic>
@@ -428,6 +429,129 @@ void status_and_request_parsing() {
     require(rc.session_key.empty() && rc.prompt_bytes == "raw bytes", "non-JSON body is hashed as is");
     rc = route_request_from_http("/v1/models", "", "", c);
     require(rc.session_key.empty() && rc.prompt_bytes.empty(), "empty request");
+}
+
+// A deterministic base64 payload of `bytes` characters (valid alphabet, varied content).
+std::string base64_payload(std::size_t bytes, std::uint32_t seed) {
+    static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out(bytes, 'A');
+    std::uint32_t x = seed * 2654435761U + 1U;
+    for (char& c : out) {
+        x = x * 1664525U + 1013904223U;
+        c = alphabet[(x >> 24U) & 63U];
+    }
+    return out;
+}
+
+std::string image_chat(std::string_view text, const std::string& url, std::string_view tail = {}) {
+    std::string body = R"({"model":"m","messages":[{"role":"user","content":[{"type":"text","text":")";
+    body += text;
+    body += R"("},{"type":"image_url","image_url":{"url":")";
+    body += url;
+    body += R"("}}]})";
+    body += tail;
+    body += R"(],"max_tokens":256})";
+    return body;
+}
+
+// Inline images enter the routing key as a digest: a 2 MiB base64 image costs a media estimate, not 500k tokens, and
+// neither its KV price nor its prefix blocks depend on the encoded byte count.
+void multimodal_route_key() {
+    constexpr std::size_t kImageBytes = std::size_t{2} << 20U;
+    const std::string png_a = "data:image/png;base64," + base64_payload(kImageBytes, 1U);
+    const std::string png_b = "data:image/png;base64," + base64_payload(kImageBytes, 2U);
+    RouteKeyStorage sa, sa2, sb, st, sr, sn;
+    const auto ra = route_request_from_http("/v1/chat/completions", "", image_chat("describe", png_a), sa);
+    require(ra.media_parts == 1U, "one inline image is one media part");
+    require(ra.prompt_bytes.size() < 512U, "the routing key holds a digest, not the encoded image");
+    require(ra.prompt_bytes.find("strix-media:") != std::string_view::npos, "digest placeholder in the key");
+    require(ra.prompt_bytes.find(png_a.substr(22U, 64U)) == std::string_view::npos, "no encoded image bytes in the key");
+    require(ra.prompt_tokens == ra.prompt_bytes.size() / 4U + kRouteMediaTokenEstimate, "an image is priced as a media part");
+    require(ra.prompt_tokens < 2048U && ra.estimated_tokens == ra.prompt_tokens + 256U,
+        "a 2 MiB image does not become half a million prompt tokens");
+    require(kImageBytes / 4U > 200U * ra.prompt_tokens, "the byte rule would have priced this request 200x higher");
+
+    // Deterministic, and it keeps the identity of the image.
+    const auto ra2 = route_request_from_http("/v1/chat/completions", "", image_chat("describe", png_a), sa2);
+    const auto rb = route_request_from_http("/v1/chat/completions", "", image_chat("describe", png_b), sb);
+    require(ra2.prompt_bytes == ra.prompt_bytes, "equal images give equal keys");
+    require(rb.prompt_bytes != ra.prompt_bytes && rb.prompt_bytes.size() == ra.prompt_bytes.size(),
+        "another image of the same size gives another key of the same length");
+    require(rb.prompt_tokens == ra.prompt_tokens, "the estimate does not depend on the image content");
+
+    // A follow-up turn of the same conversation still shares the leading bytes (prefix affinity through the image).
+    const auto rt = route_request_from_http("/v1/chat/completions", "",
+        image_chat("describe", png_a, R"(,{"role":"assistant","content":"a cat"},{"role":"user","content":"and now?"})"), st);
+    require(rt.prompt_bytes.substr(0, ra.prompt_bytes.size() - 1U) == ra.prompt_bytes.substr(0, ra.prompt_bytes.size() - 1U),
+        "the conversation prefix with an image is a byte prefix");
+
+    // Other carriers: the Responses form, an Anthropic base64 source, a bare base64 string and a remote URL.
+    const std::string bare = base64_payload(kImageBytes, 3U);
+    const auto responses = route_request_from_http("/v1/responses", "",
+        R"({"input":[{"role":"user","content":[{"type":"input_image","image_url":")" + png_a + R"("}]}]})", sr);
+    require(responses.media_parts == 1U && responses.prompt_tokens < 2048U, "responses input_image");
+    const auto anthropic = route_request_from_http("/v1/messages", "",
+        R"({"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":")" +
+            bare + R"("}}]}]})", sr);
+    require(anthropic.media_parts == 1U && anthropic.prompt_tokens < 2048U, "anthropic base64 source");
+    const auto audio = route_request_from_http("/v1/chat/completions", "",
+        R"({"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":")" + bare + R"(","format":"wav"}}]}]})", sr);
+    require(audio.media_parts == 1U && audio.prompt_tokens < 2048U, "a bare base64 payload");
+    const auto remote = route_request_from_http("/v1/chat/completions", "",
+        image_chat("describe", "https://example.invalid/cat.png"), sr);
+    require(remote.media_parts == 1U && remote.prompt_bytes.find("example.invalid") != std::string_view::npos
+        && remote.prompt_tokens == remote.prompt_bytes.size() / 4U + kRouteMediaTokenEstimate, "a remote image is one media part");
+    const auto two = route_request_from_http("/v1/chat/completions", "",
+        R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":")" + png_a +
+            R"("}},{"type":"image_url","image_url":{"url":")" + png_b + R"("}}]}]})", sr);
+    require(two.media_parts == 2U && two.prompt_tokens == two.prompt_bytes.size() / 4U + 2U * kRouteMediaTokenEstimate,
+        "two images are two media parts");
+
+    // Text requests keep the bytes they had, also through the media-aware writer (a long body, and the word base64).
+    const std::string long_text(8192U, 'x');
+    const std::string text_body = R"({"messages":[{"role":"user","content":"base64 )" + long_text +
+        R"(\né \"q\""},{"role":"user","content":[{"type":"text","text":"t","n":1.50,"b":true,"z":null}]}]})";
+    const auto text = route_request_from_http("/v1/chat/completions", "", text_body, sn);
+    require(text.media_parts == 0U && text.estimated_tokens == text.prompt_bytes.size() / 4U, "text keeps the byte rule");
+    require(text.prompt_bytes == strix::serve::parse_json(text_body).find("messages")->dump(),
+        "a text request keeps its canonical dump");
+
+    // The prefix table: 100 text conversations are remembered, then image requests arrive. With the encoded image in
+    // the key one request wrote 32,768 chain blocks into 4,096 slots; with the digest it writes a handful.
+    ReplicaRouter router(2, 4096, 64);
+    std::vector<ReplicaState> states{replica(0), replica(0)};
+    std::vector<std::string> texts;
+    std::vector<std::size_t> placed;
+    for (std::size_t i = 0; i < 100U; ++i) {
+        texts.push_back(prompt(static_cast<char>('a' + i % 26U), 4, static_cast<char>('A' + i / 26U), 8) + std::to_string(i));
+        const auto r = request(texts.back());
+        placed.push_back(router.place(r, states));
+        require(placed.back() != kNoReplica, "text request placed");
+        router.finished(placed.back(), r);
+    }
+    std::size_t before = 0;
+    for (std::size_t i = 0; i < texts.size(); ++i) before += router.matching_blocks(texts[i], placed[i]) != 0U ? 1U : 0U;
+    require(before >= 95U, "the text chains are in the table");
+    RouteKeyStorage si;
+    for (std::uint32_t i = 0; i < 8U; ++i) {
+        const auto image = route_request_from_http("/v1/chat/completions", "",
+            image_chat("describe", "data:image/jpeg;base64," + base64_payload(kImageBytes, 10U + i)), si);
+        require(image.prompt_bytes.size() / 64U <= 8U, "an image request writes a handful of chain blocks");
+        const auto to = router.place(image, states);
+        require(to != kNoReplica, "image request placed");
+        router.finished(to, image);
+    }
+    std::size_t after = 0;
+    for (std::size_t i = 0; i < texts.size(); ++i) after += router.matching_blocks(texts[i], placed[i]) != 0U ? 1U : 0U;
+    require(after + 2U >= before, "image requests do not evict the prefix table");
+
+    // The KV price follows the estimate: a worker with room for 4,096 rows takes the image request.
+    ReplicaRouter kv_router(1);
+    std::vector<ReplicaState> kv_states{replica(0)};
+    kv_states[0].capacity.kv_bytes_free = 4096U * 1024U;
+    auto priced = ra;
+    priced.kv_bytes_required = priced.estimated_tokens * 1024U;  // the proxy's rows x kv_bytes_per_token
+    require(kv_router.place(priced, kv_states) == 0U, "a 2 MiB image fits a 4,096-row KV budget");
 }
 
 void kv_reservation() {
@@ -1258,6 +1382,32 @@ void published_capacity() {
     const auto route = route_request_from_http("/v1/chat/completions", "", body, storage);
     require(route.prompt_tokens == storage.prompt.size() / 4 && route.prompt_tokens >= 100 &&
             route.estimated_tokens == route.prompt_tokens + 100, "a request is split into its prompt and its output");
+    const auto image_request = [](std::size_t bytes) {
+        return R"({"messages":[{"role":"user","content":[{"type":"text","text":"describe this image"},{"type":"image_url","image_url":{"url":"data:image/png;base64,)"
+            + std::string(bytes, 'A') + R"("}}]}],"max_tokens":64})";
+    };
+    const auto small_image = route_request_from_http("/v1/chat/completions", "", image_request(4), storage).prompt_tokens;
+    const auto large_image = route_request_from_http("/v1/chat/completions", "", image_request(2U << 20U), storage).prompt_tokens;
+    // Integration of the media digest key with this check: the payload is a digest in the key (its decimal byte count
+    // is the only size-dependent text) and each image is priced at kRouteMediaTokenEstimate.
+    require(large_image >= small_image && large_image - small_image <= 2U && large_image < 1024U &&
+            storage.prompt.size() < 4096U && storage.prompt.find("strix-media:") != std::string::npos,
+            "image data is a digest in affinity keys and does not inflate text token estimates");
+    const auto context_status = replica_state_from_status(R"({"context_tokens":4096,"capacity":{"slots_total":1}})");
+    require(context_status && context_status->context_tokens == 4096U, "published context is read from status");
+    RouteRequest huge;
+    huge.estimated_tokens = 65536;
+    huge.kv_bytes_per_token = 100;
+    ReplicaState limit;
+    limit.context_tokens = 4096;
+    limit.kv_bytes_total = 819200;
+    require(estimated_kv_bytes(huge, limit) == 409600U, "published context caps oversized generation credit");
+    limit.context_tokens = 0;
+    require(estimated_kv_bytes(huge, limit) == 819200U, "pool size caps credit when context is unknown");
+    limit.kv_bytes_total = 0;
+    require(estimated_kv_bytes(huge, limit) == 6553600U, "unknown limits retain the full credit");
+    huge.estimated_tokens = UINT64_MAX;
+    require(estimated_kv_bytes(huge, limit) == UINT64_MAX, "credit multiplication saturates on overflow");
     require(route_reason_name(RouteReason::saturated) == "saturated", "reason name");
 }
 
@@ -1296,6 +1446,7 @@ int main() {
         prefix_affinity();
         unhealthy_and_excluded();
         status_and_request_parsing();
+        multimodal_route_key();
         kv_reservation();
         dual_phase_ledger();
         burst_alternates();

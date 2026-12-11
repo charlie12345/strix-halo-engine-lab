@@ -34,6 +34,7 @@
 #include "core/weight_decode.hpp"
 #include "core/lowprec_hip/iu4r_row_dot.hpp"
 #include "strix/hip_lowbit_iu4_copies.hpp"
+#include "strix/hip_rot_lut_binding.hpp"
 #include "hip_q8_rows_gemv.hpp"
 
 #include <cstdlib>
@@ -1055,6 +1056,23 @@ void launch_lean_lm_head_rows(const LmHeadRowsViews& views, const void* weights,
             dim3(32U * lm_head_lean_waves), lds, stream, views, weights, hidden, vocab, partials, blocks);
 }
 
+// A bound rot-lut head (strix/hip_rot_lut_binding.hpp): the pack evaluation of 1 .. views-many rows in pieces of
+// hip_rot_lut::kMaxBoundRows, each row's logits the bits of the one-row launch (one integer identity for every row
+// count). False, and nothing launched, when the head at `weights` has no bound matrix of this shape.
+template <class Input = std::uint16_t>
+bool launch_rot_lut_head_rows(const Input* const* hidden, float* const* logits, std::size_t rows, const void* weights,
+    std::uint32_t hidden_size, std::uint32_t vocab, hipStream_t stream) {
+    if (hip_rot_lut::bound_count() == 0U) return false;
+    const auto bound = hip_rot_lut::find_bound(weights, vocab, hidden_size);
+    if (!bound) return false;
+    check_hip(hip_rot_lut::project_rows_any(*bound, hidden, logits, rows, stream), "HIP rot-lut LM head rows");
+    hip_rot_lut::head_launches.fetch_add(1U, std::memory_order_relaxed);
+    return true;
+}
+bool rot_lut_head_bound(const void* weights, std::uint32_t hidden_size, std::uint32_t vocab) {
+    return hip_rot_lut::bound_count() != 0U && hip_rot_lut::find_bound(weights, vocab, hidden_size) != nullptr;
+}
+
 int lm_head_rows_wide_mode() {
     static const int wide = [] {
         const char* v = ::strix::levers::raw("STRIX_LM_HEAD_ROWS_WIDE");
@@ -1170,6 +1188,7 @@ void launch_lm_head_rows(const LmHeadRowsViews& views, const void* weights,
 // 1..16 rows (pieces of cohort heads).
 void launch_lm_head_rows_up_to_16(unsigned rows, const LmHeadRowsViews& views, const void* weights,
     std::uint32_t hidden, std::uint32_t vocab, hipStream_t stream) {
+    if (launch_rot_lut_head_rows(views.input, views.output, rows, weights, hidden, vocab, stream)) return;
     const auto run = [&]<unsigned N>() { launch_lm_head_rows<N>(views, weights, hidden, vocab, stream); };
     switch (rows) {
     case 1: run.template operator()<1>(); break;   case 2: run.template operator()<2>(); break;
@@ -1187,6 +1206,8 @@ void launch_lm_head_rows_up_to_16(unsigned rows, const LmHeadRowsViews& views, c
 bool launch_compact_head_r1(const std::uint16_t* hidden, const void* weights, std::uint32_t hidden_size,
     std::uint32_t vocab, float* logits, hipStream_t stream, const std::uint32_t* halt = nullptr) {
     lowbit_iu4::tap_input(weights, hidden, hidden_size, true, stream);
+    // A bound rot-lut head computes every logit (a draft halt flag only saves work, it never changes a kept logit).
+    if (launch_rot_lut_head_rows(&hidden, &logits, 1U, weights, hidden_size, vocab, stream)) return true;
     const auto a8 = q6p::iu4::find_q4_g64_h256(weights, vocab, hidden_size);
     const auto q4 = q6p::iu4::find_q4_g64(weights, vocab, hidden_size);
     const auto* q6 = a8 || q4 ? nullptr : q6_head(weights, hidden_size, vocab);
@@ -1208,6 +1229,14 @@ void launch_typed(
     const HipLmHeadLauncherConfig& config,
     const ExecutionBufferAddress& hidden,
     const ExecutionBufferAddress& logits) {
+    if constexpr (std::is_same_v<Input, std::uint16_t> || std::is_same_v<Input, float>) {
+        // A bound rot-lut head replaces the stored head whatever its kind and launch form.
+        const auto* in = reinterpret_cast<const Input*>(hidden.address);
+        auto* out = reinterpret_cast<float*>(logits.address);
+        if (launch_rot_lut_head_rows<Input>(&in, &out, 1U, reinterpret_cast<const void*>(weights.address), config.hidden_size,
+                config.vocab_size, hip_execution_stream()))
+            return;
+    }
     if (config.prefetch_q8_wave) {
         if constexpr (Kind == WeightKind::q8_0 && std::is_same_v<Input, std::uint16_t>) {
             if (config.wave8_q8_wave && std::is_same_v<Input, std::uint16_t> &&
@@ -1994,6 +2023,15 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
     check_hip(hipPeekAtLastError(), "known-window LM head rows stale launch error");
     for (std::size_t r = 0; r < rows.size(); ++r)
         lowbit_iu4::tap_input(p.weights, p.views.input[r], h, true, stream);
+    if (rot_lut_head_bound(p.weights, h, v)) {
+        // Every window and cohort row on the pack evaluation straight from the host row table, in launches of
+        // hip_rot_lut::kMaxBoundRows rows (tile_iu8_multi: one weight read per 64 rows; each row's logits the bits of
+        // the one-row launch).
+        if (!launch_rot_lut_head_rows(p.input.data(), p.output.data(), rows.size(), p.weights, h, v, stream))
+            throw std::logic_error("known-window rot-lut LM head rows: the bound head disappeared");
+        check_hip(hipGetLastError(), "known-window rot-lut LM head rows launch");
+        return;
+    }
     if (q6p::iu4::find_q4_g64_h256(p.weights, v, h)) {
         for (std::size_t first = 0; first < rows.size(); first += 8U) {
             const auto n = static_cast<unsigned>(std::min<std::size_t>(8U, rows.size() - first));
@@ -2109,7 +2147,8 @@ bool lm_head_rows_with_greedy_fused(std::span<const ExecutionDispatchContext> ro
     }
     if (covered != rows.size()) return false;
     const auto p = prepare_lm_head_rows(rows, config);
-    if (q6p::iu4::find_q4_g64_h256(p.weights, v, h)) return false;
+    // A bound rot-lut head writes logits only: the separate greedy launch reads them.
+    if (q6p::iu4::find_q4_g64_h256(p.weights, v, h) || rot_lut_head_bound(p.weights, h, v)) return false;
     // The A8 WMMA cohort head and the window_quarters piece write logits only: the separate greedy launch reads them.
     if (cohort) {
         const bool low_bit = q6p::iu4::find_q4_g64(p.weights, v, h) != nullptr;
@@ -2164,7 +2203,8 @@ void lm_head_known_window_rows_launch_greedy(std::span<const ExecutionDispatchCo
     std::optional<PreparedLmHeadRows> local;
     const auto& p = KnownWindowRowsBindingScope::get(local, [&] { return prepare_lm_head_rows(rows, config); });
     if (q6p::iu4::find_q4_g64(p.weights, config.vocab_size, config.hidden_size) ||
-        q6p::iu4::find_q4_g64_h256(p.weights, config.vocab_size, config.hidden_size)) {
+        q6p::iu4::find_q4_g64_h256(p.weights, config.vocab_size, config.hidden_size) ||
+        rot_lut_head_bound(p.weights, config.hidden_size, config.vocab_size)) {
         lm_head_rows_with_greedy(rows, config, std::span<const HipLmHeadGreedyRows>(&greedy, 1), true);
         return;
     }
@@ -2390,7 +2430,8 @@ bool launch_hip_q8_head_rows_shared(std::span<const std::uint16_t* const> hidden
     // The one-row form runs a registered compact copy (IU4 / Q6P32) of these rows when one exists; then each
     // member keeps that form (the caller runs launch_hip_q8_head_rows per member).
     if(q6p::iu4::find_q4_g64(q8_rows,rows,hidden_size) ||
-       q6p::iu4::find_q4_g64_h256(q8_rows,rows,hidden_size) || q6_head(q8_rows,hidden_size,rows)) return false;
+       q6p::iu4::find_q4_g64_h256(q8_rows,rows,hidden_size) || q6_head(q8_rows,hidden_size,rows) ||
+       rot_lut_head_bound(q8_rows,hidden_size,rows)) return false;
     LmHeadRowsViews views{};
     for(std::size_t r=0;r<hidden.size();++r) {
         // The staged rows forms read each input as 16-byte words.

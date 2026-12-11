@@ -28,8 +28,8 @@ defaults = ["include/strix/qwen_profile_table.hpp", "include/strix/qpf2k_default
 apps = ["apps/hip_decode_token_main.cpp", "apps/cuda_qwen_serve_main.cu"]
 adapter = ["include/strix/qwen_model_description.hpp"]
 
-# Second described contract of the qwen family (same adapter and apps, smaller dimensions; opt-in admission
-# STRIX_QWEN_DESCRIBED_MODELS). Selected by its id/name only, so "--model qwen" still means Flash Next.
+# Second described contract of the qwen family (same adapter and apps, smaller dimensions; admitted by default
+# on HIP, opt-in STRIX_QWEN_DESCRIBED_MODELS on CUDA). Selected by its id/name only, so "--model qwen" still means Flash Next.
 [models.qwen4_35b_a3b]
 name = "qwen4-35b-a3b"
 description = "models/qwen4-35b-a3b.toml"

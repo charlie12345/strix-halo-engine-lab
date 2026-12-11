@@ -114,7 +114,8 @@ struct World {
     std::uint64_t usable = UINT64_MAX;  // MemAvailable - host floor; UINT64_MAX leaves the probe unset
 
     pd::Resolved run(pd::App app, const std::vector<std::string>& args,
-                     const strix::session::kv_precision::Request& kv_request = {}) const {
+                     const strix::session::kv_precision::Request& kv_request = {},
+                     std::optional<strix::profile::Name> implicit_profile = {}) const {
         pd::Probe p;
         p.available_memory = [this] { return memory; };
         if (usable != UINT64_MAX) p.usable_memory = [this] { return usable; };
@@ -130,7 +131,7 @@ struct World {
         return pd::resolve(app, args, [this](const char* n) -> const char* {
             const auto it = env.find(n);
             return it == env.end() ? nullptr : it->second.c_str();
-        }, p, build, kv_request);
+        }, p, build, kv_request, implicit_profile);
     }
 };
 
@@ -829,6 +830,59 @@ void test_profile() {
         check(threw, "duplicate --profile is an argument error");
     }
     {
+        // The serve entry's implicit preset (Effective): no word resolves as '--profile fast'; an explicit word and
+        // the baseline switch keep their tier.
+        const World w;
+        const std::vector<std::string> plain{MODEL, "--rank", "0", "--transport", "usb4auto"};
+        auto fast_args = plain;
+        fast_args.insert(fast_args.end(), {"--profile", "fast"});
+        const auto implicit = w.run(pd::App::serve, plain, {}, pd::kImplicitServeProfile);
+        const auto fast = w.run(pd::App::serve, fast_args);
+        check(implicit.profile->profile == pr::Name::fast && implicit.profile->fingerprint() == fast.profile->fingerprint() &&
+                  implicit.args == fast.args && implicit.set_env == fast.set_env,
+              "serve: no --profile resolves the FAST preset");
+        check(w.run(pd::App::serve, plain).profile->profile == pr::Name::standard, "resolve: no implicit preset, no tier change");
+        for (const char* word : {"exact", "default"}) {
+            auto args = plain;
+            args.insert(args.end(), {"--profile", word});
+            check(w.run(pd::App::serve, args, {}, pd::kImplicitServeProfile).profile->profile == pr::Name::standard,
+                  "serve: an explicit exact column wins over the implicit preset");
+        }
+        auto base_world = w;
+        base_world.env["STRIX_DS41_BASELINE"] = "1";
+        check(base_world.run(pd::App::serve, plain, {}, pd::kImplicitServeProfile).profile->profile == pr::Name::standard,
+              "serve: the baseline switch keeps the exact tier");
+        auto baseline_args = plain;
+        baseline_args.push_back("--baseline");
+        base_world.env["STRIX_DS41_BASELINE"] = "0";
+        const auto cli_base = base_world.run(pd::App::serve, baseline_args, {}, pd::kImplicitServeProfile);
+        check(cli_base.profile->profile == pr::Name::standard && !has_arg(cli_base, "--baseline") &&
+                  env_of(cli_base).at("STRIX_DS41_BASELINE") == "1",
+              "serve: CLI baseline overrides an inherited OFF and is consumed before app parsing");
+        // --vision: the default piece is explicit (the app refuses --prefill-rows auto beside --vision).
+        const auto rows_of = [](const pd::Resolved& r) {
+            std::string out;
+            for (std::size_t i = 0; i + 1U < r.args.size(); ++i)
+                if (r.args[i] == "--prefill-rows") out = r.args[i + 1U];
+            return out;
+        };
+        auto vision_args = plain;
+        vision_args.insert(vision_args.end(), {"--vision", "vision.bin"});
+        check(rows_of(w.run(pd::App::serve, plain)) == "auto", "serve: --prefill-rows auto by default");
+        check(rows_of(w.run(pd::App::serve, vision_args)) == "512",
+              "serve: --vision takes an explicit default piece");
+        vision_args.insert(vision_args.end(), {"--prefill-rows", "auto"});
+        check(rows_of(w.run(pd::App::serve, vision_args)) == "auto",
+              "serve: an explicit --prefill-rows stays the user's beside --vision");
+        vision_args.back() = "1024";
+        const auto explicit_rows = w.run(pd::App::serve, vision_args);
+        check(rows_of(explicit_rows) == "1024", "serve: an explicit numeric vision piece wins over defaults");
+        const auto implicit_rows = w.run(pd::App::serve, {MODEL, "--vision", "vision.bin"});
+        check(std::any_of(implicit_rows.notices.begin(), implicit_rows.notices.end(), [](const auto& n) {
+                  return n.find("--vision: --prefill-rows 512 instead of auto") != std::string::npos;
+              }), "serve: the implicit vision fallback is explained");
+    }
+    {
         static constexpr std::array<pr::Lever, 3> table{{
             {"env_ready", "X_READY", "", {"", "1", ""}, "0", pr::Kind::bit_changing, {true, true, true}, {true, true, true}, "", "0", "r1", false, {}, false, {}, {{{"0", "v1"}, {"1", "v1"}}}},
             {"env_pending", "X_PENDING", "", {"", "1", ""}, "0", pr::Kind::bit_changing, {true, false, true}, {true, true, true}, "big", "0", "p", false, {}, false, {}, {{{"0", "v1"}, {"1", "v1"}}}},
@@ -1113,12 +1167,55 @@ void test_prompt_q8_layer_window() {
               "prompt Q8 FP16 admission equals the approximate-layer window, layer " + std::to_string(layer));
 }
 
+// The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): one resolver for the
+// rank, the batch, the prefill and the server, so a set switch is refused by name or recorded for all of them.
+void test_unbound_levers() {
+    for (const auto& rc : receipts) {
+        const auto name = std::string(pd::app_name(rc.app));
+        World plain_world;
+        const auto plain_run = plain_world.run(rc.app, plain(rc));
+        check(plain_run.declines.empty() && pd::describe(rc.app, plain_run).find("strix-decline/v1") == std::string::npos,
+              name + ": unset multipliers leave the resolution unchanged");
+        World drafts;
+        drafts.env["STRIX_BLOCK_DRAFT_BURST"] = "1";
+        drafts.env["STRIX_PAGED_TRIGRAM_LOOKUP"] = "1";
+        const auto declined = drafts.run(rc.app, plain(rc));
+        check(declined.declines.size() == 2U && declined.args == plain_run.args && declined.set_env == plain_run.set_env,
+              name + ": the draft switches are declined and change nothing else");
+        const std::string text = pd::describe(rc.app, declined);
+        check(text.find("decline strix-decline/v1 lever=STRIX_BLOCK_DRAFT_BURST requested=1 effective=0 origin=backend "
+                        "regime=\"family=deepseek41 route=device forward\"") != std::string::npos &&
+                  text.find("decline strix-decline/v1 lever=STRIX_PAGED_TRIGRAM_LOOKUP requested=1 effective=0 origin=backend "
+                            "regime=\"family=deepseek41 route=device forward\"") != std::string::npos,
+              name + ": the effective config states the declines");
+        const auto refusal = [&](const char* key, const char* value) -> std::string {
+            World w;
+            w.env[key] = value;
+            try {
+                (void)w.run(rc.app, plain(rc));
+            } catch (const std::invalid_argument& e) {
+                return e.what();
+            }
+            return {};
+        };
+        for (const char* mode : {"exact_bf16", "fast_f16v", "fast_hybrid_int8", "turbo_int8"})
+            check(refusal("STRIX_PAGED_KV_MODE", mode).find(std::string("STRIX_PAGED_KV_MODE=") + mode) != std::string::npos,
+                  name + ": paged KV " + mode + " is refused by name");
+        const std::string pack = refusal("STRIX_ROT_LUT_PACK", "/packs/x.pack");
+        check(pack.find("STRIX_ROT_LUT_PACK=/packs/x.pack refused: deepseek41 binds no rot-lut family pack") != std::string::npos &&
+                  pack.find("STRIX_HYBRID_ROT_LUT_PACK") != std::string::npos,
+              name + ": a rot-lut family pack is refused and the overlay switch is named");
+        check(refusal("STRIX_PAGED_KV_MODE", "off").empty(), name + ": paged KV off passes");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--print-effective-config") {
         pd::Effective effective(pd::App::serve, argc, argv, {});
         return 1;  // Inspection must exit successfully before returning here.
     }
     test_pending_weights_inspection();
+    test_unbound_levers();
     test_decode_xport();
     test_equivalence();
     test_serve_route();

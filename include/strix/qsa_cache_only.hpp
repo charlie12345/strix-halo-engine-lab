@@ -9,9 +9,16 @@ namespace strix::qsa_cache_only {
 
 // STRIX_QSA_CACHE_ONLY (default on; =0, the baseline, STRIX_QPF2K_DEFAULTS=0 or a GSQ model keep the full step): the known
 // prefill runtime marks the last layer's indexed-attention step of a headless block that stops after it (STRIX_PREFILL_PIPE
-// bit 64, no step observer), or the prefix rows of the final block's terminal-row QSA cone (opt-in STRIX_QSA_FINAL_CONE=1).
-// Nothing reads those rows' attention outputs, so the QSA prefill launcher writes only the layer's persistent
-// state: the required input projections (index_k, k, v), the k norm and rotation, and the raw index-key / KV append.
+// bit 64, no observer of the dropped tail), or the prefix rows of the final block's terminal-row QSA cone (opt-in
+// STRIX_QSA_FINAL_CONE=1). Nothing reads those rows' attention outputs, so the QSA prefill launcher writes only the layer's
+// persistent state: the required input projections (index_k, k, v), the k norm and rotation, and the raw index-key / KV append.
+//
+// Where it executes: target-only routes (--no-mtp / STRIX_MTP=0). On the default route the drafter is bound and its
+// MTP tap observes the last MLP injection of every prefill block, which sits in the tail this cut would drop, so the
+// step is never marked there and the full step runs: "default on" is the switch's value, not a statement that the
+// default command executes it. STRIX_QSA_CACHE_ONLY_SKIP_Q and STRIX_QSA_FINAL_CONE below inherit the same condition
+// (the terminal-row cone stops at the observed tap, not at the indexed-attention step). No receipt or estimate for
+// the default command may credit any of the three.
 inline bool enabled() noexcept { return qpf2k::long_context_item_enabled("STRIX_QSA_CACHE_ONLY"); }
 
 // QSA input projection matrix bitmask matching {index_q, index_k, q, k, v}.
@@ -28,11 +35,13 @@ static_assert((kCacheOnlyRequiredInputs | kCacheOnlySkippedInputs) == kAllInputM
               (kCacheOnlyRequiredInputs & kCacheOnlySkippedInputs) == 0U);
 
 // STRIX_QSA_CACHE_ONLY_SKIP_Q (opt-in: default OFF, =1 requests it; needs STRIX_QSA_CACHE_ONLY, so the baseline,
-// STRIX_QPF2K_DEFAULTS=0 and a GSQ owner keep it off). Contract only: it states which input matrices a cache-only
-// step may leave unprojected (Q and idxQ, kCacheOnlySkippedInputs). No launcher binds the mask yet, so setting the
-// switch changes no launch today; a launcher that binds it does so behind this same switch. It stays opt-in, and
-// in the numerical cache identity, until a same-build device receipt shows the persistent K/V and raw index keys
-// bit-identical with it on.
+// STRIX_QPF2K_DEFAULTS=0 and a GSQ owner keep it off): a cache-only step leaves Q and idxQ unprojected
+// (kCacheOnlySkippedInputs). The Qwen QSA prefill launcher binds the mask (enqueue_qsa_prefill_rows): the two
+// matrices are left out of every input site and marked done for the row groups, so index_k, k and v run in sites
+// with fewer segments (the per-output arithmetic of a segment does not depend on its neighbours; the index key
+// alone is the form short rows already take under STRIX_QSA_SKIP_INDEX_Q). It stays opt-in, and in the numerical
+// cache identity, until a same-build device receipt shows the persistent K/V and raw index keys bit-identical
+// with it on.
 inline bool skip_queries_enabled() noexcept {
     static const bool requested = envcfg::flag("STRIX_QSA_CACHE_ONLY_SKIP_Q", false);
     return requested && enabled();

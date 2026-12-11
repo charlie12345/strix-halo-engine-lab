@@ -73,11 +73,14 @@ filas). Las demás rutas siguen funcionando:
 defina ambas variables antes de que el motor cargue. Seleccionar una ruta cuya disposición no se cargó se rechaza
 con un error que pide recargar; un conjunto de disposiciones que no cabe en la memoria del dispositivo hace fallar la carga.
 
-Las capacidades del transporte USB4 son opcionales y están todas desactivadas en MiniMax: `STRIX_MM_USB4_CAPS`
-acepta una lista separada por comas de `streams`, `joint`, `ready`, `deferred-crc`, `chunks`, `crc-overlap`,
-`gpu-lean` (tabla de streams, calibración conjunta, disponibilidad escalonada, CRC diferido, chunk predeterminado
-del host, solapamiento de CRC predeterminado del host, cola de GPU ligera). Sin definir o vacía conserva el
-emparejamiento anterior. La selección viaja en el campo de versión hello/plan del emparejamiento cubierto por CRC,
+Las capacidades del transporte USB4 están todas activadas cuando `STRIX_MM_USB4_CAPS` no está definida en un
+transporte USB4 negociado (`usb4-auto`, `usb4gpu`), el mismo emparejamiento que abren los demás motores en pareja.
+La variable acepta una lista separada por comas de `streams`, `joint`, `ready`, `deferred-crc`, `chunks`,
+`crc-overlap`, `gpu-lean` (tabla de streams, calibración conjunta, disponibilidad escalonada, CRC diferido, chunk
+predeterminado del host, solapamiento de CRC predeterminado del host, cola de GPU ligera) y entonces selecciona
+exactamente esos nombres. `none`, un valor vacío o `STRIX_MM_BASELINE=1` conservan el emparejamiento anterior sin
+capacidades. Los bits organizan el transporte y no cambian la aritmética; la medición en pareja de la máscara
+completa está pendiente. La selección viaja en el campo de versión hello/plan del emparejamiento cubierto por CRC,
 sin trama ni byte adicionales; ambos ranks deben definir la misma lista o el emparejamiento se rechaza, los nombres
 desconocidos o vacíos se rechazan y la variable requiere transporte USB4. Se aplica a `strix-minimax-rank` y a la
 ruta de servicio. Con `STRIX_XPORT_TIMED_WAIT=1`, las esperas del host imprimen
@@ -148,7 +151,7 @@ un tiempo de prefill un 2.3–2.6% menor con IDs de token completos idénticos; 
 |---|---|---|---|
 | Prefill combinado | 8K, valores por defecto (exacto), segunda sesión en caliente en el proceso, 3 ejecuciones | **12.24-12.25 s = 669 tok/s** (primera ejecución 13.30 s); 3.40 M ciclos de GPU por token por GPU. Medido antes de #626; cifras de proceso nuevo con los valores por defecto actuales en las filas siguientes | main `ae06f9466`; hashes de estado iguales en ambos ranks en cada ejecución |
 | Prefill, valores exactos por defecto, proceso nuevo (en frío): filas de cola del MoE en el kernel segmentado (por defecto; `STRIX_MMX_PREFILL_PIPE_TAIL=0` lo desactiva, mismos bits) | 8K / 32K, par, primer prefill de un proceso nuevo, solo ejecuciones válidas | **12,47 s = 657 tok/s / 50,91 s = 644 tok/s** frente a 12,68 / 51,81 s sin las filas de cola (-213 / -901 ms) | #626; logits idénticos con y sin (768 filas en 8K, 256 en 32K), digests de estado iguales en ambos ranks |
-| Prefill, perfil FAST `STRIX_MM_FAST_PREFILL=1`, también lo selecciona `--profile fast` si la variable no está fijada (opcional; atención flash BF16 en las capas 40-59, `msa-flash-bf16-l40-v1`) | 8K / 32K, mismo método, 1-2 ejecuciones válidas | **11,92 s = 687 tok/s / 48,06 s = 682 tok/s** (-6,0 / -7,2 % frente a exacto) | #626; puerta superada en 8K (KL 0,0012, top-1 99,7 %) y 32K (KL 0,0029, top-1 99,6 %); las capas 30-59 pasan solo en 8K (fallan en 32K), solo explícitas |
+| Prefill, perfil FAST `STRIX_MM_FAST_PREFILL=1`, también lo selecciona `--profile fast` si la variable no está fijada, que es lo que resuelven `strix-minimax-rank` y `strix-minimax-serve` sin `--profile` (`--profile exact` o `--baseline` mantienen el nivel exacto; atención flash BF16 en las capas 40-59, `msa-flash-bf16-l40-v1`) | 8K / 32K, mismo método, 1-2 ejecuciones válidas | **11,92 s = 687 tok/s / 48,06 s = 682 tok/s** (-6,0 / -7,2 % frente a exacto) | #626; puerta superada en 8K (KL 0,0012, top-1 99,7 %) y 32K (KL 0,0029, top-1 99,6 %); las capas 30-59 pasan solo en 8K (fallan en 32K), solo explícitas |
 | Prefill, atención flash por grupos de filas `STRIX_MM_PF_MSA_FLASH=3` en las capas 40-59 (opcional explícito; no forma parte del perfil FAST) | 8K (3 prompts, 768 filas) / 32K (2 prompts, 512 filas), par, referencia exacta con el mismo binario | **Puerta de calidad superada en 8K y 32K.** Modo 3 solo: KL 0,0057 / 0,0139, top-1 99,0 % / 98,6 %, dNLL -0,0019 / -0,0038. Modo 3 con `STRIX_MM_FAST_PREFILL=1`: KL 0,0063 / 0,0033, top-1 99,1 % / 98,4 %, dNLL +0,0018 / +0,0066. **Velocidad no establecida:** las nueve ejecuciones de tiempo en 8K frente al perfil FAST fueron rechazadas por la regla de validez del kit (desalojos de la cola del controlador de 9-770 ms dentro de la ventana cronometrada); las ejecuciones warm rechazadas dieron 11,08-12,21 s con el perfil FAST y 11,23-11,26 s con el modo 3, sin diferencia resuelta | Mecanismo de #725; puerta ejecutada el 2026-11-17 con la regla sin cambios (KL <= 0,02, top-1 >= 93 %, dNLL <= 0,01). El modo 3 sigue siendo explícito hasta que una medida válida muestre ganancia |
 | Decode greedy | prompts de benchmark de 1K / 8K, en frío | **43.30 / 45.06 ms/token** (23.10 / 22.19 tok/s); 44.57 / 46.10 ms/token en `8cc30ac0` (256 tokens) | árbol público del PR #59; los ranks coinciden, IDs de referencia iguales |
 | Prefill combinado | prompt de benchmark de 8K | **14.04 s**, 583 tok/s (brazos alternos en un proceso, 13.85–14.29 s); **45–50 %** del suelo de kernel calculado de 6.3–7.0 s; 17.731 s en `e0bad3d1` (línea base 21.874 s) | #334 `c225cdaa2`; estado y filas finales de ambos ranks iguales a las referencias |

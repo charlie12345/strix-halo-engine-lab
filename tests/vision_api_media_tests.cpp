@@ -5,13 +5,20 @@
 
 #include "vision_encoder_toy.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <new>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -78,6 +85,62 @@ public:
 private:
     vision_toy::Tower& tower_;
     vision_toy::ToyAdapter inner_;
+};
+
+// Concurrency probes. The adapter's patches() waits until `want` request threads are inside it at once (or two
+// seconds pass): with the bridge mutex held over the host stage only one thread could ever be there. The backend
+// counts the threads inside encode(): the device stage must stay one request at a time.
+class GateToy final : public VisionAdapter {
+public:
+    GateToy(vision_toy::Tower& t, unsigned want) : tower_(t), inner_(t), want_(want) {}
+    EncoderConfig config() const override { return inner_.config(); }
+    std::string identity() const override { return inner_.identity(); }
+    ResizeRule resize() const override { return inner_.resize(); }
+    PatchGrid patches(const Image& image) const override {
+        std::unique_lock lock(m_);
+        ++inside_;
+        peak_ = std::max(peak_, inside_);
+        cv_.notify_all();
+        cv_.wait_for(lock, std::chrono::seconds(2), [&] { return peak_ >= want_; });
+        --inside_;
+        lock.unlock();
+        return vision_toy::make_grid(tower_.cfg, 2, 2, static_cast<std::uint64_t>(image.width) * 131U + static_cast<std::uint64_t>(image.height));
+    }
+    void bind(WeightSource& s, EncoderWeights& w) override { inner_.bind(s, w); }
+    void project(EncoderOutput& h, const PatchGrid& g, DenseOps& d, ProjectedRows& out) override { inner_.project(h, g, d, out); }
+    SpanLayout layout(const PatchGrid& g) const override { return inner_.layout(g); }
+    unsigned peak() const {
+        const std::lock_guard lock(m_);
+        return peak_;
+    }
+
+private:
+    vision_toy::Tower& tower_;
+    vision_toy::ToyAdapter inner_;
+    unsigned want_;
+    mutable std::mutex m_;
+    mutable std::condition_variable cv_;
+    mutable unsigned inside_ = 0, peak_ = 0;
+};
+class CountingBackend final : public EncoderBackend {
+public:
+    explicit CountingBackend(EncoderBackend& inner) : inner_(inner) {}
+    EncoderOutput encode(const PatchGrid& g, const PositionInputs& p) override {
+        const unsigned now = ++inside_;
+        unsigned seen = peak_.load();
+        while (now > seen && !peak_.compare_exchange_weak(seen, now)) {}
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        EncoderOutput out = inner_.encode(g, p);
+        --inside_;
+        return out;
+    }
+    void linear(const Tensor& w, const Tensor& bias, const float* x, std::size_t rows, float* y) override { inner_.linear(w, bias, x, rows, y); }
+    const char* arithmetic() const override { return inner_.arithmetic(); }
+    unsigned peak() const { return peak_.load(); }
+
+private:
+    EncoderBackend& inner_;
+    std::atomic<unsigned> inside_{0}, peak_{0};
 };
 
 // One safetensors file with "late.weight" F32 [2][3] = 1..6 (sum 21).
@@ -214,6 +277,46 @@ int main(int argc, char** argv) {
     CHECK(recovered.lease && attempts == 2U && rollbacks == 1U && panels == 1U);
     const auto fresh = retry.encode(item_of(png, 6), 64);
     CHECK(fresh.lease && attempts == 2U && retry.stats().encodes == 2U);
+
+    // Concurrent requests with new images: the host stage (decode, patches, layout) runs outside the bridge mutex, so
+    // four request threads are inside patches() together; the backend still sees one encode at a time, every request
+    // gets the rows of a serial run, and the counters add up.
+    {
+        constexpr unsigned kThreads = 4;
+        GateToy gated(tower, kThreads);
+        CountingBackend counted(backend);
+        EmbedCache shared_cache;
+        session::EmbedInterner shared_interner;
+        ApiMediaOptions co;
+        co.placeholder = "<image>";
+        co.max_rows = 64;
+        co.lm_width = 8;
+        std::atomic<unsigned> first_encodes{0};
+        co.on_first_encode = [&] { ++first_encodes; };
+        ApiMediaBridge concurrent(gated, counted, tower.w, &shared_cache, shared_interner, co);
+        std::vector<serve::ApiMediaSpan> spans(kThreads);
+        std::vector<int> status(kThreads, 0);
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < kThreads; ++t)
+            threads.emplace_back([&, t] {
+                status[t] = status_of([&] { spans[t] = concurrent.encode(item_of(png, static_cast<std::uint8_t>(40U + t)), 64); });
+            });
+        for (auto& t : threads) t.join();
+        CHECK(gated.peak() == kThreads);     // the host stage of the four requests overlapped
+        CHECK(counted.peak() == 1U);         // the device stage did not
+        CHECK(first_encodes.load() == 1U);
+        for (unsigned t = 0; t < kThreads; ++t) {
+            CHECK(status[t] == 0 && spans[t].lease && !spans[t].cache_hit && spans[t].layout.size() == 4U);
+            CHECK(spans[t].lease && spans[t].lease.rows().data == rows1);  // the same pixels: the rows of the serial run
+        }
+        const auto cs = concurrent.stats();
+        CHECK(cs.encodes == kThreads && cs.cache_hits == 0U && cs.lease_hits == 0U && cs.refused == 0U);
+        // a refusal from the unlocked stage is counted, and a repeat is a hit that never reaches patches()
+        CHECK(status_of([&] { (void)concurrent.encode(item_of(std::string("not an image"), 60), 64); }) == 400);
+        CHECK(concurrent.stats().refused == 1U);
+        const auto again = concurrent.encode(item_of(png, 40), 64);
+        CHECK(again.cache_hit && concurrent.stats().lease_hits == 1U);
+    }
 
     // SerialMedia: tensors the adapter read from the weight source stay valid after construction and at encode time
     // (regression: the source was a constructor local, so every such view dangled).

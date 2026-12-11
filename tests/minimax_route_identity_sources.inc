@@ -449,6 +449,7 @@
 {"src/xport/row_fold.hpp", 0xd95d23f0a71d3d45ULL},
 {"src/xport/row_slabs.hpp", 0x08e45a62635209f3ULL},
 {"src/xport/run_ahead.cpp", 0x5b347f8347ee56e7ULL},
+{"src/xport/selected_row_split_hip.hpp", 0xd3527175e861bceaULL},
 {"src/xport/small_progress.hpp", 0x065eec3d87eb6a7dULL},
 {"src/xport/split_frame.hpp", 0x22fd2d3f85f07887ULL},
 {"src/xport/staging.hpp", 0x8d7ac900d9b462ebULL},

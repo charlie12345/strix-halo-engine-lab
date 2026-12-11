@@ -218,6 +218,7 @@ NATIVE_HEADERS = {
     "src/xport/kvshard_channel_hip.hpp",
     "src/xport/pair_device_link.hpp",
     "src/xport/stream_retirement.hpp",  # HIP stream query of the channel retirement.
+    "src/xport/selected_row_split_hip.hpp",  # HIP pack / unpack kernels of the selected-row split wire.
     "src/xport/tp_gather_hip.hpp",
     "src/xport/tp_join_bf16_hip.hpp",
     "src/xport/tp_join_exec_hip.hpp",

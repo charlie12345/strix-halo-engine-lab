@@ -327,6 +327,14 @@ public:
     virtual void dsa(const DsaLayerWeights& w, DsaState& st, const CallCtx& c, const float* x, float* y) = 0;
     virtual void moe(const MoeLayerWeights& w, const CallCtx& c, const float* x, const std::uint32_t* ids,
                      const float* wts, float* y) = 0;
+    // Cache-only DSA form (src/glm/engine/glm_mtp_trim.hpp): only the producers of the slot's DSA state (latent,
+    // index key / gate, pooled keys) for rows whose attention output no caller reads, with the same launches and
+    // bits as those producers inside dsa(). Paths without it keep dsa() (the trimmed plan is then refused).
+    virtual bool supports_dsa_cache(const DsaState& st) const { (void)st; return false; }
+    virtual void dsa_cache(const DsaLayerWeights& w, DsaState& st, const CallCtx& c, const float* x) {
+        (void)w, (void)st, (void)c, (void)x;
+        throw std::logic_error("PrefillPath::dsa_cache not implemented by this seam");
+    }
     // Dense FFN of layers 0-2 over the chunk (rank I-slice): y = down(swiglu(gate(x), up(x))), this rank's partial.
     virtual void dense(const Mlp& m, const CallCtx& c, const float* x, unsigned I, float* y) {
         (void)m, (void)c, (void)x, (void)I, (void)y;

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2068. Undocumented: 936. Unreferenced candidates: 197.
+Switches: 2069. Undocumented: 936. Unreferenced candidates: 197.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -936,6 +936,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_PF_MLA_QT16` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_GLM_PF_MLA_WMMA` | flag | site | unclassified | `docs/benchmarking.es.md` |
 | `STRIX_GLM_PF_MOE_GATHER` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_GLM_PF_MTP_TRIM` | flag | off | unclassified | `docs/models/glm-5.3/README.es.md` |
 | `STRIX_GLM_PF_PIECE_LOG` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_GLM_PF_PIPELINE` | text | site | unclassified | `docs/deployment.es.md` |
 | `STRIX_GLM_PF_ROUTER_WMMA` | flag | off | unclassified | `docs/toggles.es.md` |

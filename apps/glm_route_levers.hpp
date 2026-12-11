@@ -14,6 +14,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/route_receipt.hpp"
 #include "strix/serve/prefill_interleave.hpp"
+#include "glm/engine/glm_mtp_trim.hpp"
 #include "glm/prefill/glm_pf_dense_policy.hpp"
 #include "glm/prefill/glm_pf_attn_wmma.hpp"
 #include "glm/prefill/glm_pf_exact.hpp"
@@ -60,6 +61,10 @@ inline std::uint64_t record_route_levers(std::string_view entry, unsigned rank, 
               pf::router_wmma::enabled() ? "1" : "0", rr::Reason::selected, true);
     rr::lever("glm.pf_exact_x", x + ":min_rows=" + asked("STRIX_GLM_PF_EXACT_X_MIN_ROWS"), x_effective, rr::Reason::selected, true,
               "auto takes the X3 route (and the WMMA identity when on) only for calls of at least min_rows rows");
+    // Prompt MTP trim (glm_mtp_trim.hpp): the same cached bits, but no all-reduce in the trimmed pass, so both ranks
+    // must run the same schedule; the fingerprint carries it.
+    rr::lever("glm.pf_mtp_trim", asked("STRIX_GLM_PF_MTP_TRIM"), mtp_trim::requested() ? "1" : "0", rr::Reason::selected, true,
+              "prompt MTP rows run only the layer-45 cache producers (no output, MoE or all-reduce)");
     rr::lever("glm.max_rows", std::to_string(max_rows), std::to_string(max_rows), rr::Reason::selected, false);
     return rr::fingerprint();
 }

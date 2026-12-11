@@ -139,6 +139,17 @@ same `MODEL_DIR/tokenizer.json` the server loads) on the command line. `--identi
 
 Prefill MLA switches: `STRIX_GLM_PF_SCORES=6` and `STRIX_GLM_PF_OBAR=7` (o-bar v7; `=5` v5) restore earlier stages; default o-bar v10 stages 2 k per batch with the same chains (pair logits bitwise equal to v7 at 8K and 32K; o-bar time 7-9 % lower, TTFT 8K -0.7 %, 32K -0.3 %). `STRIX_GLM_PF_MLA_GEMM=2` restores GEMM v2 (`=1` legacy); default v3 keeps the ascending-k FMA chains (pair logits and state bitwise equal to v2 at 8K and 32K; MLA GEMM time 41-43 % lower, TTFT 8K -1.9 %, 32K -2.3 %).
 
+Prompt MTP trim (opt-in, `STRIX_GLM_PF_MTP_TRIM=1` on both ranks; off by default until an interleaved pair A/B): the
+MTP layer (layer 45, a DSA layer without recurrent state) teacher-forces every prompt chunk only to fill its own
+cache, and no caller reads the output of those rows (the terminal row is recomputed in full by the drafter seed).
+With the switch the prompt rows run only the cache producers (`eh_proj`, `in_norm`, `kv_a`, latent norm, index key and
+gate, append) with the same kernels on the same inputs. The query path, sparse attention, o-proj, both all-reduces,
+router and MoE are skipped. A solo prompt also reads the drafter flag once at the head synchronization instead of
+synchronizing after every chunk. The cached state, logits and tokens are unchanged by construction. The KV-sharded
+DSA state, the decode drafter and verify replays keep the full pass. The route receipt records `glm.pf_mtp_trim`,
+and the server hello pairs on it. Design and host contract:
+[glm_mtp_trim.hpp](../../../src/glm/engine/glm_mtp_trim.hpp).
+
 <a id="glm-image"></a>
 
 ## Image input: the pair (draft)

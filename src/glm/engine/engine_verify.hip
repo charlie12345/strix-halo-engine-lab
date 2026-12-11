@@ -30,6 +30,61 @@ void Engine::Impl::mtp_cache(std::uint32_t slot, const float* h, std::span<const
     mtp_cache_rows(h, tokens, pfc, embeds);
 }
 
+// Layer-45 input of R rows (tok_d already holds their ids): embed -> enorm | hnorm(h) -> eh_proj -> in_norm -> xn.
+// Shared by the full pass and the prompt cache-only pass, so both feed the DSA producers the same bits.
+void Engine::Impl::mtp_input_rows(const float* h, unsigned R, bool pfc, const strix::session::EmbedSplice* embeds,
+                                  const CallCtx& c) {
+    LayerW& w = layers.back();
+    STRIX_HIP_LAUNCH(Rdna3Layout, core::bf16_embedding_device_rows_kernel<kHidden, 1><<<dim3(kHidden / 256, R), 256, 0, stream>>>(embed, tok_d, m_e));
+    if (embeds != nullptr && !embeds->empty()) splice_embed_rows(*embeds, m_e, 1U, R, false);  // every rank holds all drafter rows
+    D::GlmNorm::run(m_e, w.enorm, D::WType::BF16, kHidden, kEps, m_en, R, stream);
+    D::GlmNorm::run(h, w.hnorm, D::WType::BF16, kHidden, kEps, m_hn, R, stream);
+    enqueue_mtp_concat(R);
+    if (pfc) pf->linear_exact(w.eh_proj, c, m_cat, m_z, 2 * kHidden, kHidden);
+    else lib.run(w.eh_proj, m_cat, m_z, R, stream);  // [enorm(e) | hnorm(h)] -> z
+    D::GlmNorm::run(m_z, w.in_norm, D::WType::BF16, kHidden, kEps, xn, R, stream);
+}
+
+// Prompt teacher forcing of layer 45 (glm_mtp_trim.hpp). The full pass is mtp_cache(); the trimmed pass runs the
+// same input stages and only the DSA cache producers: no row output (m_h is left as it was), no all-reduce. Its
+// flags go to `trim_flag` when the plan defers them (zeroed by prefill_mtp_begin, read at the final head sync),
+// otherwise to mtp_flag as the full pass. Slot / position ids are not uploaded: the cache-only form reads the host
+// rows only (c.rows), so no pageable host vector is borrowed past this call except the caller's stable token rows.
+::strix::glm::mtp_trim::Plan Engine::Impl::mtp_prompt_cache(std::uint32_t slot, const float* h,
+                                                            std::span<const std::uint32_t> tokens, std::uint64_t pos0,
+                                                            const strix::session::EmbedSplice* embeds,
+                                                            bool borrowed_hidden, bool grouped) {
+    namespace mt = ::strix::glm::mtp_trim;
+    mt::Inputs in;
+    in.requested = mt::requested();
+    in.prompt = true;
+    in.consumed_rows = 0;  // prompt drafter rows: no head, the terminal row is recomputed by the seed mtp()
+    in.cache_form = pf != nullptr && pf->supports_dsa_cache(layers.back().dst);
+    in.embeds = embeds != nullptr && !embeds->empty();
+    in.borrowed_hidden = borrowed_hidden;
+    in.grouped = grouped;
+    const mt::Plan trim = mt::plan(in);
+    if (!trim.cache_only) {
+        mtp_cache(slot, h, tokens, pos0, true, embeds);
+        return trim;
+    }
+    const auto R = static_cast<unsigned>(tokens.size());
+    select_exchange(ForwardKind::Prefill, R);
+    mtp_rows.resize(R);
+    for (unsigned j = 0; j < R; ++j) {
+        if (tokens[j] >= kVocab) throw std::out_of_range("token id");
+        mtp_rows[j] = Row{slot, tokens[j], pos0 + j};
+    }
+    unsigned* const flags = trim.defer_flag ? trim_flag : mtp_flag;
+    if (!trim.defer_flag) hip_ok(hipMemsetAsync(mtp_flag, 0, sizeof(unsigned), stream), "mtp flag");
+    hip_ok(hipMemcpyAsync(tok_d, tokens.data(), R * 4, hipMemcpyHostToDevice, stream), "mtp tokens");
+    const CallCtx c{&lib, mtp_rows, slot_d, pos_d, flags, stream, false, nullptr};
+    mtp_input_rows(h, R, true, embeds, c);
+    LayerW& w = layers.back();
+    pf->dsa_cache(w.dsaw, w.dst, c, xn);
+    return trim;
+}
+
 void Engine::Impl::mtp_cache_rows(const float* h, std::span<const std::uint32_t> tokens, bool pfc,
                     const strix::session::EmbedSplice* embeds, bool per_row_flags) {
     const auto R = static_cast<unsigned>(tokens.size());
@@ -40,14 +95,7 @@ void Engine::Impl::mtp_cache_rows(const float* h, std::span<const std::uint32_t>
     hip_ok(hipMemcpyAsync(pos_d, mtp_positions.data(), R * 8, hipMemcpyHostToDevice, stream), "mtp pos");
     CallCtx c{&lib, mtp_rows, slot_d, pos_d, mtp_flag, stream, !pfc, nullptr};
     c.flag_stride = per_row_flags ? 1U : 0U;
-    STRIX_HIP_LAUNCH(Rdna3Layout, core::bf16_embedding_device_rows_kernel<kHidden, 1><<<dim3(kHidden / 256, R), 256, 0, stream>>>(embed, tok_d, m_e));
-    if (embeds != nullptr && !embeds->empty()) splice_embed_rows(*embeds, m_e, 1U, R, false);  // every rank holds all drafter rows
-    D::GlmNorm::run(m_e, w.enorm, D::WType::BF16, kHidden, kEps, m_en, R, stream);
-    D::GlmNorm::run(h, w.hnorm, D::WType::BF16, kHidden, kEps, m_hn, R, stream);
-    enqueue_mtp_concat(R);
-    if (pfc) pf->linear_exact(w.eh_proj, c, m_cat, m_z, 2 * kHidden, kHidden);
-    else lib.run(w.eh_proj, m_cat, m_z, R, stream);  // [enorm(e) | hnorm(h)] -> z
-    D::GlmNorm::run(m_z, w.in_norm, D::WType::BF16, kHidden, kEps, xn, R, stream);
+    mtp_input_rows(h, R, pfc, embeds, c);
     if (pfc) pf->dsa(w.dsaw, w.dst, c, xn, part);
     else attn->dsa(w.dsaw, w.dst, c, xn, part);
     xch->reduce(part, R, stream);

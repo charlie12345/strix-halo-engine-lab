@@ -360,7 +360,8 @@ void Engine::Impl::unit_resume() {
 
 void Engine::Impl::prefill_mtp_cancel() {
     unit_resume();
-    if (!units.embeds.empty()) (void)hipStreamSynchronize(stream);  // pending uploads read the splice's host rows
+    // Pending uploads read the splice's host rows, or a trimmed MTP pass's token rows (owned by `units`).
+    if (!units.embeds.empty() || units.trim_deferred) (void)hipStreamSynchronize(stream);
     units = UnitSession{};  // the slot stays poisoned (no_mtp) until its next prefill resets it
 }
 
@@ -390,6 +391,8 @@ void Engine::Impl::prefill_mtp_begin(std::uint32_t slot, std::span<const std::ui
     units.tokens.assign(tokens.begin(), tokens.end());
     units.embeds = std::move(embeds);
     units.scores = std::move(scores);
+    // Deferred prompt MTP flags of this prompt only (stream order: after any earlier user of the word).
+    if (trim_flag != nullptr) hip_ok(hipMemsetAsync(trim_flag, 0, sizeof(unsigned), stream), "MTP prefill trim flag");
     const strix::session::LayerUnits lu{tokens.size(), static_cast<std::uint32_t>(std::max<std::size_t>(1, opt.max_rows)), opt.layers, pf_seqpar};
     units.total = static_cast<std::uint32_t>(lu.total());
 }
@@ -482,13 +485,22 @@ bool Engine::Impl::prefill_mtp_advance(std::uint32_t n, Exchange::MergeCtl& ctl,
             if (pairs != 0) {
                 // The drafter embeds the NEXT prompt row: its provided rows are the run's, one row later.
                 const strix::session::EmbedSplice next_rows = mtp_pair_splice(units.embeds, c0, pairs);
-                mtp_cache(slot, mtp_hidden, tokens.subspan(c0 + 1, pairs), pos0 + c0, true, &next_rows);
-                unsigned f = 0;
+                // STRIX_GLM_PF_MTP_TRIM=1 (glm_mtp_trim.hpp): prompt rows run only the layer-45 cache producers.
+                const auto trim = mtp_prompt_cache(slot, mtp_hidden, tokens.subspan(c0 + 1, pairs), pos0 + c0, &next_rows,
+                                                   mtp_hidden != hidden, false);
                 hip_ok(hipGetLastError(), "MTP prefill kernels");
-                hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "MTP prefill flag");
-                hip_ok(hipStreamSynchronize(stream), "MTP prefill sync");
-                xch->complete(stream);
-                interior_flag |= f;  // propagated through the final seed merge on both ranks
+                if (trim.defer_flag) {
+                    // Flags accumulate in trim_flag; the head step below reads them under its own synchronization.
+                    // The trimmed pass issued no collective, the token rows it reads stay owned by `units`.
+                    units.trim_deferred = true;
+                    xch->complete(stream);
+                } else {
+                    unsigned f = 0;
+                    hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "MTP prefill flag");
+                    hip_ok(hipStreamSynchronize(stream), "MTP prefill sync");
+                    xch->complete(stream);
+                    interior_flag |= f;  // propagated through the final seed merge on both ranks
+                }
             }
             if (mtp_hidden != hidden && c0 + R == tokens.size()) {
                 // last_hidden() and the bootstrap still own a device-local copy
@@ -515,7 +527,10 @@ bool Engine::Impl::prefill_mtp_advance(std::uint32_t n, Exchange::MergeCtl& ctl,
         xch->argmax(amv, ami, flag, 1, stream);
         check_flag("head");
         hip_ok(hipMemcpyAsync(&out.y0, ami, 4, hipMemcpyDeviceToHost, stream), "MTP prefill y0");
+        if (units.trim_deferred)
+            hip_ok(hipMemcpyAsync(&units.trim_flag_host, trim_flag, 4, hipMemcpyDeviceToHost, stream), "MTP prefill trim flag");
         hip_ok(hipStreamSynchronize(stream), "MTP prefill head sync");
+        if (units.trim_deferred) interior_flag |= units.trim_flag_host;  // as the per-piece readback would have
         check_peer_finite({&out.y0, 1U}, "MTP prefill head");
         hip_ok(hipMemcpyAsync(trunk_logits, logits, std::size_t{vocab_n} * sizeof(float),
                               hipMemcpyDeviceToDevice, stream), "save trunk logits");
@@ -618,7 +633,8 @@ std::vector<Engine::MtpPrefillOut> Engine::Impl::prefill_mtp_group(std::span<con
             const auto& m = members[r.member];
             const auto pairs = static_cast<unsigned>(std::min<std::size_t>(r.count, m.tokens.size() - r.first - 1U));
             if (pairs != 0) {
-                mtp_cache(m.slot, hidden + std::size_t{o} * kHidden, m.tokens.subspan(r.first + 1U, pairs), r.first, true);
+                (void)mtp_prompt_cache(m.slot, hidden + std::size_t{o} * kHidden, m.tokens.subspan(r.first + 1U, pairs),
+                                       r.first, nullptr, false, true);  // grouped: one flag per member, read below
                 unsigned f = 0;
                 hip_ok(hipGetLastError(), "MTP group kernels");
                 hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "MTP group flag");

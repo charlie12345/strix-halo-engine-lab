@@ -5,6 +5,8 @@
 #include "strix/generation_output_dispatch.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_serving_prefix_cache.hpp"
+#include "core/hip_screened_head.hpp"
+#include "strix/numeric/bf16_bits.hpp"
 #include "strix/hip_session_snapshot_transfer.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/prepared_execution.hpp"
@@ -149,6 +151,13 @@ struct ServingPrefillRuntime final {
 };
 } // namespace
 
+__global__ __launch_bounds__(256) void screened_bf16_to_fp32_kernel(
+    const std::uint16_t* __restrict__ src,
+    float* __restrict__ dst, unsigned count) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x)
+        dst[i] = strix::numeric::bf16_bits::bf16_to_float(src[i]);
+}
+
 struct HipServingGreedyBackend::Impl {
     // Retained owners and original-device proof outlive all borrowed userdata.
     std::shared_ptr<const void> owner;
@@ -180,6 +189,11 @@ struct HipServingGreedyBackend::Impl {
     bool prefix_started=false,capture_enabled=false,capture_attempted=false,selected_valid=false;
     std::uint32_t selected_token=0;
     std::uint64_t selected_position=0;
+    std::unique_ptr<core::hip_screened_head::ResidentScreen> screened_head;
+    ExecutionBufferAddress screened_hidden{};
+    float* screened_fp32=nullptr;
+    HipGreedyRowsReply* screened_reply_device=nullptr;
+    HipGreedyRowsReply* screened_reply_host=nullptr;
 
     Impl(CompiledSerialExecution compiled, ModelContract contract, HipLauncherCatalogConfig cfg,
         const ExecutionRuntimeResources& original, SerialSessionContext& live_session,
@@ -236,6 +250,45 @@ struct HipServingGreedyBackend::Impl {
             "serving backend logits must be the exact FP32 vocabulary view");
         output = std::make_unique<HipGreedyOutput>(static_cast<std::uint32_t>(model.vocab_size),
             *resources.scratch, owner, guard);
+        {
+            static const bool screen_on=core::screened_head_plan::enabled() &&
+                strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD",true);
+            if(screen_on && config.product_tier_fast && config.prefetch_q8_lm_head &&
+                config.activation==HipActivationStorage::bf16 &&
+                serial.io.steps.back().reads.size()>=1) {
+                screened_hidden=resolve_execution_buffer(serial.execution_identity,serial.arena,
+                    *resources.scratch,serial.io.steps.back().reads.front());
+                for(std::size_t ti=0;ti<resources.model_manifest->tensors.size();++ti) {
+                    const auto& mt=resources.model_manifest->tensors[ti];
+                    if(mt.role!=TensorRole::output_head || mt.ggml_type!=8) continue;
+                    if(ti>=resources.model_weights->tensors.size()) break;
+                    const auto& rt=resources.model_weights->tensors[ti];
+                    if(!runtime_tensor_gpu_visible(rt.storage) || rt.address==0) continue;
+                    const auto q8_stride=mt.byte_size/model.vocab_size;
+                    try {
+                        auto scr=std::make_unique<core::hip_screened_head::ResidentScreen>(
+                            reinterpret_cast<const std::uint8_t*>(rt.address),q8_stride,
+                            static_cast<unsigned>(model.vocab_size),
+                            static_cast<unsigned>(model.hidden_size),
+                            0.0F,scope.stream);
+                        if(scr && scr->usable()) {
+                            serving_check(hipMalloc(reinterpret_cast<void**>(&screened_fp32),
+                                model.hidden_size*sizeof(float)),"allocate screened head FP32 scratch");
+                            serving_check(hipHostMalloc(reinterpret_cast<void**>(&screened_reply_host),
+                                sizeof(HipGreedyRowsReply),hipHostMallocMapped),"allocate screened head reply");
+                            serving_check(hipHostGetDevicePointer(reinterpret_cast<void**>(&screened_reply_device),
+                                screened_reply_host,0),"map screened head reply");
+                            screened_head=std::move(scr);
+                        }
+                    } catch(...) {
+                        if(screened_fp32){(void)hipFree(screened_fp32);screened_fp32=nullptr;}
+                        if(screened_reply_host){(void)hipHostFree(screened_reply_host);screened_reply_host=nullptr;}
+                        screened_reply_device=nullptr;
+                    }
+                    break;
+                }
+            }
+        }
         complete(); // Check a pre-zeroed record; never silently clear it.
         if(prefill_plan) prefill=std::make_unique<ServingPrefillRuntime>(std::move(prefill_plan),serial,model,config,
             resources,scope,owner,guard);
@@ -252,6 +305,9 @@ struct HipServingGreedyBackend::Impl {
                 serving_check(hipStreamSynchronize(scope.stream), "drain serving stream");
             } catch (...) { guard->recover_or_fail_stop(); }
         }
+        if(screened_fp32){(void)hipFree(screened_fp32);screened_fp32=nullptr;}
+        if(screened_reply_host){(void)hipHostFree(screened_reply_host);screened_reply_host=nullptr;}
+        screened_reply_device=nullptr;
     }
 
     void enter_worker() const {
@@ -465,9 +521,26 @@ std::uint32_t HipServingGreedyBackend::execute_greedy(std::uint32_t token, std::
     if (impl_->epoch == std::numeric_limits<std::uint64_t>::max())
         throw std::overflow_error("serving greedy output epoch exhausted");
     std::uint32_t result = 0;
-    impl_->run(token, position, false, [&] {
-        result = impl_->output->select(impl_->logits, static_cast<std::uint32_t>(vocabulary), position, ++impl_->epoch);
-    });
+    if (impl_->screened_head && impl_->screened_head->usable()) {
+        impl_->run(token, position, true, [&] {
+            const auto hw = static_cast<unsigned>(impl_->model.hidden_size);
+            const unsigned grid = (hw + 255U) / 256U;
+            hipLaunchKernelGGL(::screened_bf16_to_fp32_kernel, dim3(grid), dim3(256), 0, impl_->scope.stream,
+                reinterpret_cast<const std::uint16_t*>(impl_->screened_hidden.address),
+                impl_->screened_fp32, hw);
+            const auto rc = impl_->screened_head->enqueue(
+                impl_->screened_fp32, impl_->screened_reply_device, impl_->scope.stream);
+            if (rc != hipSuccess)
+                throw std::runtime_error(std::string("screened head enqueue: ") + hipGetErrorString(rc));
+            serving_check(hipStreamSynchronize(impl_->scope.stream), "complete screened head");
+            result = impl_->screened_reply_host->token;
+            ++impl_->epoch;
+        });
+    } else {
+        impl_->run(token, position, false, [&] {
+            result = impl_->output->select(impl_->logits, static_cast<std::uint32_t>(vocabulary), position, ++impl_->epoch);
+        });
+    }
     impl_->selected_valid=true;impl_->selected_token=result;impl_->selected_position=position;
     return result;
 }

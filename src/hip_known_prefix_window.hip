@@ -28,6 +28,8 @@
 #include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include "strix/hip_ple_launcher.hpp"
 #include "strix/levers.hpp"
+#include "strix/numeric/bf16_bits.hpp"
+#include "core/hip_screened_head.hpp"
 #include "strix/serve/known_window_step_family.hpp"
 #include "strix/serve/step_family_timer_device.hpp"
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
@@ -212,6 +214,15 @@ ExecutionBindingRequest binding_request(const HipLauncherCatalogConfig& config) 
 }
 } // namespace
 
+namespace {
+__global__ __launch_bounds__(256) void screened_bf16_to_fp32_kernel(
+    const std::uint16_t* __restrict__ src,
+    float* __restrict__ dst, unsigned width) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < width; i += gridDim.x * blockDim.x)
+        dst[i] = numeric::bf16_bits::bf16_to_float(src[i]);
+}
+} // namespace
+
 struct HipKnownPrefixWindow::Impl {
     // Member order keeps all retained owners alive through destructor recovery.
     std::shared_ptr<const void> actual_owner;
@@ -266,6 +277,9 @@ struct HipKnownPrefixWindow::Impl {
     // host publishes {n_keep, slot} without a copy) and per-row PLE snapshots.
     struct HipFree { void operator()(void* p) const noexcept { if (p) (void)hipFree(p); } };
     struct HipHostFree { void operator()(void* p) const noexcept { if (p) (void)hipHostFree(p); } };
+    std::unique_ptr<core::hip_screened_head::ResidentScreen> screened_head;
+    std::unique_ptr<void, HipFree> screened_fp32_scratch;
+    unsigned screened_fp32_stride = 0;
     // Rows of any window size share the [2 slots][8 rows] layout, so owners of one
     // session may share this record (share_deferred): pending rows of one owner are
     // applied by the next window of any owner or by flush_deferred.
@@ -1895,6 +1909,37 @@ struct HipKnownPrefixWindow::Impl {
         // (HipLauncherCatalogConfig::product_tier_fast, from the shared profile resolver) may admit it, and only with
         // STRIX_LM_HEAD_COHORT_A8_WMMA=1. A cohort admits the wide head only when every member agrees (cohort_wide_step).
         head_config.cohort_rows_a8_wmma=config.product_tier_fast;
+        if(!screened_head && config.product_tier_fast && config.prefetch_q8_lm_head &&
+            config.activation==HipActivationStorage::bf16) {
+            static const bool screen_on=core::screened_head_plan::enabled() &&
+                strix::envcfg::flag("STRIX_QWEN_SCREENED_LM_HEAD",true);
+            if(screen_on && resources.model_manifest && resources.model_weights) {
+                for(std::size_t ti=0;ti<resources.model_manifest->tensors.size();++ti) {
+                    const auto& mt=resources.model_manifest->tensors[ti];
+                    if(mt.role!=TensorRole::output_head || mt.ggml_type!=8) continue;
+                    if(ti>=resources.model_weights->tensors.size()) break;
+                    const auto& rt=resources.model_weights->tensors[ti];
+                    if(!runtime_tensor_gpu_visible(rt.storage) || rt.address==0) continue;
+                    const auto q8_row_bytes=mt.byte_size/model.vocab_size;
+                    const unsigned max_lanes=window.logical_rows;
+                    try {
+                        auto screen=std::make_unique<core::hip_screened_head::ResidentScreen>(
+                            reinterpret_cast<const std::uint8_t*>(rt.address),
+                            q8_row_bytes,u32(model.vocab_size),u32(model.hidden_size),
+                            0.0F,scope.stream,core::screened_head_plan::kQ8PlaneBits,max_lanes);
+                        if(screen && screen->usable()) {
+                            const auto fp32_bytes=std::size_t{max_lanes}*model.hidden_size*sizeof(float);
+                            void* fp32_mem=nullptr;
+                            hip_check(hipMalloc(&fp32_mem,fp32_bytes),"allocate screened head FP32 scratch");
+                            screened_fp32_scratch.reset(fp32_mem);
+                            screened_fp32_stride=u32(model.hidden_size);
+                            screened_head=std::move(screen);
+                        }
+                    } catch(...) {}
+                    break;
+                }
+            }
+        }
         const auto variant=window.logical_rows==2U?KnownWindowR2Variant::lm_head_q8_prefetch8_rows2_v1:
             window.logical_rows==4U?KnownWindowR2Variant::lm_head_q8_prefetch8_rows4_v1:KnownWindowR2Variant::lm_head_q8_prefetch8_rows8_v1;
         rows_entries.push_back({variant,this,
@@ -1903,6 +1948,24 @@ struct HipKnownPrefixWindow::Impl {
             },
             [](std::span<const ExecutionDispatchContext> rows,void* object) {
                 const auto& self=*static_cast<Impl*>(object);
+                if(self.screened_head && self.screened_head->usable() && self.greedy_replies &&
+                    self.screened_fp32_scratch) {
+                    const auto stream=strix::hip_execution_stream();
+                    const auto w=self.head_config.hidden_size;
+                    const auto n=static_cast<unsigned>(rows.size());
+                    const unsigned blk=(w+255U)/256U;
+                    for(unsigned r=0;r<n;++r) {
+                        const auto hid=resolve_dispatch_read(rows[r],0);
+                        auto* fp32_row=static_cast<float*>(self.screened_fp32_scratch.get())+
+                            std::size_t{r}*self.screened_fp32_stride;
+                        hipLaunchKernelGGL(screened_bf16_to_fp32_kernel,dim3(blk),dim3(256),0,stream,
+                            reinterpret_cast<const std::uint16_t*>(hid.address),fp32_row,w);
+                    }
+                    const auto rc=self.screened_head->enqueue_lanes(
+                        static_cast<const float*>(self.screened_fp32_scratch.get()),
+                        n,self.screened_fp32_stride,self.greedy_replies,stream);
+                    if(rc==hipSuccess) return;
+                }
                 static const bool fused=strix::envcfg::flag("STRIX_LM_HEAD_ROWS_GREEDY", true);
                 if(self.greedy_replies && self.head_config.rows_lean && fused) {
                     lm_head_known_window_rows_launch_greedy(rows,self.head_config,self.greedy_partials,self.greedy_replies);

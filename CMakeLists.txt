@@ -1866,6 +1866,13 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-screened-head-tests)
     add_test(NAME strix-screened-head-tests COMMAND strix-screened-head-tests)
     set_tests_properties(strix-screened-head-tests PROPERTIES LABELS "cpu;exactness" TIMEOUT 600)
+    # Q8_0 identity-transform screened head: the screened argmax equals the full Q8_0 argmax.
+    add_executable(strix-screened-head-q8-identity-tests tests/screened_head_q8_identity_tests.cpp)
+    target_include_directories(strix-screened-head-q8-identity-tests PRIVATE src include)
+    target_compile_features(strix-screened-head-q8-identity-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-screened-head-q8-identity-tests)
+    add_test(NAME strix-screened-head-q8-identity-tests COMMAND strix-screened-head-q8-identity-tests)
+    set_tests_properties(strix-screened-head-q8-identity-tests PROPERTIES LABELS "cpu;exactness" TIMEOUT 600)
     # Exact top-k through approximate scores (src/core/exact_boundary_rescore.hpp): the band contract against a brute
     # force, the screened head with a coded (A8) activation and sparse block selection through a chained scorer.
     add_executable(strix-exact-boundary-rescore-tests tests/exact_boundary_rescore_tests.cpp)

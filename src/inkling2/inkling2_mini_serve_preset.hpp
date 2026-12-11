@@ -4,9 +4,10 @@
 // (apps/inkling2_mini_cli.hpp) and the server (src/inkling2/inkling2_mini_serve.cpp) both bind through the one
 // dispatcher below, so STRIX_SERVE_PRESET resolves identically in both.
 //
-// turbo-wide: the TURBO profile with the block drafter (discovered beside the checkpoint, TURBO default on HIP) at a
-// fixed depth K = 7 for every live width, its W6 projections and W6 shared head, the replayed speculative round and
-// decode step, and the HIP decode / prefill levers of this configuration. HIP gfx1151 only.
+// turbo-wide: the TURBO profile with the block drafter (discovered beside the checkpoint, TURBO default on HIP) at an
+// adaptive depth (STRIX_SPEC_FIXED_DEPTH=0, cohort rounds keep acceptance trim through STRIX_SERVE_FIXED_DEPTH=1), its
+// W6 projections and W6 shared head, the replayed speculative round and decode step, and the HIP decode levers of this
+// configuration (prefill attention stays on the FAST route). HIP gfx1151 only.
 //
 // turbo-wide is also the low-bit image, one format per role. With its drafter, the attention projections are W6 tiled
 // images (STRIX_INK_W6_TILED_ATTENTION, read by STRIX_INK_W6_REGISTER_B), so SP4 (strix.sp4t) takes only the head
@@ -53,8 +54,11 @@ inline constexpr std::array<sp::Member, 23> kTurboWideMembers{{
     {"draft-topk-onepass", "STRIX_DFLASH_TOPK_ONEPASS", "1"},
     // Drafter attention: split-KV window block attention (shared drafter lever; HIP TURBO only).
     {"draft-splitkv-window", profile::drafter::kSplitKvWindowEnv, "1"},
-    // Depth: K = 7 every round (chain route) and for every live lane (cohort, overrides the depth-by-live table).
-    {"fixed-depth-chain", "STRIX_SPEC_FIXED_DEPTH", "7"},
+    // Depth: STRIX_SPEC_FIXED_DEPTH=0 drops the forced K = 7 everywhere, not only on the C1 chain route (gfx1151 C1
+    // 2.3K: adaptive 57.57 vs fixed K=7 48.90 tok/s, +17.7 %; explicit STRIX_SPEC_FIXED_DEPTH=N still overrides).
+    // Cohort rounds of every width then follow STRIX_SERVE_FIXED_DEPTH=1, which keeps the acceptance trim
+    // (fixed_kv_cohort.hpp), so the cohort depth schedule changes too (C4 / C8 A/B against =7 is still pending).
+    {"fixed-depth-chain", "STRIX_SPEC_FIXED_DEPTH", "0"},
     {"fixed-depth-cohort", "STRIX_SERVE_FIXED_DEPTH", "1"},
     // Full-decode graphs: the replayed speculative round and the replayed decode step (the CUDA fixed round
     // declines on HIP; replay is its HIP form).
@@ -78,8 +82,10 @@ inline constexpr std::array<sp::Member, 23> kTurboWideMembers{{
     // request leaves the unsplit one: the C1 and C8 deltas seen with it bound were round counts of those other
     // streams (C1 122 vs 108 rounds on one prompt, C8 9 rounds fewer in the two-lane tail), not router time.
     {"route-ksplit", "STRIX_HIP_MOE_ROUTE_KSPLIT", "0"},
-    // Prefill: TURBO attention.
-    {"prefill-attn", "STRIX_HIP_TURBO_PREFILL_ATTN", "1"},
+    // Prefill: keep FAST prefill attention off the 64-row BF16 tile route by default (gfx1151 2.3K: 1,800 vs 1,490
+    // tok/s; 35K silicon receipt: 1,090 -> 1,540 tok/s when turning STRIX_HIP_TURBO_PREFILL_ATTN=1 off, i.e. =1 is
+    // -29 %; explicit =1 still selects it).
+    {"prefill-attn", "STRIX_HIP_TURBO_PREFILL_ATTN", "0"},
     // Top-k fused selector of the drafter (HIP default; stated so the receipt names it).
     {"draft-topk-fused", "STRIX_HIP_DFLASH_TOPK_FUSED", "1"},
     // Low-bit image: SP4 head only (the attention roles are the W6 tiled images above: one format per role) ...

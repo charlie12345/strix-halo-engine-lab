@@ -472,6 +472,38 @@ int stream_oracle(std::mt19937& rng) {
     const bool same = std::memcmp(got.data() + layout.gate_up_codes, gc.data(), gc.size()) == 0 &&
                       std::memcmp(got.data() + layout.down_codes, dc.data(), dc.size()) == 0;
     std::printf("streamed codes (Q8_0, three folds, mse_clip steps): %s the host build\n", same ? "equal" : "DIFFER from");
+    // The step table searched on the device (enqueue_stream_gguf_steps: the same decode and rotation, the lane form of
+    // weight_step) against the host build's steps, bit for bit, under both rules (amax: the host table of that rule).
+    std::size_t step_differing = 0;
+    for (const auto r : {rule, r4::rot::WeightRule::amax}) {
+        std::vector<float> want(table);
+        if (r != rule) {
+            std::vector<std::uint8_t> sink(std::max(gcb, dcb));
+            for (unsigned e = 0; e < experts; ++e) {
+                r4::build_matrix([&](unsigned rc, float* out) {
+                    const bool is_up = rc >= I;
+                    const std::size_t row = std::size_t{e} * I + (is_up ? rc - I : rc);
+                    for (unsigned k = 0; k < H; ++k) {
+                        float v = q8_value(is_up ? up : gate, gate_row, row, k) * gate_s[k];
+                        if (is_up) v *= down_inv[std::size_t{e} * I + (rc - I)];
+                        out[k] = v;
+                    }
+                }, H, 2U * I, I, r, sink.data(), want.data() + e * gsc);
+                r4::build_matrix([&](unsigned rc, float* out) {
+                    for (unsigned k = 0; k < I; ++k)
+                        out[k] = q8_value(down, down_row, std::size_t{e} * H + rc, k) * down_s[std::size_t{e} * I + k];
+                }, I, H, 0U, r, sink.data(), want.data() + experts * gsc + e * dsc);
+            }
+        }
+        float* dsteps = device<float>(want.size());
+        ok(h4::enqueue_stream_gguf_steps(w, experts, H, I, true, r, r, dsteps, nullptr), "stream steps");
+        ok(hipDeviceSynchronize(), "sync");
+        std::vector<float> got_steps(want.size());
+        ok(hipMemcpy(got_steps.data(), dsteps, got_steps.size() * 4U, hipMemcpyDeviceToHost), "read steps");
+        for (std::size_t i = 0; i < want.size(); ++i) step_differing += std::memcmp(&want[i], &got_steps[i], 4U) != 0 ? 1U : 0U;
+    }
+    std::printf("device step table (Q8_0, three folds, mse_clip and amax): %zu of %zu steps differ from the host build\n",
+                step_differing, 2U * table.size());
     // Routed entry on the streamed image.
     namespace ri = strix::moe_core::routed_iu4a4;
     std::vector<std::uint32_t> ids(std::size_t{rows} * top_k);
@@ -549,7 +581,7 @@ int stream_oracle(std::mt19937& rng) {
     ok(hipMemcpy(&bad_flag, b.status, 4U, hipMemcpyDeviceToHost), "read past-bank status");
     std::printf("owned entry [2, 5): %zu of %zu outputs differ from the whole-bank pass / sentinel, status %u, past-bank status %u\n",
                 owned_differing, oeo.size(), oflag, bad_flag);
-    return !same || differing != 0U || flag != 0U || owned_differing != 0U || oflag != 0U || (bad_flag & ri::kPlanFailed) == 0U ? 1
+    return !same || step_differing != 0U || differing != 0U || flag != 0U || owned_differing != 0U || oflag != 0U || (bad_flag & ri::kPlanFailed) == 0U ? 1
                                                                                                                                  : 0;
 }
 }  // namespace

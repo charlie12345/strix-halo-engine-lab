@@ -89,14 +89,6 @@ struct OwnedView : View<Input, Act> {
         return {this->t.experts[i] - first, begin, this->t.begins[i + 1U] - begin};
     }
 };
-// Ids past the bank fail an owned plan (the pruned planner leaves every id outside the range out, so it checks the bank
-// here, once per assignment, as the whole-bank pass refuses such an id at tile admission).
-template <unsigned = 0U>
-__global__ void bank_check_kernel(const std::uint32_t* ids, unsigned count, unsigned experts, unsigned* status) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count && ids[i] >= experts) atomicOr(status, kPlanFailed);
-}
-
 // The common input forms.
 struct F32Rows {  // FP32 rows, `stride` floats apart
     const float* x;
@@ -163,12 +155,11 @@ inline hipError_t enqueue_owned(const std::uint32_t* ids, unsigned rows, unsigne
         !b.workspace || !b.eo || !b.status)
         return hipErrorInvalidValue;
     const unsigned assignments = rows * TopK;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, bank_check_kernel<>, dim3((assignments + 255U) / 256U), dim3(256), 0, s, ids, assignments, Experts,
-                         b.status);
-    if (const hipError_t e = hipGetLastError(); e != hipSuccess) return e;
+    // The plan table is padded past the bank (kPlanExperts): the planner's bank policy fails an id at or past Experts
+    // (kPlanFailed below), as the whole-bank pass refuses such an id at tile admission.
     expert_rows::Tables tables{};
-    if (const hipError_t e = expert_rows::enqueue<kPlanExperts<Experts>, TopK>(ids, rows, capacity, csr::kTileRows, csr::kTileRows, b.plan,
-                                                                               tables, s, owned);
+    if (const hipError_t e = expert_rows::enqueue<kPlanExperts<Experts>, TopK, Experts>(ids, rows, capacity, csr::kTileRows, csr::kTileRows,
+                                                                                        b.plan, tables, s, owned);
         e != hipSuccess)
         return e;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, plan_status_kernel<>, dim3(1), dim3(32), 0, s, static_cast<const unsigned*>(tables.failure), b.status);

@@ -187,6 +187,12 @@ of that layer from the stored experts at those steps into one layer
 scratch (`grouped_iu4a4_csr::enqueue_stream_gguf`, one half-wave per
 column and 128-input block in the lane form of the rotation). The codes
 are the codes of the resident build, so both modes compute the same bits.
+The resident steps can be searched on the device from the same stored
+experts (`grouped_iu4a4_csr::hip::enqueue_stream_gguf_steps`: the
+encoder's decode and rotation, then the weight rule's step search in the
+same lane form, bitwise the host `build_matrix` steps; no host copy of the
+experts). A host build that keeps the table on the host computes only the
+steps (`build_steps`, used by `step_table_from_gguf`).
 `STRIX_MOE_W4A4_IMAGE=resident` keeps the whole image resident (the
 previous behaviour). The memory charge follows the mode. A layer whose
 stored types the device decoder does not read keeps the resident image.

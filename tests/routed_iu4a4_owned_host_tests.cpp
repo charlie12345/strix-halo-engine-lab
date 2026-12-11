@@ -5,12 +5,18 @@
 //     exactly one rank, at local index id - first < count, and the held assignments of one expert keep the order of the
 //     whole-bank plan (expert-major, ascending assignment), so a rank's tiles are the whole plan's tiles of its experts;
 //  3. the stream scratch and step table of a half bank are half of the bank's (the DS41 two-rank binding: 192 of 384
-//     experts). The device oracle of enqueue_owned is tests/moe_core/grouped_iu4_g64_hip.hip (stream_oracle).
+//     experts). The device oracle of enqueue_owned is tests/moe_core/grouped_iu4_g64_hip.hip (stream_oracle);
+//  4. build_steps (the steps-only build of a streamed image's resident table) == build_matrix's steps bit for bit, both
+//     weight rules, plain and paired columns, with zero, tiny and non-finite blocks. The device step search
+//     (enqueue_stream_gguf_steps) is checked against build_matrix by the same device oracle.
 #include "moe_core/expert_rows_plan.hpp"
 #include "moe_core/grouped_iu4a4_csr.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -98,6 +104,27 @@ void ds41_sizes() {
     expect(csr::step_table_floats(192U, hidden, inter, true) * 2U == csr::step_table_floats(384U, hidden, inter, true),
            "a half bank's step table is half the bank's");
 }
+
+void steps_only(std::mt19937& rng) {
+    constexpr unsigned in = 512U, n = 64U, pair = 32U;
+    std::vector<float> m(std::size_t{n} * in);
+    std::normal_distribution<float> dist(0.0F, 0.02F);
+    std::student_t_distribution<float> tail(2.0F);
+    for (std::size_t i = 0; i < m.size(); ++i) m[i] = i % 7U == 0U ? 0.01F * tail(rng) : dist(rng);
+    for (unsigned k = 0; k < 128U; ++k) m[std::size_t{3} * in + k] = 0.0F;                  // a zero block
+    for (unsigned k = 128U; k < 256U; ++k) m[std::size_t{5} * in + k] = 1e-42F * float(k % 3U);  // denormal block
+    m[std::size_t{9} * in + 300U] = std::numeric_limits<float>::quiet_NaN();
+    m[std::size_t{11} * in + 40U] = std::numeric_limits<float>::infinity();
+    const auto row = [&](unsigned r, float* out) { std::memcpy(out, m.data() + std::size_t{r} * in, in * sizeof(float)); };
+    for (const auto rule : {csr::rot::WeightRule::mse_clip, csr::rot::WeightRule::amax})
+        for (const unsigned p : {0U, pair}) {
+            std::vector<std::uint8_t> codes(std::size_t{in} * n / 2U, 0U);
+            std::vector<float> want(std::size_t{n} * (in / 128U)), got(want.size(), -1.0F);
+            csr::build_matrix(row, in, n, p, rule, codes.data(), want.data());
+            csr::build_steps(row, in, n, p, rule, got.data());
+            expect(std::memcmp(want.data(), got.data(), want.size() * sizeof(float)) == 0, "build_steps == build_matrix steps");
+        }
+}
 }  // namespace
 
 int main() {
@@ -107,6 +134,7 @@ int main() {
     partition(288U, 8U, 300U, 100U, rng);
     partition(6U, 2U, 300U, 2U, rng);
     ds41_sizes();
+    steps_only(rng);
     if (fails == 0) std::puts("routed iu4a4 owned range host tests: ok");
     return fails == 0 ? 0 : 1;
 }

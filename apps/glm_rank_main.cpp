@@ -564,7 +564,7 @@ int main(int argc, char** argv) {
         ge::Engine eng(opt, comm.get());
         // Shared route receipt: the same lever keys as the server (apps/glm_route_levers.hpp).
         (void)strix::glm::record_route_levers("cli", opt.rank, prefill_requested, prefill_mode, ge::identity_mode_name(eng.identity_mode()),
-                                              opt.max_rows);
+                                              opt.max_rows, {opt.mtp, eff.kv_shard});
         // The same resolver as the server: what a served prompt would be chunked to while another request decodes.
         (void)strix::glm::record_prefill_chunk("cli", false, 0, opt.world, opt.max_rows, prefill_mode);
         // STRIX_GLM_MODEL_FORMAT=fast_i4 (glm-fast-i4, lossy): the routed EXL3 weights are replaced, so the exact /
@@ -606,6 +606,7 @@ int main(int argc, char** argv) {
             return opt.max_rows;
         });
         eff.kv_shard = eng.kv_shard_enabled();
+        strix::glm::record_mtp_trim_lever(prefill_mode, {opt.mtp, eff.kv_shard});  // the admitted KV layout (auto)
         const auto admitted_layout = strix::glm::pf::capacity_layout();
         std::printf("rank %u effective capacity-layout=%s/%s/qwin=%u (capacity_layout_reason=%s)\n", opt.rank,
                     admitted_layout.sharded ? "sharded" : "replicated", admitted_layout.routed ? "routed" : "full",

@@ -24,6 +24,7 @@
 #include "glm/prefill/glm_pf_wmma.hpp"
 #include "glm/prefill/glm_prefill.hpp"
 #include "glm/engine/glm_kvshard.hpp"
+#include "glm/engine/glm_mtp_trim.hpp"
 #include "glm/xfer/glm_xfer_exchange.hpp"
 
 #include <strix_trellis.h>
@@ -370,9 +371,10 @@ public:
         linear(c, w.o, o_, y, R, H * kMlaDim, kHidden);
     }
 
-    // The cache producers of dsa() alone (glm_mtp_trim.hpp): the same kv_a / latent norm / wk-gate launches, with the
-    // same job count of the indexer projection group (wh_ rides in it whenever dsa() would compute it), and the same
-    // append. The q path, indexer selection, attention and o-proj are skipped; no output row is written.
+    // The cache producers of dsa() alone (glm_mtp_trim.hpp): the same kv_a / latent norm launches, the wk / gate jobs of
+    // the indexer projection group without weights_proj (wh_ feeds only the selection; each job is its own chain, so
+    // key_ / gate_ keep their bits), and the same append. The q path, indexer weights, selection, attention and o-proj
+    // are skipped; no output row is written.
     bool supports_dsa_cache(const DsaState& st) const override { return st.shard == nullptr; }
     void dsa_cache(const DsaLayerWeights& w, DsaState& st, const CallCtx& c, const float* x) override {
         if (st.shard) throw std::logic_error("glm pf path: the cache-only DSA form keeps the unsharded layout");
@@ -380,7 +382,7 @@ public:
         const std::uint32_t slot = c.rows[0].slot;
         const auto t0 = static_cast<unsigned>(c.rows[0].pos);
         const bool fused_latent = dsa_latent(w, st, c, x, R);
-        dsa_index_projections(w, c, x, R, index_query(st, t0, R));
+        dsa_index_projections(w, c, x, R, mtp_trim::kCacheIndexQuery);
         dsa_append(w, dsa_slot(st, slot), c, t0, R, fused_latent);
     }
 
@@ -575,10 +577,13 @@ private:
     void dsa_index_projections(const DsaLayerWeights& w, const CallCtx& c, const float* x, unsigned R, bool query) {
         // wk, gate and weights_proj of x in one dense v3 launch (wh_ is read only by the indexer); same bits
         const DenseProj px[3] = {{w.wk, 0, kIdxDim, key_}, {w.gate, 0, kIdxDim, gate_}, {w.weights_proj, 0, kIdxHeads, wh_}};
-        // Keep both cache producers, including their arithmetic under the indexer WMMA lever.
-        const unsigned jobs = query ? 3U : 2U;
+        // Keep both cache producers, including their arithmetic under the indexer WMMA lever: the route is chosen on
+        // the full group (the same choice with or without the query), then only `jobs` projections run. Each one is
+        // its own chain (one WMMA chain per row tile and column tile, k ascending; or the ascending FMA chain), so
+        // wk / gate give the same bits with or without weights_proj beside them.
+        const unsigned jobs = mtp_trim::index_projection_jobs(query);
         if (idxproj_wmma_ && kda_wmma::supported(D::WType::F16, kHidden, px, 3, R)) {
-            kda_wmma::dense_group(x, kHidden, px, 3, R, c.stream, x16_ ? xt_ : nullptr, idxproj_wmma::calls);  // FAST glm-pf-idxproj-wmma-v1
+            kda_wmma::dense_group(x, kHidden, px, jobs, R, c.stream, x16_ ? xt_ : nullptr, idxproj_wmma::calls);  // FAST glm-pf-idxproj-wmma-v1
         } else {
             dense_rows_group(x, D::WType::F16, kHidden, px, jobs, R, c.stream);
         }

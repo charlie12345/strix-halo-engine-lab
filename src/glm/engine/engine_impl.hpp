@@ -265,8 +265,6 @@ struct Engine::Impl {
         std::vector<Row> rows;               // the current piece
         strix::session::EmbedSplice embeds;  // provided rows of the whole run (Engine::set_embed_rows); owns the host rows
         unsigned last = 0, interior_flag = 0;
-        bool trim_deferred = false;          // a trimmed MTP pass left its flags in trim_flag (read at the head sync)
-        unsigned trim_flag_host = 0;         // readback target of trim_flag
         RowSet saved{};
         PrefillScoreDump scores;
     } units;
@@ -460,7 +458,6 @@ struct Engine::Impl {
     std::vector<unsigned> pending, cur;
     // MTP drafter buffers (Options::mtp): own flag (drafter non-finite never touches the trunk flag), h' rows
     unsigned* mtp_flag = nullptr;
-    unsigned* trim_flag = nullptr;  // prompt MTP flags deferred by the trimmed plan (glm_mtp_trim.hpp)
     float* trunk_logits = nullptr;
     std::vector<Row> mtp_rows;
     std::vector<std::uint32_t> mtp_slots;
@@ -806,8 +803,7 @@ struct Engine::Impl {
                         const strix::session::EmbedSplice* embeds = nullptr, bool per_row_flags = false);
     void mtp_input_rows(const float* h, unsigned R, bool pfc, const strix::session::EmbedSplice* embeds, const CallCtx& c);
     ::strix::glm::mtp_trim::Plan mtp_prompt_cache(std::uint32_t slot, const float* h, std::span<const std::uint32_t> tokens,
-                                                  std::uint64_t pos0, const strix::session::EmbedSplice* embeds,
-                                                  bool borrowed_hidden, bool grouped);
+                                                  std::uint64_t pos0, const strix::session::EmbedSplice* embeds);
 
     Engine::MtpOut mtp(std::uint32_t slot, const float* h, std::span<const std::uint32_t> tokens, std::uint64_t pos0,
                        Exchange::MergeCtl& ctl, bool bootstrap = false, unsigned inherited_flag = 0);

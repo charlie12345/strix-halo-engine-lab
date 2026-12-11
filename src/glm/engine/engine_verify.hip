@@ -47,22 +47,17 @@ void Engine::Impl::mtp_input_rows(const float* h, unsigned R, bool pfc, const st
 
 // Prompt teacher forcing of layer 45 (glm_mtp_trim.hpp). The full pass is mtp_cache(); the trimmed pass runs the
 // same input stages and only the DSA cache producers: no row output (m_h is left as it was), no all-reduce. Its
-// flags go to `trim_flag` when the plan defers them (zeroed by prefill_mtp_begin, read at the final head sync),
-// otherwise to mtp_flag as the full pass. Slot / position ids are not uploaded: the cache-only form reads the host
-// rows only (c.rows), so no pageable host vector is borrowed past this call except the caller's stable token rows.
+// flags go to mtp_flag as the full pass's, and the caller reads them and synchronizes exactly as after the full pass.
+// Slot / position ids are not uploaded: the cache-only form reads the host rows only (c.rows).
 ::strix::glm::mtp_trim::Plan Engine::Impl::mtp_prompt_cache(std::uint32_t slot, const float* h,
                                                             std::span<const std::uint32_t> tokens, std::uint64_t pos0,
-                                                            const strix::session::EmbedSplice* embeds,
-                                                            bool borrowed_hidden, bool grouped) {
+                                                            const strix::session::EmbedSplice* embeds) {
     namespace mt = ::strix::glm::mtp_trim;
     mt::Inputs in;
     in.requested = mt::requested();
     in.prompt = true;
     in.consumed_rows = 0;  // prompt drafter rows: no head, the terminal row is recomputed by the seed mtp()
     in.cache_form = pf != nullptr && pf->supports_dsa_cache(layers.back().dst);
-    in.embeds = embeds != nullptr && !embeds->empty();
-    in.borrowed_hidden = borrowed_hidden;
-    in.grouped = grouped;
     const mt::Plan trim = mt::plan(in);
     if (!trim.cache_only) {
         mtp_cache(slot, h, tokens, pos0, true, embeds);
@@ -75,10 +70,9 @@ void Engine::Impl::mtp_input_rows(const float* h, unsigned R, bool pfc, const st
         if (tokens[j] >= kVocab) throw std::out_of_range("token id");
         mtp_rows[j] = Row{slot, tokens[j], pos0 + j};
     }
-    unsigned* const flags = trim.defer_flag ? trim_flag : mtp_flag;
-    if (!trim.defer_flag) hip_ok(hipMemsetAsync(mtp_flag, 0, sizeof(unsigned), stream), "mtp flag");
+    hip_ok(hipMemsetAsync(mtp_flag, 0, sizeof(unsigned), stream), "mtp flag");
     hip_ok(hipMemcpyAsync(tok_d, tokens.data(), R * 4, hipMemcpyHostToDevice, stream), "mtp tokens");
-    const CallCtx c{&lib, mtp_rows, slot_d, pos_d, flags, stream, false, nullptr};
+    const CallCtx c{&lib, mtp_rows, slot_d, pos_d, mtp_flag, stream, false, nullptr};
     mtp_input_rows(h, R, true, embeds, c);
     LayerW& w = layers.back();
     pf->dsa_cache(w.dsaw, w.dst, c, xn);

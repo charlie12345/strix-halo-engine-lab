@@ -1,10 +1,14 @@
 // Host contract of the prompt MTP trim (src/glm/engine/glm_mtp_trim.hpp, STRIX_GLM_PF_MTP_TRIM):
-//   1. the switch: only "1" turns it on (exact match, off by default);
+//   1. the switch: default ON; only exactly "0" turns it off (unset, empty and other text keep it on);
 //   2. the plan: interior prompt rows (no consumed output) with a cache-only DSA form take the trimmed pass with no
 //      collective; decode drafter steps, verify replays, passes whose output a caller reads and paths without the
-//      cache-only form (KV shard) keep the full pass; the flag readback is deferred only for a solo prompt whose
-//      drafter input is the engine's own hidden buffer and that splices no provided rows;
-//   3. a host model of the chunked prompt drafter: every prompt position gets exactly one cache append (interior
+//      cache-only form (KV shard) keep the full pass. There is no deferred flag: the trimmed pass keeps the full
+//      pass's per-piece readback and synchronization;
+//   3. the route (receipt effective value): trimmed only with the request, MTP on, the chunked exact prefill and an
+//      unsharded DSA state, each refusal with its own reason name;
+//   4. the cache-only indexer projection group runs wk and gate only (no weights_proj), and GlmPfPath::dsa_cache binds
+//      that constant (source check);
+//   5. a host model of the chunked prompt drafter: every prompt position gets exactly one cache append (interior
 //      pairs per chunk, then the single-row seed for the terminal position), the trimmed and full schedules leave
 //      the same cache, and the seed's drafter output (the only consumed row) is the same; the interior outputs the
 //      trimmed schedule no longer computes are never read.
@@ -14,8 +18,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <optional>
+#include <sstream>
+#include <string>
 #include <vector>
+
+#ifndef STRIX_SOURCE_DIR
+#error "STRIX_SOURCE_DIR is required (source check of GlmPfPath::dsa_cache)"
+#endif
 
 namespace {
 
@@ -31,12 +42,12 @@ namespace mt = strix::glm::mtp_trim;
 
 void test_switch() {
     check(std::strcmp(mt::kEnv, "STRIX_GLM_PF_MTP_TRIM") == 0, "switch name");
-    check(!mt::requested_from(nullptr), "unset is off");
-    check(!mt::requested_from(""), "empty is off");
-    check(!mt::requested_from("0"), "0 is off");
+    check(mt::requested_from(nullptr), "default ON: unset is on");
+    check(mt::requested_from(""), "default ON: empty is on");
     check(mt::requested_from("1"), "1 is on");
-    check(!mt::requested_from("10"), "exact match: 10 is not 1");
-    check(!mt::requested_from("true"), "exact match: text is off");
+    check(!mt::requested_from("0"), "explicit opt-out: 0 is off");
+    check(mt::requested_from("00"), "exact match: only \"0\" opts out");
+    check(mt::requested_from("false"), "exact match: other text keeps the default");
 }
 
 mt::Inputs interior() {
@@ -51,14 +62,15 @@ mt::Inputs interior() {
 void test_plan() {
     {
         mt::Inputs in = interior();
-        in.requested = false;
+        in.requested = false;  // STRIX_GLM_PF_MTP_TRIM=0
         const auto p = mt::plan(in);
-        check(!p.cache_only && !p.defer_flag && p.collectives == 2 && p.reason == mt::Reason::off, "off keeps the full pass");
+        check(!p.cache_only && p.collectives == 2 && p.reason == mt::Reason::off, "opt-out keeps the full pass");
+        check(std::strcmp(mt::reason_name(p.reason), "off") == 0, "off reason name");
     }
     {
         const auto p = mt::plan(interior());
-        check(p.cache_only && p.defer_flag && p.collectives == 0 && p.reason == mt::Reason::trimmed,
-              "interior prompt rows: cache-only, no collective, deferred flag");
+        check(p.cache_only && p.collectives == 0 && p.reason == mt::Reason::trimmed,
+              "interior prompt rows: cache-only, no collective");
         check(std::strcmp(mt::reason_name(p.reason), "trimmed") == 0, "reason name");
     }
     {
@@ -77,41 +89,97 @@ void test_plan() {
         mt::Inputs in = interior();
         in.cache_form = false;  // KV-sharded DSA state: prefill_rows owns the whole layer
         const auto p = mt::plan(in);
-        check(!p.cache_only && p.reason == mt::Reason::no_cache_form, "no cache-only form keeps the full pass");
+        check(!p.cache_only && p.collectives == 2 && p.reason == mt::Reason::no_cache_form,
+              "KV shard (no cache-only form) falls back to the full pass");
+        check(std::strcmp(mt::reason_name(p.reason), "no-cache-form") == 0, "no-cache-form reason name");
     }
-    {
-        mt::Inputs in = interior();
-        in.embeds = true;
-        const auto p = mt::plan(in);
-        check(p.cache_only && !p.defer_flag, "provided rows: trimmed, per-piece readback kept");
-    }
-    {
-        mt::Inputs in = interior();
-        in.borrowed_hidden = true;
-        const auto p = mt::plan(in);
-        check(p.cache_only && !p.defer_flag, "seqpar direct handoff: trimmed, per-piece sync kept");
-    }
-    {
-        mt::Inputs in = interior();
-        in.grouped = true;
-        const auto p = mt::plan(in);
-        check(p.cache_only && !p.defer_flag, "grouped prompt: trimmed, one flag per member");
-    }
-    // Both ranks derive the same collective count from the same inputs (the route fingerprint carries the switch).
-    for (unsigned mask = 0; mask < 128U; ++mask) {
+    // Both ranks derive the same collective count from the same inputs (the pair hello and fingerprint carry it).
+    for (unsigned mask = 0; mask < 16U; ++mask) {
         mt::Inputs in;
         in.requested = (mask & 1U) != 0;
         in.prompt = (mask & 2U) != 0;
         in.consumed_rows = (mask & 4U) != 0 ? 1U : 0U;
         in.cache_form = (mask & 8U) != 0;
-        in.embeds = (mask & 16U) != 0;
-        in.borrowed_hidden = (mask & 32U) != 0;
-        in.grouped = (mask & 64U) != 0;
         const auto p = mt::plan(in);
         const bool trimmed = in.requested && in.prompt && in.consumed_rows == 0 && in.cache_form;
         check(p.cache_only == trimmed, "trim iff requested, prompt, nothing consumed, cache form");
         check(p.collectives == (trimmed ? 0U : 2U), "collectives follow the pass");
-        check(!p.defer_flag || (trimmed && !in.embeds && !in.borrowed_hidden && !in.grouped), "defer only for a solo own-buffer prompt");
+    }
+}
+
+void test_route() {
+    const mt::Route deflt{mt::requested_from(nullptr), true, true, false};
+    {
+        const auto p = mt::route_plan(deflt);
+        check(p.cache_only && p.reason == mt::Reason::trimmed, "default: MTP + chunked prefill + replicated KV is trimmed");
+    }
+    {
+        mt::Route r = deflt;
+        r.requested = mt::requested_from("0");
+        const auto p = mt::route_plan(r);
+        check(!p.cache_only && p.reason == mt::Reason::off, "STRIX_GLM_PF_MTP_TRIM=0: effective off");
+    }
+    {
+        mt::Route r = deflt;
+        r.mtp = false;  // --mtp 0: no drafter, no prompt teacher forcing
+        const auto p = mt::route_plan(r);
+        check(!p.cache_only && p.reason == mt::Reason::no_mtp, "--mtp 0: effective off");
+        check(std::strcmp(mt::reason_name(p.reason), "no-mtp") == 0, "no-mtp reason name");
+    }
+    {
+        mt::Route r = deflt;
+        r.kv_shard = true;
+        const auto p = mt::route_plan(r);
+        check(!p.cache_only && p.reason == mt::Reason::no_cache_form && p.collectives == 2,
+              "KV shard: effective off, full pass");
+    }
+    {
+        mt::Route r = deflt;
+        r.chunked_prefill = false;  // --prefill ref: prefill_mtp refuses the path
+        const auto p = mt::route_plan(r);
+        check(!p.cache_only && p.reason == mt::Reason::wrong_route, "reference prefill: effective off");
+        check(std::strcmp(mt::reason_name(p.reason), "no-chunked-prefill") == 0, "wrong-route reason name");
+    }
+    for (unsigned mask = 0; mask < 16U; ++mask) {
+        const mt::Route r{(mask & 1U) != 0, (mask & 2U) != 0, (mask & 4U) != 0, (mask & 8U) != 0};
+        const bool on = r.requested && r.mtp && r.chunked_prefill && !r.kv_shard;
+        check(mt::route_plan(r).cache_only == on, "effective iff requested, MTP, chunked prefill and no KV shard");
+    }
+}
+
+std::string read_file(const char* path) {
+    std::ifstream f(path, std::ios::binary);
+    std::ostringstream s;
+    s << f.rdbuf();
+    return s.str();
+}
+
+void test_cache_index_projections() {
+    static_assert(!mt::kCacheIndexQuery, "the cache-only form never computes the indexer query projections");
+    static_assert(mt::index_projection_jobs(mt::kCacheIndexQuery) == 2U, "cache-only form: wk and gate only");
+    static_assert(mt::index_projection_jobs(true) == 3U, "full form: wk, gate and weights_proj");
+    const std::string src = read_file(STRIX_SOURCE_DIR "/src/glm/prefill/glm_pf_path.hip");
+    check(!src.empty(), "glm_pf_path.hip readable");
+    const auto begin = src.find("void dsa_cache(");
+    const auto end = begin == std::string::npos ? begin : src.find("\n    }\n", begin);
+    check(begin != std::string::npos && end != std::string::npos, "dsa_cache body found");
+    if (begin != std::string::npos && end != std::string::npos) {
+        const std::string body = src.substr(begin, end - begin);
+        check(body.find("dsa_index_projections(w, c, x, R, mtp_trim::kCacheIndexQuery)") != std::string::npos,
+              "dsa_cache passes query=false to the projection group");
+        check(body.find("index_query(") == std::string::npos, "dsa_cache does not follow dsa()'s query decision");
+    }
+    const auto proj = src.find("void dsa_index_projections(");
+    const auto proj_end = proj == std::string::npos ? proj : src.find("\n    }\n", proj);
+    check(proj != std::string::npos && proj_end != std::string::npos, "dsa_index_projections body found");
+    if (proj != std::string::npos && proj_end != std::string::npos) {
+        const std::string body = src.substr(proj, proj_end - proj);
+        // The route is chosen on the full group (the same WMMA / FMA choice as dsa()); both routes run `jobs`.
+        check(body.find("kda_wmma::supported(D::WType::F16, kHidden, px, 3, R)") != std::string::npos,
+              "route admission on the full group");
+        check(body.find("kda_wmma::dense_group(x, kHidden, px, jobs,") != std::string::npos, "WMMA route honours query=false");
+        check(body.find("dense_rows_group(x, D::WType::F16, kHidden, px, jobs,") != std::string::npos,
+              "FMA route honours query=false");
     }
 }
 
@@ -120,7 +188,7 @@ void test_plan() {
 struct Model {
     std::vector<std::uint64_t> cache;  // position -> producer value (latent / keys)
     std::vector<std::optional<std::uint64_t>> out;  // m_h of the last pass, by pass row
-    unsigned appends = 0, collectives = 0;
+    unsigned appends = 0, collectives = 0, syncs = 0;
 
     static std::uint64_t producer(std::uint64_t h, std::uint32_t tok, std::uint64_t pos) {
         return (h * 0x9e3779b97f4a7c15ULL) ^ (std::uint64_t{tok} << 17U) ^ (pos * 0xbf58476d1ce4e5b9ULL);
@@ -130,7 +198,8 @@ struct Model {
         for (std::uint64_t p = 0; p <= pos; ++p) acc = acc * 31U + cache.at(p);
         return acc ^ 0x5555U;  // then MoE / head_norm
     }
-    // One pass of R rows at pos0 (the drafter input h_j of row j pairs with token t_{j+1}).
+    // One pass of R rows at pos0 (the drafter input h_j of row j pairs with token t_{j+1}); the caller then reads the
+    // flag and synchronizes (both schedules).
     void pass(const std::vector<std::uint64_t>& h, const std::vector<std::uint32_t>& tok, std::uint64_t pos0, bool cache_only) {
         const auto R = h.size();
         for (std::size_t j = 0; j < R; ++j) {
@@ -140,6 +209,7 @@ struct Model {
             ++appends;
         }
         out.assign(R, std::nullopt);
+        ++syncs;
         if (cache_only) return;
         collectives += 2;
         for (std::size_t j = 0; j < R; ++j) out[j] = attend(pos0 + j, cache[pos0 + j]);
@@ -149,7 +219,7 @@ struct Model {
 struct PromptResult {
     std::vector<std::uint64_t> cache;
     std::uint64_t seed = 0;
-    unsigned appends = 0, collectives = 0;
+    unsigned appends = 0, collectives = 0, syncs = 0;
 };
 
 // prefill_mtp_advance: per piece of C rows, pairs = min(R, N - c0 - 1) teacher-forced rows (none of their outputs is
@@ -190,6 +260,7 @@ PromptResult run_prompt(const std::vector<std::uint32_t>& tokens, std::size_t C,
     r.seed = m.out.at(0).value();
     r.appends = m.appends;
     r.collectives = m.collectives;
+    r.syncs = m.syncs;
     return r;
 }
 
@@ -206,6 +277,8 @@ void test_prompt_model() {
             const std::size_t pieces = N > 1 ? (N - 1 + C - 1) / C : 0;  // pieces with at least one pair
             check(full.collectives == 2U * (static_cast<unsigned>(pieces) + 1U), "full: two all-reduces per piece + seed");
             check(trim.collectives == 2U, "trimmed: only the seed's two all-reduces");
+            check(full.syncs == trim.syncs && trim.syncs == static_cast<unsigned>(pieces) + 1U,
+                  "trimmed: the same per-piece synchronization as the full pass");
         }
     }
 }
@@ -215,6 +288,8 @@ void test_prompt_model() {
 int main() {
     test_switch();
     test_plan();
+    test_route();
+    test_cache_index_projections();
     test_prompt_model();
     if (g_fail != 0) {
         std::printf("glm mtp trim cpu tests: %d failure(s)\n", g_fail);

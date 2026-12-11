@@ -117,7 +117,7 @@ void test_plain_equals_receipt() {
 }
 
 void test_apply_env_default() {
-    CHECK(rd::env_items().size() == 46);  // one item per environment selector
+    CHECK(rd::env_items().size() == 47);  // one item per environment selector
     const auto normal = resolve({}, {});
     const auto baseline = resolve({"--baseline"}, {});
     for (const auto* key : {"STRIX_GLM_PF_JOINT_MOE", "STRIX_GLM_PF_SHORT_INDEX_QUERY"}) {
@@ -559,13 +559,13 @@ void test_mtp_default() {
                 return std::pair{product->find("pf_wmma")->value, product->find("pf_wmma")->status};
             };
             using strix::profile::Status;
-            CHECK(cell(65536, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("1"), Status::unqualified});
-            CHECK(cell(8192, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("1"), Status::set});
+            CHECK((cell(65536, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("1"), Status::unqualified}));
+            CHECK((cell(8192, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("1"), Status::set}));
             // Outside the declared band the benchmark opt-in opens nothing: below it, above it, another chunk or lanes.
-            CHECK(cell(512, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("0"), Status::builtin});
-            CHECK(cell(131073, 200000, rd::kTurboPrefillRows, 1) == std::pair{std::string("0"), Status::builtin});
-            CHECK(cell(65536, 131072, 4096, 1) == std::pair{std::string("0"), Status::builtin});
-            CHECK(cell(65536, 131072, rd::kTurboPrefillRows, 2) == std::pair{std::string("0"), Status::builtin});
+            CHECK((cell(512, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("0"), Status::builtin}));
+            CHECK((cell(131073, 200000, rd::kTurboPrefillRows, 1) == std::pair{std::string("0"), Status::builtin}));
+            CHECK((cell(65536, 131072, 4096, 1) == std::pair{std::string("0"), Status::builtin}));
+            CHECK((cell(65536, 131072, rd::kTurboPrefillRows, 2) == std::pair{std::string("0"), Status::builtin}));
         }
         Work outside = prompt(1020);
         CHECK(!band("fast", outside, pending));

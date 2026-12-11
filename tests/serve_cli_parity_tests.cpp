@@ -543,6 +543,7 @@ void glm() {
         {"STRIX_GLM_HC_NORM", "1", "0"},
         {"STRIX_GLM_HC_SITE", "1", "0"},
         {"STRIX_GLM_STEP_FLAG", "1", "0"},
+        {"STRIX_GLM_PF_MTP_TRIM", "1", "0"},
     };
     const std::vector<std::string> exact_args{"--world", "2", "--profile", "exact"};
     record_switches("GLM exact pair", exact_pair, [&](const char* key, const rd::EnvGet& env) {

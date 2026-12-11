@@ -1543,7 +1543,6 @@ void Engine::Impl::alloc() {
     }
     if (opt.mtp) {
         mtp_flag = lib.state<unsigned>(8);
-        trim_flag = lib.state<unsigned>(1);
         trunk_logits = lib.buffer<float>(vocab_n);
         mtp_rows.reserve(RC);
         mtp_slots.reserve(RC);

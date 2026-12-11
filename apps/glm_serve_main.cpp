@@ -1668,7 +1668,8 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             // Shared route receipt: the same lever keys as the rank CLI. The fingerprint rides in the hello, so two
             // ranks on different numerical routes refuse to pair.
             const std::uint64_t fp = strix::glm::record_route_levers("http", opt.rank, eff.prefill, prefill_mode,
-                                                                     ge::identity_mode_name(eng.identity_mode()), opt.max_rows);
+                                                                     ge::identity_mode_name(eng.identity_mode()), opt.max_rows,
+                                                                     {opt.mtp, eng.kv_shard_enabled()});
             // One resolver for the interleave chunk: both ranks print the value and what its dense calls take, and a
             // declined route says why here instead of disappearing under load.
             const auto chunk = strix::glm::record_prefill_chunk("http", prefill_chunk_explicit, prefill_chunk, opt.world, opt.max_rows, prefill_mode);

@@ -139,16 +139,18 @@ same `MODEL_DIR/tokenizer.json` the server loads) on the command line. `--identi
 
 Prefill MLA switches: `STRIX_GLM_PF_SCORES=6` and `STRIX_GLM_PF_OBAR=7` (o-bar v7; `=5` v5) restore earlier stages; default o-bar v10 stages 2 k per batch with the same chains (pair logits bitwise equal to v7 at 8K and 32K; o-bar time 7-9 % lower, TTFT 8K -0.7 %, 32K -0.3 %). `STRIX_GLM_PF_MLA_GEMM=2` restores GEMM v2 (`=1` legacy); default v3 keeps the ascending-k FMA chains (pair logits and state bitwise equal to v2 at 8K and 32K; MLA GEMM time 41-43 % lower, TTFT 8K -1.9 %, 32K -2.3 %).
 
-Prompt MTP trim (opt-in, `STRIX_GLM_PF_MTP_TRIM=1` on both ranks; off by default until an interleaved pair A/B): the
-MTP layer (layer 45, a DSA layer without recurrent state) teacher-forces every prompt chunk only to fill its own
-cache, and no caller reads the output of those rows (the terminal row is recomputed in full by the drafter seed).
-With the switch the prompt rows run only the cache producers (`eh_proj`, `in_norm`, `kv_a`, latent norm, index key and
-gate, append) with the same kernels on the same inputs. The query path, sparse attention, o-proj, both all-reduces,
-router and MoE are skipped. A solo prompt also reads the drafter flag once at the head synchronization instead of
-synchronizing after every chunk. The cached state, logits and tokens are unchanged by construction. The KV-sharded
-DSA state, the decode drafter and verify replays keep the full pass. The route receipt records `glm.pf_mtp_trim`,
-and the server hello pairs on it. Design and host contract:
-[glm_mtp_trim.hpp](../../../src/glm/engine/glm_mtp_trim.hpp).
+Prompt MTP trim (default on, exact; `STRIX_GLM_PF_MTP_TRIM=0` on both ranks restores the full pass, and so does
+`--baseline`): the MTP layer (layer 45, a DSA layer without recurrent state) teacher-forces every prompt chunk only
+to fill its own cache, and no caller reads the output of those rows (the terminal row is recomputed in full by the
+drafter seed). The prompt rows run only the cache producers (`eh_proj`, `in_norm`, `kv_a`, latent norm, index key and
+gate, append) with the same kernels on the same inputs; the indexer `weights_proj` projection, the query path, sparse
+attention, o-proj, both all-reduces, router and MoE are skipped. The flag readback and stream synchronization after
+every piece are unchanged. The cached state, logits and tokens are bitwise those of the full pass (pair, 32.5K
+prompt + 128 decode: logits, state including layer 45, and token hashes equal; prefill 37.27 -> 36.10 s, +3.2 %).
+The KV-sharded DSA state, `--mtp 0`, the reference prefill, the decode drafter and verify replays keep the full pass.
+A non-finite value that only the skipped stages would see no longer raises the drafter flag (no consumed value
+depends on it). The route receipt records `glm.pf_mtp_trim` with the effective value and its reason, and the pair
+hello pairs on it. Design and host contract: [glm_mtp_trim.hpp](../../../src/glm/engine/glm_mtp_trim.hpp).
 
 <a id="glm-image"></a>
 

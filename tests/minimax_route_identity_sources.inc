@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x12f4856da226c350ULL},
+{"CMakeLists.txt", 0x356890707c760d0dULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x0fd0fc416943302fULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -62,7 +62,7 @@
 {"include/strix/serve/pair_lane_spec.hpp", 0x4cdb4dca71e14207ULL},
 {"include/strix/serve/prefill_group.hpp", 0x239cfd1d8f8bdce4ULL},
 {"include/strix/serve/proposal_depth.hpp", 0x473d02a570143f50ULL},
-{"include/strix/serve/replicated_cohort.hpp", 0x4d94fea2108b11dbULL},
+{"include/strix/serve/replicated_cohort.hpp", 0x519905853ae223b2ULL},
 {"include/strix/serve/session_runtime.hpp", 0x9f6ddc89a4641716ULL},
 {"include/strix/serve/slot_windows.hpp", 0x7e7762b0a3baa30dULL},
 {"include/strix/serve/speculation_grant.hpp", 0x23188fdb80e8ec79ULL},
@@ -384,7 +384,7 @@
 {"src/serve/cohort_session.cpp", 0xa15ae2b88fb0526fULL},
 {"src/serve/cohort_session_cli.cpp", 0x98242982ccdaafc5ULL},
 {"src/serve/engine.cpp", 0x42aed827a1750e73ULL},
-{"src/serve/replicated_cohort.cpp", 0x00bc657339604564ULL},
+{"src/serve/replicated_cohort.cpp", 0xd0f8320f51a20610ULL},
 {"src/serve/session_runtime.cpp", 0xd375984a2ea3609cULL},
 {"src/session/backend_cpu.cpp", 0x86709287370b062dULL},
 {"src/session/backend_hip.cpp", 0xa6e4474212a9da70ULL},
@@ -456,7 +456,7 @@
 {"src/xport/stats.hpp", 0x841fa6efafbae522ULL},
 {"src/xport/stream_retirement.hpp", 0x59bf9e2878598668ULL},
 {"src/xport/tp_gather.hip", 0x17383c8a7c78778aULL},
-{"src/xport/tp_gather_hip.hpp", 0x93be199b3b4c86c2ULL},
+{"src/xport/tp_gather_hip.hpp", 0x0239601cd2b9099dULL},
 {"src/xport/tp_gather_traits.hpp", 0x105f318f2c4d9df0ULL},
 {"src/xport/tp_join_bf16_hip.hpp", 0xef83cb55c4715d3eULL},
 {"src/xport/tp_join_exec_hip.hpp", 0x9d4544b937bbf992ULL},

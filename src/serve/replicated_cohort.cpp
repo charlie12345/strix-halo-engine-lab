@@ -282,6 +282,18 @@ void ReplicatedCohort::abort_replica(const char* reason) noexcept {
     abort_link(link_, reason);
 }
 
+void ReplicatedCohort::run_published(const std::function<void()>& local, const char* reason) {
+    try {
+        local();
+    } catch (const std::exception& error) {
+        abort_replica(error.what());
+        throw;
+    } catch (...) {
+        abort_replica(reason);
+        throw;
+    }
+}
+
 void ReplicatedCohort::check_open() const {
     if (aborted_) throw std::runtime_error("cohort replica: link aborted by an earlier failure");
     if (closed_) throw std::logic_error("cohort replica: call after close()");
@@ -364,7 +376,7 @@ ReplicaLaneStats ReplicatedCohort::lane_state_stats() const noexcept { return la
 
 void ReplicatedCohort::prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) {
     send(kOpPrefill, lane, first ? 1U : 0U, tokens);
-    local_.prefill(lane, tokens, first);
+    run_published([&] { local_.prefill(lane, tokens, first); }, "cohort replica: rank 0 prefill failed");
 }
 
 // The whole prompt's length travels with the slice: a backend whose prefill route depends on it (prefill_scoped) runs
@@ -374,7 +386,8 @@ void ReplicatedCohort::prefill_scoped(std::uint32_t lane, std::span<const std::u
     body_.assign({lo(prompt_tokens), hi(prompt_tokens)});
     body_.insert(body_.end(), tokens.begin(), tokens.end());
     send(kOpPrefillScoped, lane, first ? 1U : 0U, body_);
-    local_.prefill_scoped(lane, tokens, first, prompt_tokens);
+    run_published([&] { local_.prefill_scoped(lane, tokens, first, prompt_tokens); },
+                  "cohort replica: rank 0 prefill failed");
 }
 
 // Prompt cuts and the batch verify rectangle are rank 0 queries: rank 1 runs the calls rank 0 makes, cut where rank 0
@@ -633,6 +646,7 @@ bool ReplicatedCohort::restore_lane(std::uint32_t lane, const session::RankState
     if (lane < binds_.size()) bound = binds_[lane];
     release(lane);
     if (bound.bound) bind_lane(lane, bound.request_id, bound.traits);
+    if (bound.sampler) bind_sampler(lane, bound.sampler);
     return false;
 }
 
@@ -673,6 +687,13 @@ void ReplicatedCohort::bind_lane(std::uint32_t lane, std::uint64_t request_id, s
         send(kOpFlush, 0U, 0U, {});
         local_.bind_lane(lane, request_id, traits);
     }
+}
+
+void ReplicatedCohort::bind_sampler(std::uint32_t lane, const std::shared_ptr<TokenSampler>& sampler) {
+    check_open();
+    if (lane >= binds_.size()) binds_.resize(std::size_t{lane} + 1U);
+    binds_[lane].sampler = sampler;
+    local_.bind_sampler(lane, sampler);  // rank-local: no record, no wire word
 }
 
 void ReplicatedCohort::control(std::span<const std::uint32_t> words) {
@@ -752,7 +773,7 @@ void ReplicatedCohort::prefill_group(std::span<const CohortPrompt> members) {
     }
     for (const auto& m : members) body_.insert(body_.end(), m.tokens.begin(), m.tokens.end());
     send(kOpPrefillGroup, words_of(members.size(), "group"), 0U, body_);
-    local_.prefill_group(members);
+    run_published([&] { local_.prefill_group(members); }, "cohort replica: rank 0 prefill failed");
 }
 
 // A stepping backend plans its prefill on the whole prompt (CohortPrefillScope::prompt): the follower gets the same
@@ -777,12 +798,15 @@ void ReplicatedCohort::prefill_request(std::uint32_t lane, std::span<const std::
     prompt_sent_[lane] = scope.final || !with_prompt ? 0U : 1U;
     CohortPrefillScope local = scope;
     local.min_decode_positions = local.max_decode_positions = 0U;  // not on the wire: both ranks see the same scope
-    local_.prefill_request(lane, tokens, first, local);
+    run_published([&] { local_.prefill_request(lane, tokens, first, local); }, "cohort replica: rank 0 prefill failed");
 }
 
 void ReplicatedCohort::release(std::uint32_t lane) {
     if (lane < prompt_sent_.size()) prompt_sent_[lane] = 0U;
-    if (lane < binds_.size()) binds_[lane].bound = false;
+    if (lane < binds_.size()) {
+        binds_[lane].bound = false;
+        binds_[lane].sampler.reset();
+    }
     if (aborted_) {  // nothing to tell a dead peer; rank 0's lane is still freed
         local_.release(lane);
         return;

@@ -174,6 +174,7 @@ public:
     std::uint32_t rows_per_forward() const override { return rows_; }
     std::uint32_t max_positions() const override { return 1U << 20U; }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+        if (on_prefill) on_prefill();
         if (first) ctx_.at(lane).clear();
         ctx_.at(lane).insert(ctx_[lane].end(), tokens.begin(), tokens.end());
         log.push_back("P" + std::to_string(lane) + (first ? "f:" : ":") + join(tokens));
@@ -252,6 +253,7 @@ public:
         log.push_back("K" + std::to_string(lane) + ":" + join(committed));
     }
     void prefill_group(std::span<const CohortPrompt> members) override {
+        if (on_prefill) on_prefill();
         std::string rec = "G";
         for (const auto& m : members) {
             if (m.first) ctx_.at(m.lane).clear();
@@ -268,6 +270,11 @@ public:
         log.push_back("X" + join(words));
         ++controls;
     }
+    // Not logged: the binding is rank 0's alone, so the two ranks' call logs stay comparable.
+    void bind_sampler(std::uint32_t lane, const std::shared_ptr<strix::TokenSampler>& sampler) override {
+        bound_samplers.emplace_back(lane, sampler);
+    }
+    std::vector<std::pair<std::uint32_t, std::shared_ptr<strix::TokenSampler>>> bound_samplers;
     // The prompt length each scoped slice carried (a route chosen by it), then the plain prefill.
     void prefill_scoped(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
                         std::uint64_t prompt_tokens) override {
@@ -300,6 +307,7 @@ public:
     bool positional = false;
     std::vector<std::vector<std::uint32_t>> resident;
     std::function<void()> on_verify;
+    std::function<void()> on_prefill;
     bool restores = true;  // false: this rank's store cannot restore (a diverging replica)
     bool whole = false;    // prefill_emits_first: restore may return the whole prompt
     const std::vector<std::vector<std::uint32_t>>& state() const { return ctx_; }
@@ -1329,6 +1337,45 @@ void run_bind_control(bool local_ops) {
           name + ": control message count (" + std::to_string(follower.rounds) + ")");
 }
 
+// bind_sampler binds rank 0's lane only: the same object reaches rank 0's backend, rank 1's backend never sees it, and
+// the wire carries no word for it (same control messages as the run without it; rank 1's call log equals rank 0's).
+void run_bind_sampler(bool local_ops) {
+    const std::string name = std::string("bind sampler (") + (local_ops ? "local" : "sent") + ")";
+    Pair link;
+    FakeBackend be0(2, 8, 23), be1(2, 8, 23);
+    ReplicaOptions options;
+    options.local_ops = local_ops;
+    Follower follower;
+    follower.start(be1, link.t1, options);
+    strix::TokenSamplingPolicy policy;
+    policy.temperature = 1.0F;
+    const auto sampler = std::make_shared<strix::TokenSampler>(policy);
+    const std::vector<std::uint32_t> p = {1, 2, 3};
+    {
+        ReplicatedCohort rep(be0, link.t0, options);
+        rep.bind_sampler(1, sampler);
+        rep.prefill(1, p, true);
+        const CohortGroup groups[1] = {{1, 1}};
+        const std::uint32_t tokens[1] = {4};
+        std::uint32_t top[1] = {};
+        rep.verify(groups, tokens, top);
+        const std::uint32_t accept[1] = {1};
+        rep.commit(accept);
+        rep.release(1);
+        rep.close();
+    }
+    follower.thread.join();
+    check(follower.error.empty(), name + ": rank 1 finished cleanly (" + follower.error + ")");
+    check(be0.bound_samplers.size() == 1U && be0.bound_samplers.front().first == 1U &&
+              be0.bound_samplers.front().second == sampler,
+          name + ": rank 0's lane received the request's sampler");
+    check(be1.bound_samplers.empty(), name + ": rank 1 is never bound");
+    check(be0.log == be1.log, name + ": rank 1 saw rank 0's exact call sequence");
+    // local: prefill + verify + close; sent: also commit and release. No message for the binding.
+    check(follower.rounds == (local_ops ? 3U : 5U),
+          name + ": control message count (" + std::to_string(follower.rounds) + ")");
+}
+
 // A scoped prefill carries the whole prompt's length to rank 1 (a route chosen by it is the same on both ranks), also
 // across follow-up frames and for a 64-bit length; prompt cuts and the batch verify rectangle are rank 0's answers.
 void run_scoped_prefill(bool local_ops) {
@@ -1529,6 +1576,55 @@ void run_verify_backend_failure() {
         check(closed, "verify backend: rank 0 refuses further work on the replica as a backend failure");
         follower.thread.join();
         check(follower.error == "link aborted: rank 0 verify failed", "verify backend: rank 1 exits its collective");
+    }
+}
+
+// A rank 0 prefill failure after the call reached rank 1 (a tensor pair's prefill is collective: rank 1 waits in its
+// gathers): rank 0 aborts the link before it rethrows, so rank 1 leaves its collective instead of waiting for the
+// transport timeout. Every prefill entry (whole, scoped, group, request) takes the same path.
+void run_prefill_backend_failure(int entry) {
+    Pair link;
+    FakeBackend be0(1, 4, 23), be1(1, 4, 23);
+    be0.on_prefill = [] { throw std::runtime_error("rank 0 prefill failed"); };
+    be1.on_prefill = [&] {
+        std::byte unused{};
+        link.t1.receive({&unused, 1});  // Simulate waiting for rank 0 inside the backend collective.
+    };
+    Follower follower;
+    follower.start(be1, link.t1, {});
+    const std::string name = "prefill backend " + std::to_string(entry) + ": ";
+    {
+        ReplicatedCohort rep(be0, link.t0);
+        const std::vector<std::uint32_t> prompt{3, 4, 5};
+        bool rethrew = false;
+        try {
+            if (entry == 0) rep.prefill(0, prompt, true);
+            else if (entry == 1) rep.prefill_scoped(0, prompt, true, prompt.size());
+            else {
+                const CohortPrompt member{0, prompt, true};
+                rep.prefill_group({&member, 1});
+            }
+        } catch (const std::runtime_error& e) {
+            rethrew = std::string_view(e.what()) == "rank 0 prefill failed";
+        }
+        check(rethrew && rep.rounds() == 1, name + "rank 0 rethrows the failure after publishing");
+        bool aborted = false;
+        {
+            std::lock_guard lock(link.wire->m);
+            aborted = link.wire->aborted;
+        }
+        check(aborted, name + "rank 0 aborts the link");
+        if (!aborted) link.t0.abort("test cleanup");
+        bool refused = false;
+        try {
+            rep.keepalive();
+        } catch (const std::runtime_error& e) {
+            refused = std::string_view(e.what()) == "cohort replica: link aborted by an earlier failure";
+        } catch (const std::logic_error&) {
+        }
+        check(refused, name + "rank 0 refuses further work as a backend failure");
+        follower.thread.join();
+        check(follower.error == "link aborted: rank 0 prefill failed", name + "rank 1 exits its collective");
     }
 }
 
@@ -1880,6 +1976,8 @@ int main() {
     run_frames();
     run_bind_control(true);
     run_bind_control(false);
+    run_bind_sampler(true);
+    run_bind_sampler(false);
     run_scoped_prefill(true);
     run_scoped_prefill(false);
     run_stepped_request(true);
@@ -1916,6 +2014,7 @@ int main() {
     run_score_reads(wire.t0, wire.t1);
     run_verify_allocation_failure();
     run_verify_backend_failure();
+    for (int entry = 0; entry < 3; ++entry) run_prefill_backend_failure(entry);
     run_decoder_pair_failure();
     run_exchange_abort_allocation_failure();
     run_callbackless_exchange_rejection();

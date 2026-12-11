@@ -27,6 +27,9 @@
 //   rank / batch on two ranks: --tp-attention --engram-direct
 //   serve: --peer-timeout 120 --prefill-path device --slots 8 --prefill-rows auto (largest piece both ranks admit)
 //     --dspark <model dir>/*-DSpark-MXFP4.gguf --dspark-vocab auto:<packs>/vocab
+// Overlay discovery is independent: missing c-u6.gguf does not disable mix-B.
+// mix-B requires both trellis directories and a linked dense_r1 library.
+// --print-effective-config states the source of each (discovered / explicit / off / missing / baseline) and the reason.
 // <packs> is STRIX_DS41_PACKS when set, else <model dir>/packs, else the model's directory.
 //
 // The defaults go in front of the user's arguments, so any flag given on the command line wins (the parsers keep
@@ -100,6 +103,9 @@ struct Resolved {
     std::vector<std::pair<std::string, std::string>> set_env;  // set (they were unset)
     std::vector<std::string> unset_env;                        // a path variable given as =0: removed
     std::vector<std::string> notices;                          // one line each
+    // Provenance of the production packs, printed as "packs ..." by describe(): one "overlay source=..." and one
+    // "trellis source=..." line (discovered | explicit | off | missing | baseline) with the path or the reason.
+    std::vector<std::string> packs;
     // Set switches of shared multipliers this engine does not bind (strix/family_unbound_levers.hpp); empty when unset.
     std::vector<strix::profile::Decline> declines;
     bool print_only = false;                                   // --print-effective-config (removed from args)

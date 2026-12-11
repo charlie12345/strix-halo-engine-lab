@@ -557,13 +557,14 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
         strix::profile::for_each_default(default_items(), true, env, [&](const auto& row, const auto& value) {
             if (value.source == strix::profile::DefaultSource::baseline) put(row.env, value.value);
         });
+        r.packs = {"overlay source=baseline reason=STRIX_DS41_BASELINE skips pack discovery",
+                   "trellis source=baseline reason=STRIX_DS41_BASELINE skips pack discovery"};
         r.args = std::move(user);
         resolve_sessions(app, r, env, probe, true);
         return r;
     }
 
-    // Production identity: c-u6 dense overlay (CB4) and, outside the EP prefill, the trellis mix-B packs at every
-    // dense site. All or nothing: a partial identity was never measured.
+    // Discover the optional CB4 overlay independently of the paired trellis mix-B packs.
     const auto model = model_path(user);
     const char* packs_env = env("STRIX_DS41_PACKS");
     std::vector<std::string> roots;
@@ -596,21 +597,40 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& inhe
             notice("trellis packs off (this build has no dense_r1 trellis library: CMake STRIX_DS41_TRELLIS_API=dense_r1)");
         if (!missing.empty()) {
             if (roots.empty()) notice("production packs off (no MODEL.gguf in the arguments)");
-            else notice("production packs off (not found:" + missing + " in " + roots.front() + (roots.size() > 1 ? " or " + roots[1] : "") +
+            else notice("optional packs missing (not found:" + missing + " in " + roots.front() + (roots.size() > 1 ? " or " + roots[1] : "") +
                         "; set STRIX_DS41_PACKS=DIR)");
-        } else {
-            if (!overlay.empty()) {
-                put("STRIX_DS41_OVERLAY", overlay);
-                put("STRIX_DS41_CB4", "1");
-            }
-            if (!k4.empty()) {
-                put("STRIX_DS41_TRELLIS", k4);
-                put("STRIX_DS41_TRELLIS_MIX", "head=" + k5);
-                put("STRIX_DS41_TRELLIS_SITES", "all");
-                put("STRIX_DS41_TRELLIS_DENSE_FULL", "1");
-                put("STRIX_DS41_TRELLIS_HEADOUT", "1");
-            }
         }
+        if (!overlay.empty()) {
+            put("STRIX_DS41_OVERLAY", overlay);
+            put("STRIX_DS41_CB4", "1");
+        }
+        if (!k4.empty() && !k5.empty()) {
+            put("STRIX_DS41_TRELLIS", k4);
+            put("STRIX_DS41_TRELLIS_MIX", "head=" + k5);
+            put("STRIX_DS41_TRELLIS_SITES", "all");
+            put("STRIX_DS41_TRELLIS_DENSE_FULL", "1");
+            put("STRIX_DS41_TRELLIS_HEADOUT", "1");
+        }
+        const std::string where = roots.empty() ? std::string("no MODEL.gguf in the arguments")
+                                                : "not found in " + roots.front() + (roots.size() > 1 ? " or " + roots[1] : "");
+        if (zero(overlay_env)) r.packs.emplace_back("overlay source=off reason=STRIX_DS41_OVERLAY=0");
+        else if (!overlay_auto) r.packs.emplace_back(std::string("overlay source=explicit path=") + overlay_env);
+        else if (!overlay.empty()) r.packs.emplace_back("overlay source=discovered path=" + overlay + " reason=c-u6.gguf found");
+        else r.packs.emplace_back("overlay source=missing reason=c-u6.gguf " + where);
+        const char* mix_env = env("STRIX_DS41_TRELLIS_MIX");
+        if (!want_trellis) r.packs.emplace_back("trellis source=off reason=prefill app (EP prefill keeps the dense path)");
+        else if (zero(trellis_env)) r.packs.emplace_back("trellis source=off reason=STRIX_DS41_TRELLIS=0");
+        else if (set(trellis_env)) r.packs.emplace_back(std::string("trellis source=explicit path=") + trellis_env);
+        else if (!build.trellis_dense_r1) r.packs.emplace_back("trellis source=off reason=build has no dense_r1 trellis library");
+        else if (!k4.empty() && !k5.empty())
+            r.packs.emplace_back("trellis source=discovered k4=" + k4 + " k5=" + k5 +
+                                 (set(mix_env) && !zero(mix_env) ? std::string(" mix=explicit") : std::string()) +
+                                 " reason=ours-K4/ and ours-K5/ found (independent of the overlay)");
+        else
+            r.packs.emplace_back(std::string("trellis source=missing reason=mix-B needs both ours-K4/ and ours-K5/:") +
+                                 (k4.empty() ? " ours-K4/" : "") + (k5.empty() ? " ours-K5/" : "") + "; " + where);
+    } else {
+        r.packs = {"overlay source=off reason=STRIX_DS41_PACKS=0", "trellis source=off reason=STRIX_DS41_PACKS=0"};
     }
     if (app == App::prefill) put("STRIX_DS41_EXPERT_TP", "0");
 
@@ -722,6 +742,7 @@ std::string describe(App app, const Resolved& r) {
     for (const auto& [k, v] : r.set_env) o << "env " << k << '=' << v << '\n';
     for (const auto& k : r.unset_env) o << "unset " << k << '\n';
     for (const auto& a : r.args) o << "arg " << a << '\n';
+    for (const auto& p : r.packs) o << "packs " << p << '\n';
     o << "decode_xport " << r.decode_xport << '\n';
     o << r.serve_prefill_group;
     o << "session cache " << (r.session.enabled ? "on" : "off") << "\n"
@@ -778,7 +799,11 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
         const auto space = std::filesystem::space(p, ec);
         return ec ? 0 : space.available;
     };
-    probe.file = [](const std::string& p) { std::error_code ec; return std::filesystem::is_regular_file(p, ec); };
+    // A pack the loader could not open is not discovered (same as missing) instead of failing later at load.
+    probe.file = [](const std::string& p) {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(p, ec) && std::ifstream(p, std::ios::binary).good();
+    };
     probe.dir = [](const std::string& p) { std::error_code ec; return std::filesystem::is_directory(p, ec); };
     probe.list = [](const std::string& d) {
         std::vector<std::string> out;

@@ -61,6 +61,10 @@ __device__ __forceinline__ float key_value(unsigned k) {
 // The incumbent post-transform: the same function row_transforms::Bf16Softcap applies.
 __device__ __forceinline__ float head_transform(float y, float cap) { return row_transforms::bf16_softcap(y, cap); }
 
+struct IdentityTransform {
+    __device__ float operator()(float v) const { return v; }
+};
+
 // Outward bumps of an RN result by one ulp (the exact sum lies within half an ulp of it).
 __device__ __forceinline__ float bump_up(float v) {
     unsigned b = __float_as_uint(v);
@@ -265,6 +269,11 @@ __device__ __forceinline__ void pick_body(const float* y, const std::uint32_t* i
                                                    HipGreedyRowsReply* reply) {
     pick_body(y, ids, state, rows, capacity, [cap](float v) { return head_transform(v, cap); }, reply);
 }
+[[maybe_unused]] static __global__ void __launch_bounds__(256) pick_identity_kernel(const float* y, const std::uint32_t* ids,
+                                                            const State* state, unsigned rows, unsigned capacity,
+                                                            HipGreedyRowsReply* reply) {
+    pick_body(y, ids, state, rows, capacity, IdentityTransform{}, reply);
+}
 [[maybe_unused]] static __global__ void __launch_bounds__(256) pick_unimodal_kernel(const float* y, const std::uint32_t* ids,
                                                             const State* state, unsigned rows, unsigned capacity,
                                                             UnimodalHinges g, HipGreedyRowsReply* reply) {
@@ -287,6 +296,24 @@ __global__ void __launch_bounds__(128) pass2_pick_kernel(dense_linear::View w, c
                                                          unsigned capacity, G g, HipGreedyRowsReply* reply,
                                                          unsigned* fold) {
     dense_linear::mapped_rows_body<weight_decode::Format::bf16>(w, x, y, m);
+    __shared__ unsigned last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0U) last = atomicAdd(fold, 1U) == gridDim.x - 1U ? 1U : 0U;
+    __syncthreads();
+    if (last == 0U) return;
+    __threadfence();
+    if (threadIdx.x == 0U) *fold = 0U;
+    pick_body<G, 128U>(y, m.ids, state, rows, capacity, g, reply);
+}
+
+// Q8_0 pass-2 + pick fold (same structure, Q8_0 mapped_rows_body for the incumbent).
+template <class G>
+__global__ void __launch_bounds__(128) pass2_pick_q8_kernel(dense_linear::View w, const float* x, float* y,
+                                                             dense_linear::MappedRows m, const State* state, unsigned rows,
+                                                             unsigned capacity, G g, HipGreedyRowsReply* reply,
+                                                             unsigned* fold) {
+    dense_linear::mapped_rows_body<weight_decode::Format::q8_0>(w, x, y, m);
     __shared__ unsigned last;
     __threadfence();
     __syncthreads();
@@ -331,6 +358,8 @@ inline void launch_packed_pass2(HeadSpec head, const float* x, unsigned stride, 
 // The five launches. x: FP32 [width], 16-byte aligned (the incumbent's requirement too). scratch: scratch_layout bytes,
 // device. device_reply: device-visible HipGreedyRowsReply (e.g. the mapped pinned reply of ResidentGreedy).
 // unimodal: the post-transform is these proven hinges instead of head.softcap (pass 1 / compact / pick of that trait).
+// softcap == 0 (identity): monotone screen with no post-transform (argmax of raw FP32 logits).
+// Q8_0 binding: head.q8_data non-null selects mapped_rows<q8_0> for pass-2; head.weights may be null.
 inline hipError_t enqueue_screened_greedy(const PlaneView& plane, const screened_head::Bound& bound,
                                           const HeadSpec& head, const float* x, std::uint8_t* scratch,
                                           unsigned capacity, HipGreedyRowsReply* device_reply, hipStream_t stream,
@@ -342,8 +371,9 @@ inline hipError_t enqueue_screened_greedy(const PlaneView& plane, const screened
     auto* ids = reinterpret_cast<std::uint32_t*>(scratch + layout.ids);
     auto* upper = reinterpret_cast<float*>(scratch + layout.upper);
     auto* y = reinterpret_cast<float*>(scratch + layout.y);
-    // The pick fold's block counter: the padding word after the one-row State (ids start 256 bytes in).
     static_assert(scratch_layout(1U, 1U).ids >= sizeof(State) + sizeof(unsigned));
+    const bool identity = !(head.softcap > 0.0F) && !unimodal;
+    const bool q8 = head.q8_data != nullptr && head.candidates.format == candidates::Format::none;
     const bool fold_pick = head.candidates.format == candidates::Format::none && pick_fold_enabled();
     auto* fold = fold_pick ? reinterpret_cast<unsigned*>(scratch + sizeof(State)) : nullptr;
     prep_kernel<<<1, 256, 0, stream>>>(x, head.width, bound, plane.max_amplitude, state, fold);
@@ -353,30 +383,52 @@ inline hipError_t enqueue_screened_greedy(const PlaneView& plane, const screened
             pass1_unimodal_kernel<Bits><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(plane, x, bound, state, upper,
                                                                                         *unimodal);
             compact_g_kernel<<<grids.compact, kCompactThreads, 0, stream>>>(upper, head.rows, capacity, state, ids);
+        } else if (identity) {
+            pass1_kernel<Bits><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(plane, x, bound, state, upper);
+            compact_g_kernel<<<grids.compact, kCompactThreads, 0, stream>>>(upper, head.rows, capacity, state, ids);
         } else {
             pass1_kernel<Bits><<<grids.pass1, kPass1Waves * 32U, lds, stream>>>(plane, x, bound, state, upper);
             compact_kernel<<<grids.compact, kCompactThreads, 0, stream>>>(upper, head.rows, head.softcap, capacity, state, ids);
         }
     });
-    const dense_linear::View view{reinterpret_cast<const std::uint8_t*>(head.weights), head.width, head.rows,
-                                  std::size_t{head.width} * sizeof(std::uint16_t)};
+    // Build the view for the incumbent's pass-2 body.
+    const dense_linear::View view = q8
+        ? dense_linear::View{head.q8_data, head.width, head.rows, head.q8_row_bytes}
+        : dense_linear::View{reinterpret_cast<const std::uint8_t*>(head.weights), head.width, head.rows,
+                             std::size_t{head.width} * sizeof(std::uint16_t)};
     if (fold_pick) {
         const dense_linear::MappedRows mapped{ids, &state->count, capacity};
-        if (unimodal)
+        if (unimodal) {
             pass2_pick_kernel<UnimodalHinges><<<grids.pass2, 128, 0, stream>>>(view, x, y, mapped, state, head.rows,
                                                                                capacity, *unimodal, device_reply, fold);
-        else
+        } else if (q8 && identity) {
+            pass2_pick_q8_kernel<IdentityTransform><<<grids.pass2, 128, 0, stream>>>(view, x, y, mapped, state, head.rows,
+                                                                                      capacity, IdentityTransform{}, device_reply, fold);
+        } else if (q8) {
+            pass2_pick_q8_kernel<SoftcapG><<<grids.pass2, 128, 0, stream>>>(view, x, y, mapped, state, head.rows, capacity,
+                                                                             SoftcapG{head.softcap}, device_reply, fold);
+        } else if (identity) {
+            pass2_pick_kernel<IdentityTransform><<<grids.pass2, 128, 0, stream>>>(view, x, y, mapped, state, head.rows,
+                                                                                   capacity, IdentityTransform{}, device_reply, fold);
+        } else {
             pass2_pick_kernel<SoftcapG><<<grids.pass2, 128, 0, stream>>>(view, x, y, mapped, state, head.rows, capacity,
                                                                          SoftcapG{head.softcap}, device_reply, fold);
+        }
         return hipGetLastError();
     }
-    if (head.candidates.format != candidates::Format::none)
+    if (head.candidates.format != candidates::Format::none) {
         launch_packed_pass2(head, x, 0U, y, state, ids, capacity, 0U, 0U, dim3(grids.pass2), stream);
-    else
+    } else if (q8) {
+        dense_linear::mapped_rows_kernel<weight_decode::Format::q8_0><<<grids.pass2, 128, 0, stream>>>(
+            view, x, y, dense_linear::MappedRows{ids, &state->count, capacity});
+    } else {
         dense_linear::mapped_rows_kernel<weight_decode::Format::bf16><<<grids.pass2, 128, 0, stream>>>(
             view, x, y, dense_linear::MappedRows{ids, &state->count, capacity});
+    }
     if (unimodal)
         pick_unimodal_kernel<<<1, 256, 0, stream>>>(y, ids, state, head.rows, capacity, *unimodal, device_reply);
+    else if (identity)
+        pick_identity_kernel<<<1, 256, 0, stream>>>(y, ids, state, head.rows, capacity, device_reply);
     else
         pick_kernel<<<1, 256, 0, stream>>>(y, ids, state, head.rows, capacity, head.softcap, device_reply);
     return hipGetLastError();
@@ -524,10 +576,6 @@ struct SoftcapTransform {
     __device__ float operator()(float v) const { return head_transform(v, cap); }
 };
 
-struct IdentityTransform {
-    __device__ float operator()(float v) const { return v; }
-};
-
 [[maybe_unused]] static __global__ void __launch_bounds__(256) prep_lanes_kernel(
     const float* x, unsigned width, screened_head::Bound bound, float max_amplitude, State* state, unsigned x_stride) {
     const std::size_t lane = blockIdx.x;
@@ -547,6 +595,14 @@ __global__ void __launch_bounds__(kCompactThreads) compact_lanes_kernel(
     const std::uint32_t* ids, unsigned capacity, screened_head_plan::LanesLayout layout) {
     const std::size_t lane = blockIdx.y;
     dense_linear::mapped_rows_body<weight_decode::Format::bf16>(
+        view, x + lane * x_stride, y + lane * layout.y_stride, {ids + lane * layout.ids_stride, &state[lane].count, capacity});
+}
+
+[[maybe_unused]] static __global__ void __launch_bounds__(128) rescore_lanes_q8_kernel(
+    dense_linear::View view, const float* x, unsigned x_stride, float* y, const State* state,
+    const std::uint32_t* ids, unsigned capacity, screened_head_plan::LanesLayout layout) {
+    const std::size_t lane = blockIdx.y;
+    dense_linear::mapped_rows_body<weight_decode::Format::q8_0>(
         view, x + lane * x_stride, y + lane * layout.y_stride, {ids + lane * layout.ids_stride, &state[lane].count, capacity});
 }
 
@@ -622,14 +678,18 @@ inline hipError_t enqueue_screened_greedy_lanes(const screened_head_plan::Launch
             }
         });
     }
-    const dense_linear::View view{reinterpret_cast<const std::uint8_t*>(a.head.weights), a.head.width, a.head.rows,
-                                  std::size_t{a.head.width} * sizeof(std::uint16_t)};
+    const bool identity = !(a.head.softcap > 0.0F) && !unimodal;
+    const bool q8 = a.head.q8_data != nullptr && a.head.candidates.format == candidates::Format::none;
+    const dense_linear::View view = q8
+        ? dense_linear::View{a.head.q8_data, a.head.width, a.head.rows, a.head.q8_row_bytes}
+        : dense_linear::View{reinterpret_cast<const std::uint8_t*>(a.head.weights), a.head.width, a.head.rows,
+                             std::size_t{a.head.width} * sizeof(std::uint16_t)};
     if (batched) {
         if (const auto status = hipGetLastError(); status != hipSuccess) return status;
         const auto compact = screened_head_plan::compact_grid(a).grid<dim3>();
         const auto pass2 = screened_head_plan::pass2_grid(a).grid<dim3>();
         const SoftcapTransform softcap{a.head.softcap};
-        if (unimodal)
+        if (unimodal || identity)
             compact_lanes_kernel<<<compact, kCompactThreads, 0, stream>>>(
                 upper, a.head.rows, a.capacity, state, ids, layout, IdentityTransform{});
         else
@@ -639,12 +699,17 @@ inline hipError_t enqueue_screened_greedy_lanes(const screened_head_plan::Launch
         if (a.head.candidates.format != candidates::Format::none)
             launch_packed_pass2(a.head, a.x, a.x_stride, y, state, ids, a.capacity,
                 layout.y_stride, layout.ids_stride, pass2, stream);
+        else if (q8)
+            rescore_lanes_q8_kernel<<<pass2, 128, 0, stream>>>(view, a.x, a.x_stride, y, state, ids, a.capacity, layout);
         else
             rescore_lanes_kernel<<<pass2, 128, 0, stream>>>(view, a.x, a.x_stride, y, state, ids, a.capacity, layout);
         if (const auto status = hipGetLastError(); status != hipSuccess) return status;
         if (unimodal)
             pick_lanes_kernel<<<a.lanes, 256, 0, stream>>>(
                 y, ids, state, a.head.rows, a.capacity, layout, *unimodal, device_replies);
+        else if (identity)
+            pick_lanes_kernel<<<a.lanes, 256, 0, stream>>>(
+                y, ids, state, a.head.rows, a.capacity, layout, IdentityTransform{}, device_replies);
         else
             pick_lanes_kernel<<<a.lanes, 256, 0, stream>>>(
                 y, ids, state, a.head.rows, a.capacity, layout, softcap, device_replies);
@@ -657,17 +722,26 @@ inline hipError_t enqueue_screened_greedy_lanes(const screened_head_plan::Launch
         if (unimodal)
             compact_g_kernel<<<a.grids.compact, kCompactThreads, 0, stream>>>(lane_upper, a.head.rows, a.capacity,
                                                                              state + l, lane_ids);
+        else if (identity)
+            compact_g_kernel<<<a.grids.compact, kCompactThreads, 0, stream>>>(lane_upper, a.head.rows, a.capacity,
+                                                                             state + l, lane_ids);
         else
             compact_kernel<<<a.grids.compact, kCompactThreads, 0, stream>>>(lane_upper, a.head.rows, a.head.softcap,
                                                                            a.capacity, state + l, lane_ids);
         if (a.head.candidates.format != candidates::Format::none)
             launch_packed_pass2(a.head, lane_x(l), 0U, lane_y, state + l, lane_ids, a.capacity,
                 0U, 0U, dim3(a.grids.pass2), stream);
+        else if (q8)
+            dense_linear::mapped_rows_kernel<weight_decode::Format::q8_0><<<a.grids.pass2, 128, 0, stream>>>(
+                view, lane_x(l), lane_y, dense_linear::MappedRows{lane_ids, &state[l].count, a.capacity});
         else
             dense_linear::mapped_rows_kernel<weight_decode::Format::bf16><<<a.grids.pass2, 128, 0, stream>>>(
                 view, lane_x(l), lane_y, dense_linear::MappedRows{lane_ids, &state[l].count, a.capacity});
         if (unimodal)
             pick_unimodal_kernel<<<1, 256, 0, stream>>>(lane_y, lane_ids, state + l, a.head.rows, a.capacity, *unimodal,
+                                                        device_replies + l);
+        else if (identity)
+            pick_identity_kernel<<<1, 256, 0, stream>>>(lane_y, lane_ids, state + l, a.head.rows, a.capacity,
                                                         device_replies + l);
         else
             pick_kernel<<<1, 256, 0, stream>>>(lane_y, lane_ids, state + l, a.head.rows, a.capacity, a.head.softcap,
@@ -992,6 +1066,30 @@ public:
         unimodal_ = UnimodalHinges{hinges.t0, hinges.t1, hinges.t2, hinges.t3, hinges.g0,
                                    hinges.g1, hinges.g2, hinges.g3, proof.peak};
         build(device_weights, rows, width, 0.0F, stream, bits, max_lanes);
+    }
+
+    // Q8_0 binding: device_q8_data points to Q8_0 rows on the device, q8_row_bytes is the stride.
+    // softcap == 0 selects identity transform (no post-transform monotone proof needed).
+    ResidentScreen(const std::uint8_t* device_q8_data, std::size_t q8_row_bytes, unsigned rows, unsigned width,
+                   float softcap, hipStream_t stream, unsigned bits = screened_head_plan::kQ8PlaneBits,
+                   unsigned max_lanes = 1U) {
+        if (!screened_head_plan::head_shape_supported(device_q8_data, rows, width, bits)) return;
+        if (softcap != 0.0F && !(softcap > 0.0F && std::isfinite(softcap))) return;
+        if (max_lanes == 0U || max_lanes > screened_head_plan::kMaxLanes) return;
+        const std::size_t total = std::size_t{rows} * q8_row_bytes;
+        std::vector<std::uint8_t> host(total);
+        check(hipMemcpyAsync(host.data(), device_q8_data, total, hipMemcpyDeviceToHost, stream));
+        check(hipStreamSynchronize(stream));
+        const auto plan = screened_head_plan::plan_resident_q8(host.data(), q8_row_bytes, rows, width, bits);
+        host = {};
+        if (!plan.usable) return;
+        HeadSpec head{};
+        head.rows = rows;
+        head.width = width;
+        head.softcap = softcap;
+        head.q8_data = device_q8_data;
+        head.q8_row_bytes = q8_row_bytes;
+        build(plan, head, max_lanes);
     }
 
     ResidentScreen(candidates::View candidates, unsigned rows, unsigned width, float softcap,

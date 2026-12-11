@@ -48,10 +48,13 @@ struct PlaneView {
 };
 
 struct HeadSpec {
-    const std::uint16_t* weights;  // incumbent BF16 rows [>= rows][width], 16-byte aligned
+    const std::uint16_t* weights;  // incumbent BF16 rows [>= rows][width], 16-byte aligned (null for Q8_0)
     unsigned rows, width;
-    float softcap;
+    float softcap;                 // 0 = identity transform (no softcap, argmax of raw FP32 logits)
     screened_head_candidates::View candidates{};
+    // Q8_0 incumbent binding: when non-null, pass-2 uses mapped_rows<q8_0> with this data.
+    const std::uint8_t* q8_data = nullptr;
+    std::size_t q8_row_bytes = 0;
 };
 
 struct Grids {
@@ -127,7 +130,8 @@ inline LaunchFault launch_args_fault(const PlaneView& plane, const screened_head
                                      const float* x, const std::uint8_t* scratch, unsigned capacity,
                                      const Grids& grids) noexcept {
     const bool packed = head.candidates.format != screened_head_candidates::Format::none;
-    const void* weights = head.weights;
+    const void* weights = head.q8_data ? static_cast<const void*>(head.q8_data)
+                                       : static_cast<const void*>(head.weights);
     if (packed) {
         if (!screened_head_candidates::valid(head.candidates, head.width)) return LaunchFault::candidates;
         weights = head.candidates.data;
@@ -172,6 +176,44 @@ inline ResidentPlan plan_resident(std::span<const std::uint16_t> host_weights, u
     // Rows are independent: built on up to 16 host threads (same bytes as one thread).
     const unsigned threads = std::min(16U, std::max(1U, std::thread::hardware_concurrency()));
     plan.plane = screened_head::build_plane(host_weights, width, rows, bits, threads);
+    if (!plan.plane.usable) return plan;
+    plan.layout = scratch_layout(rows, kCapacity);
+    plan.bound = screened_head::make_bound(width);
+    plan.usable = true;
+    return plan;
+}
+
+// Q8_0 incumbent: plane built from Q8_0 host weights (each row: (width/32) blocks of {FP16 scale, 32 int8 codes}).
+// Default 4-bit plane (8-bit is the same bandwidth as Q8_0 itself, so pass-1 would save nothing).
+inline constexpr unsigned kQ8PlaneBits = 4U;
+
+inline ResidentPlan plan_resident_q8(const std::uint8_t* host_q8, std::size_t q8_row_bytes,
+                                     unsigned rows, unsigned width, unsigned bits) {
+    ResidentPlan plan;
+    const unsigned threads = std::min(16U, std::max(1U, std::thread::hardware_concurrency()));
+    plan.plane = screened_head::build_plane_rows(width, rows, bits, threads,
+        [host_q8, q8_row_bytes, width](unsigned row, std::span<float> output) {
+            const auto* base = host_q8 + std::size_t{row} * q8_row_bytes;
+            for (unsigned g = 0; g < width / 32U; ++g) {
+                std::uint16_t scale_bits;
+                std::memcpy(&scale_bits, base + g * 34U, 2U);
+                const unsigned se = (scale_bits >> 10U) & 0x1fU;
+                const unsigned sm = scale_bits & 0x3ffU;
+                const unsigned ss = (scale_bits >> 15U) & 1U;
+                float scale = 0.0F;
+                if (se == 0U) {
+                    if (sm != 0U) scale = std::ldexp(static_cast<float>(sm), -24);
+                } else if (se < 31U) {
+                    scale = std::ldexp(static_cast<float>(sm | 0x400U), static_cast<int>(se) - 25);
+                } else {
+                    scale = sm == 0U ? std::numeric_limits<float>::infinity() : std::numeric_limits<float>::quiet_NaN();
+                }
+                if (ss) scale = -scale;
+                const auto* codes = reinterpret_cast<const std::int8_t*>(base + g * 34U + 2U);
+                for (unsigned k = 0; k < 32U; ++k)
+                    output[g * 32U + k] = scale * static_cast<float>(codes[k]);
+            }
+        });
     if (!plan.plane.usable) return plan;
     plan.layout = scratch_layout(rows, kCapacity);
     plan.bound = screened_head::make_bound(width);

@@ -248,24 +248,35 @@ HipRowsOut HipEngine::Impl::run_tp(const std::uint32_t* tokens, unsigned n, Logi
     if (want != LogitRows::none) {
         const unsigned first = want == LogitRows::last ? n - 1U : 0U, m = want == LogitRows::last ? 1U : n;
         rmsnorm(x + std::size_t(first) * H, onorm, H, cfg.rms_eps, xn, m, stream);
-        if (!tp.head_split) {  // the one-rank head on every rank
-            linear(head, xn, logits, m, stream, wide, iu4);
-            STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(logits, V, d_arg, pick.dev));
-            out.logits = logits;
-        } else {
-            tp_cols(head, xn, tp.hd0, tp.hdn, slot, tp.hdn, m);
-            if (tp.full_logits) {  // gate fixtures: the whole rows, then the one-rank argmax
-                tp_join(tp.head, m, logits);
+        bool screened = false;
+        if (!tp.head_split && m == 1U && screen && want == LogitRows::last) {
+            const auto status = screen->enqueue(xn, screen_reply.dev, stream);
+            if (status == hipSuccess) {
+                HK(hipMemcpyAsync(pick.dev, &screen_reply.dev->status, sizeof(unsigned), hipMemcpyDeviceToDevice, stream));
+                out.top = reinterpret_cast<const std::uint32_t*>(&screen_reply.dev->token);
+                screened = true;
+            }
+        }
+        if (!screened) {
+            if (!tp.head_split) {
+                linear(head, xn, logits, m, stream, wide, iu4);
                 STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(logits, V, d_arg, pick.dev));
                 out.logits = logits;
             } else {
-                float* mine = tp.picks + std::size_t(tp.rank) * tp.pick_floats;
-                STRIX_HIP_LAUNCH(Rdna3Layout, tp_pick_kernel<<<m, 1024, 0, stream>>>(slot, tp.hdn, tp.hdn, int(tp.hd0), mine));
-                tp_gather(tp.picks, tp.pick_floats, std::size_t(m) * 8U);
-                STRIX_HIP_LAUNCH(Rdna3Layout, tp_pick_join_kernel<<<1, 32, 0, stream>>>(tp.picks, tp.ranks, tp.pick_floats, m, d_arg));
+                tp_cols(head, xn, tp.hd0, tp.hdn, slot, tp.hdn, m);
+                if (tp.full_logits) {
+                    tp_join(tp.head, m, logits);
+                    STRIX_HIP_LAUNCH(Rdna3Layout, argmax::mapped_status_kernel<<<m, 1024, 0, stream>>>(logits, V, d_arg, pick.dev));
+                    out.logits = logits;
+                } else {
+                    float* mine = tp.picks + std::size_t(tp.rank) * tp.pick_floats;
+                    STRIX_HIP_LAUNCH(Rdna3Layout, tp_pick_kernel<<<m, 1024, 0, stream>>>(slot, tp.hdn, tp.hdn, int(tp.hd0), mine));
+                    tp_gather(tp.picks, tp.pick_floats, std::size_t(m) * 8U);
+                    STRIX_HIP_LAUNCH(Rdna3Layout, tp_pick_join_kernel<<<1, 32, 0, stream>>>(tp.picks, tp.ranks, tp.pick_floats, m, d_arg));
+                }
             }
+            out.top = reinterpret_cast<const std::uint32_t*>(d_arg);
         }
-        out.top = reinterpret_cast<const std::uint32_t*>(d_arg);
     }
     HK(hipGetLastError());
     if (defer) pending = n;

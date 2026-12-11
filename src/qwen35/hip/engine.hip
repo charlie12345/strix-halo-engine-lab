@@ -713,6 +713,19 @@ void HipEngine::Impl::load(const std::string& path) {
     }
     alloc0(&d_arg, opt.packed_rows * 4U);
     pick.init();
+    // Screened LM head: Q8_0 identity-transform binding for greedy decode (STRIX_QWEN_SCREENED_LM_HEAD=0 disables).
+    if (own_end == cfg.layers && head.fmt == 8U && !tp.slots &&
+        env_flag_default_on("STRIX_QWEN_SCREENED_LM_HEAD") && core::screened_head_plan::enabled()) {
+        screen.emplace(head.data, head.row_bytes, V, H, 0.0F, stream, core::screened_head_plan::kQ8PlaneBits);
+        if (screen->usable()) {
+            screen_reply.init();
+            if (!opt.quiet)
+                std::printf("screened-head: Q8_0 %u-bit plane, %u rows x %u, %.1f KiB plane+norms\n",
+                            screen->plane_bits(), V, H, double(screen->device_bytes()) / 1024.0);
+        } else {
+            screen.reset();
+        }
+    }
 }
 
 std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const core::LoopAdapterPack& pack, const core::ThinkingRows& think) {

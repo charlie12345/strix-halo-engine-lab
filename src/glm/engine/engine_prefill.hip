@@ -482,7 +482,9 @@ bool Engine::Impl::prefill_mtp_advance(std::uint32_t n, Exchange::MergeCtl& ctl,
             if (pairs != 0) {
                 // The drafter embeds the NEXT prompt row: its provided rows are the run's, one row later.
                 const strix::session::EmbedSplice next_rows = mtp_pair_splice(units.embeds, c0, pairs);
-                mtp_cache(slot, mtp_hidden, tokens.subspan(c0 + 1, pairs), pos0 + c0, true, &next_rows);
+                // Prompt rows run only the layer-45 cache producers unless STRIX_GLM_PF_MTP_TRIM=0 (glm_mtp_trim.hpp);
+                // the flag readback and synchronization per piece are those of the full pass.
+                mtp_prompt_cache(slot, mtp_hidden, tokens.subspan(c0 + 1, pairs), pos0 + c0, &next_rows);
                 unsigned f = 0;
                 hip_ok(hipGetLastError(), "MTP prefill kernels");
                 hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "MTP prefill flag");
@@ -618,7 +620,8 @@ std::vector<Engine::MtpPrefillOut> Engine::Impl::prefill_mtp_group(std::span<con
             const auto& m = members[r.member];
             const auto pairs = static_cast<unsigned>(std::min<std::size_t>(r.count, m.tokens.size() - r.first - 1U));
             if (pairs != 0) {
-                mtp_cache(m.slot, hidden + std::size_t{o} * kHidden, m.tokens.subspan(r.first + 1U, pairs), r.first, true);
+                mtp_prompt_cache(m.slot, hidden + std::size_t{o} * kHidden, m.tokens.subspan(r.first + 1U, pairs), r.first,
+                                 nullptr);
                 unsigned f = 0;
                 hip_ok(hipGetLastError(), "MTP group kernels");
                 hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "MTP group flag");

@@ -3181,6 +3181,18 @@
   },
   {
     "engine": "glm",
+    "name": "Prompt MTP trim (layer-45 cache producers only)",
+    "flag_or_env": "STRIX_GLM_PF_MTP_TRIM",
+    "default": "1 (engine default)",
+    "exact": "Same kernels on the same inputs for every cache producer; pair 32.5K prompt + 128 decode: logits, state (layer 45 included) and 128-token hashes equal to STRIX_GLM_PF_MTP_TRIM=0.",
+    "gain": "Pair 32.5K prompt + 128 decode, exact: prefill 37.27 -> 36.10 s (+3.2 %, 872 -> 900 tok/s)",
+    "preconditions": "MTP on, chunked exact prefill (gemv), replicated DSA state (the KV shard keeps the full pass); the same value on both ranks.",
+    "off_switch": "STRIX_GLM_PF_MTP_TRIM=0, or --baseline",
+    "doc_anchor": "docs/optimizations.md#glm-pf-mtp-trim",
+    "record_exclusion": "Local pair A/B at 32.5K; no best-on-record row covers this workload yet."
+  },
+  {
+    "engine": "glm",
     "name": "FAST WMMA prefill bundle (glm-pf-wmma-x)",
     "flag_or_env": "STRIX_GLM_PF_WMMA",
     "default": "on under --profile fast / turbo for pair prompts of 1,024..8,192 tokens in the measured execution (band receipt); TURBO also at 31,258 tokens; off otherwise",

@@ -24,6 +24,7 @@
 #include "glm/prefill/glm_pf_wmma.hpp"
 #include "glm/prefill/glm_prefill.hpp"
 #include "glm/engine/glm_kvshard.hpp"
+#include "glm/engine/glm_mtp_trim.hpp"
 #include "glm/xfer/glm_xfer_exchange.hpp"
 
 #include <strix_trellis.h>
@@ -345,49 +346,22 @@ public:
     }
 
     void dsa(const DsaLayerWeights& w, DsaState& st, const CallCtx& c, const float* x, float* y) override {
-        const unsigned R = rows(c), H = w.heads;
-        if (H != Hm_) throw std::invalid_argument("glm pf path: MLA heads");
-        if (st.cap != cap_) throw std::invalid_argument("glm pf path: DSA capacity differs from the path's");
+        const unsigned R = dsa_rows(w, st, c), H = w.heads;
         const std::uint32_t slot = c.rows[0].slot;
         const auto t0 = static_cast<unsigned>(c.rows[0].pos);
-        if (static_cast<std::uint64_t>(t0) + R > st.cap) throw std::out_of_range("glm pf path: DSA positions beyond the slot capacity");
         linear(c, w.q_a, x, qa_, R, kHidden, kQLora);
         D::rmsnorm(qa_, w.q_a_norm, D::WType::BF16, kQLora, kEps, qr_, R, c.stream);
         linear(c, w.q_b, qr_, q_, R, kQLora, H * kMlaDim);
-        {
-            const int config = R > 8 ? tile::select(R, kv_tile_mode_) : tile::kOff;
-            const tile::WmmaTileScope scope(config);
-            linear(c, w.kv_a, x, kva_, R, kHidden, kKvLora);
-            if (config >= 0 && kv_tile_receipts_.insert(R).second)
-                std::printf("glm pfkvtile rows=%u requested=%d used=%d\n", R, config, scope.applied());
-        }
-        const bool fused_latent = !st.shard && w.kv_a_norm && aux::enabled("STRIX_GLM_PF_AUX_NORM");
-        if (!fused_latent) D::rmsnorm(kva_, w.kv_a_norm, D::WType::BF16, kKvLora, kEps, lat_, R, c.stream);
-        static const bool skip_identity_query = aux::enabled("STRIX_GLM_PF_SHORT_INDEX_QUERY");
-        constexpr strix::sparse_select::Geometry selection{kKpool, kIdxPools, false};
-        const bool query = !skip_identity_query || st.shard || idxproj_wmma_ ||
-            !strix::sparse_select::selection_is_identity(selection, std::uint64_t{t0} + R - 1U);
+        const bool fused_latent = dsa_latent(w, st, c, x, R);
+        const bool query = index_query(st, t0, R);
         if (query) linear(c, w.wq_b, qr_, qI_, R, kQLora, kIdxHeads * kIdxDim);
-        const D::IndexerDev iw{w.wk, w.gate, w.weights_proj, w.k_norm_w, w.k_norm_b, w.ape};
-        const D::DsaSlot sl{st.latent + static_cast<std::size_t>(slot) * st.cap * kKvLora, st.ikey + static_cast<std::size_t>(slot) * st.cap * kIdxDim,
-                            st.igate + static_cast<std::size_t>(slot) * st.cap * kIdxDim,
-                            st.pooled + static_cast<std::size_t>(slot) * (st.cap / kKpool) * kIdxDim, static_cast<unsigned>(st.cap)};
-        {  // wk, gate and weights_proj of x in one dense v3 launch (wh_ is read only by the indexer below); same bits
-            const DenseProj px[3] = {{w.wk, 0, kIdxDim, key_}, {w.gate, 0, kIdxDim, gate_}, {w.weights_proj, 0, kIdxHeads, wh_}};
-            // Keep both cache producers, including their arithmetic under the indexer WMMA lever.
-            const unsigned jobs = query ? 3U : 2U;
-            if (idxproj_wmma_ && kda_wmma::supported(D::WType::F16, kHidden, px, 3, R)) {
-                kda_wmma::dense_group(x, kHidden, px, 3, R, c.stream, x16_ ? xt_ : nullptr, idxproj_wmma::calls);  // FAST glm-pf-idxproj-wmma-v1
-            } else {
-                dense_rows_group(x, D::WType::F16, kHidden, px, jobs, R, c.stream);
-            }
-        }
+        dsa_index_projections(w, c, x, R, query);
+        const D::DsaSlot sl = dsa_slot(st, slot);
         if (st.shard) {
             st.shard->prefill_rows(w, st, c,
                 {lat_, key_, gate_, qI_, q_, wh_, qt_, e_, ob_, o_, keys_, tok_, ntok_, path_bytes_, attention_window_}, margin_);
         } else {
-            dsa_append_rows(sl, t0, fused_latent ? kva_ : lat_, key_, gate_, iw, c.flag, R, c.stream, false, 0,
-                            fused_latent ? w.kv_a_norm : nullptr);
+            dsa_append(w, sl, c, t0, R, fused_latent);
             indexer_select_rows_bounded(sl, t0, qI_, wh_, keys_, tok_, ntok_, R, c.stream);
             // Window 0 = one window of R rows (attention_scratch_rows), the same launches as the unwindowed entry.
             // Rows t0 .. t0 + R - 1 select distinct causal keys, at most kMaxTokens: the flash core's Pf bound.
@@ -395,6 +369,21 @@ public:
             mla_attention_rows(sl, tok_, ntok_, q_, w.kv_b, H, qt_, e_, ob_, o_, R, c.stream, attention_window_, max_keys);
         }
         linear(c, w.o, o_, y, R, H * kMlaDim, kHidden);
+    }
+
+    // The cache producers of dsa() alone (glm_mtp_trim.hpp): the same kv_a / latent norm launches, the wk / gate jobs of
+    // the indexer projection group without weights_proj (wh_ feeds only the selection; each job is its own chain, so
+    // key_ / gate_ keep their bits), and the same append. The q path, indexer weights, selection, attention and o-proj
+    // are skipped; no output row is written.
+    bool supports_dsa_cache(const DsaState& st) const override { return st.shard == nullptr; }
+    void dsa_cache(const DsaLayerWeights& w, DsaState& st, const CallCtx& c, const float* x) override {
+        if (st.shard) throw std::logic_error("glm pf path: the cache-only DSA form keeps the unsharded layout");
+        const unsigned R = dsa_rows(w, st, c);
+        const std::uint32_t slot = c.rows[0].slot;
+        const auto t0 = static_cast<unsigned>(c.rows[0].pos);
+        const bool fused_latent = dsa_latent(w, st, c, x, R);
+        dsa_index_projections(w, c, x, R, mtp_trim::kCacheIndexQuery);
+        dsa_append(w, dsa_slot(st, slot), c, t0, R, fused_latent);
     }
 
     void moe(const MoeLayerWeights& w, const CallCtx& c, const float* x, const std::uint32_t* ids, const float* wts, float* y) override {
@@ -556,6 +545,58 @@ private:
         if (R == 0 || R > Rmax_) throw std::invalid_argument("glm pf path: rows per chunk");
         if (c.spec) throw std::logic_error("glm pf path: prefill chunks are plain rows");
         return R;
+    }
+    // Shared stages of dsa() and dsa_cache(): one definition of every launch that writes the slot's DSA state.
+    unsigned dsa_rows(const DsaLayerWeights& w, const DsaState& st, const CallCtx& c) const {
+        const unsigned R = rows(c);
+        if (w.heads != Hm_) throw std::invalid_argument("glm pf path: MLA heads");
+        if (st.cap != cap_) throw std::invalid_argument("glm pf path: DSA capacity differs from the path's");
+        if (static_cast<std::uint64_t>(c.rows[0].pos) + R > st.cap) throw std::out_of_range("glm pf path: DSA positions beyond the slot capacity");
+        return R;
+    }
+    // kv_a under the KV tile scope, then the latent norm unless the append fuses it; true: fused (kva_ is the input).
+    bool dsa_latent(const DsaLayerWeights& w, const DsaState& st, const CallCtx& c, const float* x, unsigned R) {
+        {
+            const int config = R > 8 ? tile::select(R, kv_tile_mode_) : tile::kOff;
+            const tile::WmmaTileScope scope(config);
+            linear(c, w.kv_a, x, kva_, R, kHidden, kKvLora);
+            if (config >= 0 && kv_tile_receipts_.insert(R).second)
+                std::printf("glm pfkvtile rows=%u requested=%d used=%d\n", R, config, scope.applied());
+        }
+        const bool fused_latent = !st.shard && w.kv_a_norm && aux::enabled("STRIX_GLM_PF_AUX_NORM");
+        if (!fused_latent) D::rmsnorm(kva_, w.kv_a_norm, D::WType::BF16, kKvLora, kEps, lat_, R, c.stream);
+        return fused_latent;
+    }
+    // Whether dsa() computes the indexer query (and so the third projection of the group below).
+    bool index_query(const DsaState& st, unsigned t0, unsigned R) const {
+        static const bool skip_identity_query = aux::enabled("STRIX_GLM_PF_SHORT_INDEX_QUERY");
+        constexpr strix::sparse_select::Geometry selection{kKpool, kIdxPools, false};
+        return !skip_identity_query || st.shard || idxproj_wmma_ ||
+            !strix::sparse_select::selection_is_identity(selection, std::uint64_t{t0} + R - 1U);
+    }
+    void dsa_index_projections(const DsaLayerWeights& w, const CallCtx& c, const float* x, unsigned R, bool query) {
+        // wk, gate and weights_proj of x in one dense v3 launch (wh_ is read only by the indexer); same bits
+        const DenseProj px[3] = {{w.wk, 0, kIdxDim, key_}, {w.gate, 0, kIdxDim, gate_}, {w.weights_proj, 0, kIdxHeads, wh_}};
+        // Keep both cache producers, including their arithmetic under the indexer WMMA lever: the route is chosen on
+        // the full group (the same choice with or without the query), then only `jobs` projections run. Each one is
+        // its own chain (one WMMA chain per row tile and column tile, k ascending; or the ascending FMA chain), so
+        // wk / gate give the same bits with or without weights_proj beside them.
+        const unsigned jobs = mtp_trim::index_projection_jobs(query);
+        if (idxproj_wmma_ && kda_wmma::supported(D::WType::F16, kHidden, px, 3, R)) {
+            kda_wmma::dense_group(x, kHidden, px, jobs, R, c.stream, x16_ ? xt_ : nullptr, idxproj_wmma::calls);  // FAST glm-pf-idxproj-wmma-v1
+        } else {
+            dense_rows_group(x, D::WType::F16, kHidden, px, jobs, R, c.stream);
+        }
+    }
+    static D::DsaSlot dsa_slot(const DsaState& st, std::uint32_t slot) {
+        return D::DsaSlot{st.latent + static_cast<std::size_t>(slot) * st.cap * kKvLora, st.ikey + static_cast<std::size_t>(slot) * st.cap * kIdxDim,
+                          st.igate + static_cast<std::size_t>(slot) * st.cap * kIdxDim,
+                          st.pooled + static_cast<std::size_t>(slot) * (st.cap / kKpool) * kIdxDim, static_cast<unsigned>(st.cap)};
+    }
+    void dsa_append(const DsaLayerWeights& w, const D::DsaSlot& sl, const CallCtx& c, unsigned t0, unsigned R, bool fused_latent) const {
+        const D::IndexerDev iw{w.wk, w.gate, w.weights_proj, w.k_norm_w, w.k_norm_b, w.ape};
+        dsa_append_rows(sl, t0, fused_latent ? kva_ : lat_, key_, gate_, iw, c.flag, R, c.stream, false, 0,
+                        fused_latent ? w.kv_a_norm : nullptr);
     }
     // Tier B by identity: pinned WMMA over the chunk, or strix_gemv R = 1 per row.
     void linear(const CallCtx& c, const Linear& l, const float* in, float* out, unsigned R, unsigned K, unsigned N) const {

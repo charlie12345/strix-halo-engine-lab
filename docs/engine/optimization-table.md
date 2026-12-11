@@ -43,6 +43,7 @@ environment variable, the shipped value, the value that restores the previous pa
 | glm-pair | spec-xfer | `STRIX_GLM_SPEC_XCH` | xfer | comm | Measurement: verify + MTP drafter on XferExchange, token vectors match --mtp 0, SP1a PASS |
 | glm-pair | hc-norm-fused | `STRIX_GLM_HC_NORM` | 1 | 0 | Measurement: R1b decode hc_fin + RMSNorm fused, tokens and R8 match reference; pair ABA x2 -2.3 % C1 MTP, -3.1 % R8 |
 | glm-pair | hc-site-launch | `STRIX_GLM_HC_SITE` | 1 | 0 | Measurement: one launch per one-row decode mHC site, same bits; pair ABBA C1 -1.45 %, R8 unchanged (G-02) |
+| glm-pair | pf-mtp-trim | `STRIX_GLM_PF_MTP_TRIM` | 1 | 0 | Measurement: prompt MTP rows run only the layer-45 cache producers (no q path, indexer weights, attention, o-proj, all-reduces or MoE), same bits; pair 32.5K + 128 decode exact, logits / state (layer 45 included) / 128-token hashes equal; prefill 37.265 -> 36.098 s (+3.23 %) (=0 restores the full teacher-forced pass) |
 | glm-pair | step-flag-deferred | `STRIX_GLM_STEP_FLAG` | 1 | 0 | Measurement: plain decode checks the layers' checkpoints with the head's (one host sync less per step), same bits (G-02) |
 | glm-pair | spec-kda-tree-2 | `STRIX_GLM_SPEC_KDA_TREE` | 2 | 1 | Measurement: two-barrier KDA verify tree, bitwise == 9-barrier tree, token vectors match --mtp 0, +2.8 % |
 | glm-pair | xfer-boundary-fused | `STRIX_GLM_BOUNDARY` | 1 | 0 | Measurement: Xfer reduce +1.41 -> fused boundary ~+1.10 ms/token over local, bitwise |

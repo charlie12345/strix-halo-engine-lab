@@ -5336,6 +5336,27 @@ their checks.
 - **Measured gain:** Pair, fresh process per arm, --mtp 0: C1 -0.2 % (39.07 / 39.12 -> 39.00 / 39.03 ms/token); R8 within noise
 - **Implementation / evidence:** [resolver](../src/glm/load/glm_rank_defaults.hpp), [engine](../src/glm/engine/engine.hip)
 
+<a id="glm-pf-mtp-trim"></a>
+
+### Prompt MTP trim (layer-45 cache producers only)
+
+**Engine:** `glm`. **Control:** `STRIX_GLM_PF_MTP_TRIM`. **Default:** 1 (engine default).
+
+Prompt rows of the MTP layer are teacher-forced only to fill its DSA cache; no caller reads their output (the terminal
+row is recomputed by the drafter seed). They run only the cache producers (`eh_proj`, `in_norm`, `kv_a`, latent norm,
+index key and gate, append) with the same kernels on the same inputs; the indexer `weights_proj`, query path, sparse
+attention, o-proj, both all-reduces, router and MoE are skipped. The per-piece flag readback and synchronization are
+unchanged.
+
+- **Preconditions:** MTP on, chunked exact prefill (gemv), replicated DSA state; the same value on both ranks.
+- **Automatic selection:** none; the KV-sharded DSA state, `--mtp 0` and the reference prefill keep the full pass
+  (route receipt `glm.pf_mtp_trim` reports the effective value and reason).
+- **Fallback notice:** None.
+- **Exactness evidence:** Same kernels on the same inputs for every cache producer; pair 32.5K prompt + 128 decode: logits, state (layer 45 included) and 128-token hashes equal to STRIX_GLM_PF_MTP_TRIM=0.
+- **Off switch:** STRIX_GLM_PF_MTP_TRIM=0, or --baseline
+- **Measured gain:** Pair 32.5K prompt + 128 decode, exact: prefill 37.27 -> 36.10 s (+3.2 %, 872 -> 900 tok/s)
+- **Implementation / evidence:** [resolver](../src/glm/load/glm_rank_defaults.hpp), [host contract](../src/glm/engine/glm_mtp_trim.hpp)
+
 <a id="glm-pf-wmma-x"></a>
 
 ### FAST WMMA prefill bundle (glm-pf-wmma-x)

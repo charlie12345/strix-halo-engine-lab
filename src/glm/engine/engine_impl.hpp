@@ -46,6 +46,7 @@
 #include "glm/engine/glm_fast_i4_defaults.hpp"
 #include "glm/engine/glm_fast_i4_pack.hpp"
 #include "glm/engine/glm_sp4_attn.hpp"
+#include "glm/engine/glm_mtp_trim.hpp"
 #include "glm/load/glm_hybrid_rot_lut.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/env_flags.hpp"
@@ -800,6 +801,9 @@ struct Engine::Impl {
 
     void mtp_cache_rows(const float* h, std::span<const std::uint32_t> tokens, bool pfc,
                         const strix::session::EmbedSplice* embeds = nullptr, bool per_row_flags = false);
+    void mtp_input_rows(const float* h, unsigned R, bool pfc, const strix::session::EmbedSplice* embeds, const CallCtx& c);
+    ::strix::glm::mtp_trim::Plan mtp_prompt_cache(std::uint32_t slot, const float* h, std::span<const std::uint32_t> tokens,
+                                                  std::uint64_t pos0, const strix::session::EmbedSplice* embeds);
 
     Engine::MtpOut mtp(std::uint32_t slot, const float* h, std::span<const std::uint32_t> tokens, std::uint64_t pos0,
                        Exchange::MergeCtl& ctl, bool bootstrap = false, unsigned inherited_flag = 0);

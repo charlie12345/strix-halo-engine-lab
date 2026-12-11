@@ -711,6 +711,7 @@
 {"STRIX_GLM_PF_MLA_QT16", "flag", "on", "unclassified", "docs/optimizations.json"},
 {"STRIX_GLM_PF_MLA_WMMA", "flag", "site", "unclassified", "docs/benchmarking.es.md"},
 {"STRIX_GLM_PF_MOE_GATHER", "text", "site", "unclassified", ""},
+{"STRIX_GLM_PF_MTP_TRIM", "flag", "on", "unclassified", "docs/engine/optimization-table.md"},
 {"STRIX_GLM_PF_PIECE_LOG", "flag", "off", "diagnostic", ""},
 {"STRIX_GLM_PF_PIPELINE", "text", "site", "unclassified", "docs/deployment.es.md"},
 {"STRIX_GLM_PF_ROUTER_WMMA", "flag", "off", "unclassified", "docs/toggles.es.md"},

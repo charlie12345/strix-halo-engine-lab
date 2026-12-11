@@ -729,6 +729,7 @@
 {"STRIX_GLM_PF_TIMER_BARRIER", "text", "site", "diagnostic", "docs/models/glm-5.3/README.es.md"},
 {"STRIX_GLM_PF_TOPK_OVERLAP", "flag", "off", "unclassified", "docs/toggles.es.md"},
 {"STRIX_GLM_PF_TTFT_ANCHOR", "text", "site", "unclassified", ""},
+{"STRIX_GLM_PF_WIRE_BF16", "choice", "site", "fast", "docs/engine/prefill/glm-wire-bf16.md"},
 {"STRIX_GLM_PF_WMMA", "text", "site", "fast", "docs/decisions/evidence-register.md"},
 {"STRIX_GLM_PF_WMMA_CP", "text", "site", "unclassified", "docs/optimizations.md"},
 {"STRIX_GLM_PF_WMMA_LIVE_FRAG", "flag", "on", "unclassified", "docs/optimizations.json"},

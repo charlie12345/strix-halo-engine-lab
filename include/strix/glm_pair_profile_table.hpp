@@ -41,9 +41,13 @@ inline constexpr std::array<strix::profile::Lever, 12> product_profile_table{{
     {"idx_scores", "STRIX_IDX_WMMA", "", {"", "", "", "f16"}, "exact", strix::profile::Kind::bit_changing,
      {true, false, true, false}, {true, false, true, true}, "", "0", "glm-idx-wmma: gate and ladder evidence on sparse prompts pending", false, {}, true, {}, {{{"exact", "glm-idx-wmma-exact-v1"}, {"0", "glm-idx-valu-v1"}, {"f16", "glm-idx-wmma-f16-v1"},
        {"bf16", "glm-idx-wmma-bf16-v1"}, {"1", "glm-idx-wmma-bf16-v1"}, {"bf16x2", "glm-idx-wmma-bf16x2-v1"}}}},
-    {"kda_state16", "STRIX_GLM_PF_KDA_STATE16", "", {"", "", "", "1"}, "0", strix::profile::Kind::bit_changing,
-     {true, false, true, false}, {false, false, false, false}, "", "0",
-     "pending: KDA recurrent state in 16-bit (not covered by STRIX_GLM_PF_WMMA)", false, {}, false, {}, {{{"0", "v1"}, {"1", "v1"}}}},
+    // Explicit-only BF16 AG/RS wire (FAST/TURBO; EXACT refuses it). Additive: at its builtin it is left out of the pair
+    // fingerprint and of ladder keys, so every recorded key and fingerprint is unchanged while it is off. The former
+    // kda_state16 row (never executed) is retired at its off value (profile::kRetiredExecutionEntries).
+    {"pf_wire_bf16", "STRIX_GLM_PF_WIRE_BF16", "", {}, "0", strix::profile::Kind::bit_changing,
+     {true, false, true, false}, {true, true, true, true}, "", "0",
+     "opt-in BF16 AG/RS (final hidden gathers FP32); FAST gate v2 with route replay and complete-workload ABAB pending",
+     false, {}, true, {}, {{{"0", "v1"}, {"1", "glm-pf-wire-bf16-v1"}}}, false, {}, true},
     // Decode only (rows <= 8, main layers; the MTP layer keeps the trellis image): the attention projections (KDA qkv / o, DSA
     // q_a / kv_a / wq_b / q_b / o) read this rank's slices of a Strix pack SP4 image through the shared small-M SP4 launch,
     // transcoded from the EXL3 K6 tensors by strix-lowbit-calib-pack (a pack file next to the model, pinned identity; absent

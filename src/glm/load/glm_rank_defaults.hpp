@@ -317,6 +317,7 @@ inline constexpr std::string_view kHcWmmaIdentity = "glm-pf-hc-proj-f16-v1";
 struct Effective {
     std::optional<strix::profile::Resolution> product;
     bool baseline = false;
+    bool wire_bf16_on = false;  // STRIX_GLM_PF_WIRE_BF16=1 (explicit FAST/TURBO opt-in, glm-pf-wire-bf16-v1)
     std::uint32_t world = 2;
     bool kv_shard = false, kv_shard_auto = false;
     Value identity, prefill_requested, mtp, mtp_spec, spec, decode_xch, max_rows;
@@ -759,6 +760,19 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     e.world = r.world;
     resolve_sampled_mtp(e, env);
     if (select_prefill_wmma(r, e, env, work)) e.product = resolve_product(r, env, e.baseline, work);
+    if (const char* raw = env("STRIX_GLM_PF_WIRE_BF16"); raw != nullptr && *raw != '\0') {
+        const std::string_view value(raw);
+        if (value != "0" && value != "1") throw std::invalid_argument("STRIX_GLM_PF_WIRE_BF16 must be 0 or 1");
+        if (value == "1") {
+            if (e.baseline || r.world != 2 || e.kv_shard || e.prefill != "gemv" || env_is(env, "STRIX_GLM_PF_SEQPAR", "0"))
+                throw std::invalid_argument(
+                    "STRIX_GLM_PF_WIRE_BF16=1 requires unsharded TP2 sequence-parallel gemv prefill and baseline off");
+            if (!e.product || (e.product->profile != strix::profile::Name::fast && e.product->profile != strix::profile::Name::turbo))
+                throw std::invalid_argument("STRIX_GLM_PF_WIRE_BF16=1 changes bits: requires --profile fast or turbo");
+            e.wire_bf16_on = true;
+            e.product->engine_overrides.push_back("STRIX_GLM_PF_WIRE_BF16=1 identity=glm-pf-wire-bf16-v1 qualification=pending");
+        }
+    }
     return e;
 }
 
@@ -876,6 +890,8 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
     if (e.kv_shard_auto) s += "effective kv-shard-policy=auto (pending calibrated load + unified prefill admission and rank vote)\n";
     if (e.kv_shard) s += std::string("effective kv-shard=") + kvshard::numerical_identity + " (draft; owned pools; bounded temporary prefill)\n";
     if (prefill_iu4(e, process_env())) s += "effective prefill-iu4=glm-pf-iu4-g64-gate-up-l44-v1 (explicit)\n";
+    line("prefill-wire", {e.wire_bf16_on ? "glm-pf-wire-bf16-v1 (layer AG/RS BF16, final hidden FP32; qualification pending)" : "fp32",
+                          e.wire_bf16_on ? "explicit" : "default"});
     if (e.prefill_hc_wmma) line("prefill-hc-proj", {std::string(kHcWmmaIdentity), "explicit"});
     if (e.prefill_hc_bank)
         line("prefill-hc-bank", {std::string(strix::hc::coeff_bank::kResidencyIdentity) + " (resident fp16 fn; same bits)", "explicit"});

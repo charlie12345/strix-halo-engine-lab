@@ -30,6 +30,7 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
     xch->complete(stream);
     hip_ok(hipStreamSynchronize(stream), "seqpar entry");
     if (!seqpar_xch) throw std::logic_error("glm seqpar: channel must be admitted by set_prefill before execution");
+    seqpar_xch->begin_wire();  // clears any count a failed earlier range left (serving keeps the engine)
     const bool fuse = opt.pf_pipeline == 2 && glm::pf::hc_expand_norm_enabled();
     const bool joint_moe = tiles == 2 && glm::pf::aux::enabled("STRIX_GLM_PF_JOINT_MOE") &&
                            !pf->moe_by_row();
@@ -62,7 +63,7 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
         normed[i] = false;
         // Restore all rows before KDA recurrence, MLA/KV writes, router or
         // any TP column projection. Absolute positions/cache layouts stay intact.
-        seqpar_xch->start_gather(sp_xn, tile, i, half_stream);
+        seqpar_xch->start_gather(sp_xn, tile, i, half_stream, seqpar_xch->layer_image());
     };
     auto post = [&](unsigned i) {
         const auto half_stream = seqpar_xch->compute(i);
@@ -214,6 +215,7 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
         if (l1 == n_layers) seqpar_xch->materialize_last(X, R);
         seqpar_xch->complete();
         hip_ok(hipStreamSynchronize(stream), "seqpar exit");
+        seqpar_xch->wire_verdict();  // BF16 wire: after the exit sync, no extra side-queue synchronization
     } catch (...) {
         try { seqpar_xch->complete(); } catch (...) {}
         throw;
@@ -322,7 +324,7 @@ std::uint32_t Engine::Impl::prefill_chunked(std::uint32_t slot, std::span<const 
                 const auto own = xfer::seqpar_owner(tile, opt.rank);
                 D::hc_final(X + own.elements(kHc * kHidden), hfin + own.elements(), own.count, stream);
                 D::GlmNorm::run(hfin + own.elements(), final_norm, D::WType::BF16, kHidden, kEps, g + own.elements(), own.count, stream);
-                seqpar_xch->start_gather(g, tile, i, stream);
+                seqpar_xch->start_gather(g, tile, i, stream, pair::NormImage::fp32);  // final hidden: FP32
             }
             for (unsigned i = 0; i < tiles; ++i) seqpar_xch->finish(i, stream);
             seqpar_xch->complete();
@@ -448,7 +450,8 @@ bool Engine::Impl::prefill_mtp_advance(std::uint32_t n, Exchange::MergeCtl& ctl,
                     D::hc_final(X + own.elements(kHc * kHidden), hfin + own.elements(), own.count, stream);
                     D::GlmNorm::run(hfin + own.elements(), final_norm, D::WType::BF16, kHidden, kEps,
                                    gathered + own.elements(), own.count, stream);
-                    seqpar_xch->start_gather(gathered, tile, i, stream);
+                    // Final hidden (MTP prompt cache, LM head, drafter seed): FP32 under every wire policy.
+                    seqpar_xch->start_gather(gathered, tile, i, stream, pair::NormImage::fp32);
                 }
                 for (unsigned i = 0; i < tiles; ++i) seqpar_xch->finish(i, stream);
                 seqpar_xch->complete();
@@ -557,7 +560,7 @@ void Engine::Impl::final_hidden_rows(unsigned R, bool seqpar_forward) {
             D::hc_final(X + own.elements(kHc * kHidden), hfin + own.elements(), own.count, stream);
             D::GlmNorm::run(hfin + own.elements(), final_norm, D::WType::BF16, kHidden, kEps,
                            gathered + own.elements(), own.count, stream);
-            seqpar_xch->start_gather(gathered, tile, i, stream);
+            seqpar_xch->start_gather(gathered, tile, i, stream, pair::NormImage::fp32);  // final hidden: FP32
         }
         for (unsigned i = 0; i < tiles; ++i) seqpar_xch->finish(i, stream);
         seqpar_xch->complete();

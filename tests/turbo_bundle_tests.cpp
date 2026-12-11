@@ -210,10 +210,21 @@ void families() {
                 find(pending, "msa_flash_layers")->value != "0-59",
             "allow-pending cannot bypass the missing MiniMax 0-59 adapter");
 
-    generic(strix::glm::rank_defaults::product_profile_engine, p::Name::turbo, none, r);
+    const auto& glm = strix::glm::rank_defaults::product_profile_engine;
+    for (auto tier : {p::Name::standard, p::Name::fast, p::Name::quality, p::Name::turbo}) {
+        generic(glm, tier, none, r);
+        require(find(r, "kda_state16") == nullptr, "the never-executed KDA state16 row is retired");
+        require(find(r, "pf_wire_bf16")->value == "0", "BF16 prefill wire defaults OFF in every tier");
+    }
+    const std::map<std::string, std::string> wire{{"STRIX_GLM_PF_WIRE_BF16", "1"}};
+    generic(glm, p::Name::fast, wire, r);
+    require(find(r, "pf_wire_bf16")->value == "1", "FAST admits the explicit unqualified BF16 wire");
+    require(p::explicit_admission(*find(r, "pf_wire_bf16")->lever, p::Name::standard, "1", false) ==
+                p::ExplicitAdmission::exact_refused, "EXACT refuses the bit-changing BF16 wire");
+    generic(glm, p::Name::turbo, none, r);
     require(find(r, "pf_wmma")->value == "0", "GLM with no known workload keeps the FAST prefill route");
-    require(find(r, "kda_state16")->status == p::Status::pending && find(r, "router_wmma")->status == p::Status::pending &&
-                find(r, "idxproj_wmma")->status == p::Status::pending, "GLM router/indexer and KDA16 pending");
+    require(find(r, "router_wmma")->status == p::Status::pending &&
+                find(r, "idxproj_wmma")->status == p::Status::pending, "GLM router/indexer pending");
 }
 }  // namespace
 

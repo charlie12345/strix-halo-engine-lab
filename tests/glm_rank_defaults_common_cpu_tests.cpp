@@ -654,7 +654,36 @@ void test_weight_only_requests() {
     CHECK(!rd::resolve(rd::scan({}), lookup(empty)).product);
 }
 
+void test_prefill_wire_admission() {
+    const Env wire{{"STRIX_GLM_PF_WIRE_BF16", "1"}};
+    for (const auto& args : {std::vector<std::string>{"--profile", "exact"},
+                             std::vector<std::string>{"--profile", "quality"},
+                             std::vector<std::string>{"--profile", "fast", "--world", "1"},
+                             std::vector<std::string>{"--profile", "fast", "--baseline"}}) {
+        bool refused = false;
+        try { (void)rd::resolve(rd::scan(args), lookup(wire)); }
+        catch (const std::invalid_argument&) { refused = true; }
+        CHECK(refused);
+    }
+    const Env bad{{"STRIX_GLM_PF_WIRE_BF16", "2"}};
+    bool refused = false;
+    try { (void)rd::resolve(rd::scan({"--profile", "fast", "--prefill", "gemv"}), lookup(bad)); }
+    catch (const std::invalid_argument&) { refused = true; }
+    CHECK(refused);
+    const auto fast = rd::resolve(rd::scan({"--profile", "fast", "--prefill", "gemv"}), lookup(wire));
+    CHECK(fast.wire_bf16_on && fast.product && fast.product->find("pf_wire_bf16")->value == "1");
+    CHECK(rd::print(fast).find("glm-pf-wire-bf16-v1") != std::string::npos);
+    const Env off{{"STRIX_GLM_PF_WIRE_BF16", "0"}};
+    const auto incumbent = rd::resolve(rd::scan({"--profile", "fast", "--prefill", "gemv"}), lookup(off));
+    const auto unset = rd::resolve(rd::scan({"--profile", "fast", "--prefill", "gemv"}), lookup(Env{}));
+    CHECK(!incumbent.wire_bf16_on && !unset.wire_bf16_on);
+    // Additive row: off (explicit or unset) leaves the pair fingerprint of the incumbent unchanged.
+    CHECK(incumbent.product && unset.product && incumbent.product->fingerprint() == unset.product->fingerprint());
+    CHECK(fast.product->fingerprint() != unset.product->fingerprint());
+}
+
 int main() {
+    test_prefill_wire_admission();
     test_weight_only_requests();
     test_kv_shard_draft();
     test_kv_shard_speed_contract();

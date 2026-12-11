@@ -26,9 +26,15 @@
 //   reads a draft. Prompt rows a tiled prefill or a known-row window computes are tapped like the speculation arm's.
 //
 // The head of the proposal rows (--dflash-head auto|stored): the rot-lut image the target bound for its own output
-// head when there is one (hip_rot_lut::DraftHead), otherwise the stored head in place; under the fast and turbo
-// profiles the model's shortlist head ([drafter.policy.block_shortlist] default_on) scores the static ids, the control
-// ids and the hot-rare slots of either (STRIX_DFLASH_SHORTLIST_HEAD=0: the full head on every pass). Drafts only.
+// head when there is one (hip_rot_lut::DraftHead), otherwise the stored head in place. The model's shortlist head
+// ([drafter.policy.block_shortlist]) scores the static ids, the control ids and the hot-rare slots of either instead:
+// under the fast and turbo profiles on STRIX_DFLASH_SHORTLIST_HEAD=1, or unset when the model declares default_on
+// (Qwen4-35B-A3B declares it off: the full head on every pass). Drafts only.
+//
+// The drafter runs on a device stream of this binding's own (detail::Held::stream), never on the default stream: the
+// target's taps reach it in event order (PostMixState::order_producers) and its draft pass can be recorded and
+// replayed (default on, STRIX_DFLASH_GRAPH=0 or --no-graph keeps every pass eager; the runtime records no graph on the
+// default stream). --baseline and a YaRN run keep the eager incumbent unless the switch is set (resolve()).
 //
 // Model-specific content of this file: which serial step carries each tap row (the expanded-hidden write of
 // mlp_inject; the hidden write of the next layer's attn_hyper_mix for block-input), the two tensor names, and the
@@ -38,6 +44,7 @@
 #include "qwen_dflash_taps.hpp"
 #include "strix/dispatch_resources.hpp"
 #include "strix/execution_runtime.hpp"
+#include "strix/hip_check.hpp"
 #include "strix/hip_known_prefix_window.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_rot_lut_binding.hpp"
@@ -98,7 +105,17 @@ enum class Arm : std::uint8_t { none, acceptance, speculation };
 // Option settlement before the MTP route is validated and its owners are built: the speculation arm withdraws the
 // default wide copy cycle (its wide forward runs on prompt-block owners outside the verify window, so its rows would
 // reach the target without their drafter taps). An explicit --mtp-copy-wide-rows is refused by validate().
+//
+// The draft graph of the block drafter is on by default (STRIX_DFLASH_GRAPH). --baseline keeps the eager incumbent, and
+// the graph was not audited for YaRN (apps/qwen_yarn_admission.inc admits only its 0): with the switch unset, both
+// publish 0 before the drafter reads it. An explicit value is left as given.
 inline void resolve(decode_cli::Options& o) {
+    if (arm(o) == Arm::none) return;
+    if (o.baseline || o.rotary.mode() == RotaryMode::yarn) {
+        const char* const graph = levers::raw("STRIX_DFLASH_GRAPH");
+        if ((graph == nullptr || graph[0] == 0) && !levers::publish_and_export("STRIX_DFLASH_GRAPH", "0"))
+            throw std::runtime_error("--dflash: cannot publish the draft graph off control");
+    }
     if (arm(o) != Arm::speculation) return;
     if (o.mtp.copy_wide_default || o.mtp.copy_wide_auto)
         decode_cli::withdraw_mtp_copy_wide(o, "--dflash speculation: the block drafter supplies the verify windows");
@@ -179,8 +196,29 @@ struct Table {
     throw std::invalid_argument("--dflash: the pack has no " + std::string(name));
 }
 
+// The drafter's own device stream (non-blocking). The default stream would serve an eager pass, but the runtime
+// refuses to record a graph on it, so a requested draft graph would never be captured.
+class DrafterStream {
+public:
+    DrafterStream() {
+        hip_check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "--dflash: create the drafter's stream");
+    }
+    ~DrafterStream() {
+        if (stream_ == nullptr) return;
+        (void)hipStreamSynchronize(stream_);  // nothing of the drafter is in flight when its stream goes
+        (void)hipStreamDestroy(stream_);
+    }
+    DrafterStream(const DrafterStream&) = delete;
+    DrafterStream& operator=(const DrafterStream&) = delete;
+    [[nodiscard]] hipStream_t get() const noexcept { return stream_; }
+
+private:
+    hipStream_t stream_ = nullptr;
+};
+
 // What a drafter reads besides the model's tables; outlives the drafter.
 struct Held {
+    DrafterStream stream;                                   // first: destroyed after everything that ran on it
     std::unique_ptr<dflash_rot_lut::Projector> projector;  // --dflash-rot-lut: images of the drafter's projections
     std::unique_ptr<hip_rot_lut::DraftHead> head;          // the image the target bound for its own output head
     std::string embedding, head_name;                      // for the binding record
@@ -213,6 +251,7 @@ struct Held {
         throw std::invalid_argument("--dflash: the model exceeds the drafter's ranges");
     spec::dflash::PostMixDrafterBinding b;
     b.directory = o.dflash_directory;
+    b.stream = held.stream.get();
     b.projector = held.projector.get();
     b.tier = o.product_profile.profile;
     b.hidden = static_cast<std::uint32_t>(model.hidden_size);
@@ -373,7 +412,7 @@ class Binding {
 public:
     Binding(const decode_cli::Options& o, const ModelContract& model, const ModelManifest& manifest,
             const ModelRuntimeBinding& residency, EagerExecutionDispatcher& next)
-        : prompt_rows_(o.tokens.size()), held_{detail::projector(o), {}, {}, {}},
+        : prompt_rows_(o.tokens.size()), held_{{}, detail::projector(o), {}, {}, {}},
           drafter_(detail::binding(o, model, manifest, residency, held_)),
           stage_(next, drafter_, model.hidden_size, model.hc_count),
           taps_(stage_.site(), TapStore{&drafter_, &stage_.site()}, o.context_tokens, drafter_.context_rows()) {
@@ -436,7 +475,8 @@ public:
 
     Speculation(const decode_cli::Options& o, const ModelContract& model, const ModelManifest& manifest,
                 const ModelRuntimeBinding& residency, const CompiledSerialExecution& compiled)
-        : held_{detail::projector(o), {}, {}, {}}, drafter_(detail::binding(o, model, manifest, residency, held_)),
+        : held_{{}, detail::projector(o), {}, {}, {}},
+          drafter_(detail::binding(o, model, manifest, residency, held_)),
           proposer_(drafter_.block_proposer()), site_(tap_site(drafter_, model.hidden_size, model.hc_count)),
           taps_(site_, TapStore{&drafter_, &site_}, o.context_tokens, drafter_.context_rows()),
           tap_steps_(site_.steps(compiled.execution.steps)) {

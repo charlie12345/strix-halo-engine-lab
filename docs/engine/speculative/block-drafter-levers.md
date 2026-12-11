@@ -37,7 +37,9 @@ policy. The adapter supplies them through `shortlist_geometry()`, `shortlist_pre
 nothing is compiled in. The serve layer must also report each lane's prompt and committed ids
 (`observe_prompt_tokens`, `observe_committed_tokens`). Otherwise the lane's pass holds the full head (`unfed`).
 
-A model may declare the lever on by default (`default_on` of its `[drafter.policy.block_shortlist]`). The binding
+A model may declare the lever on by default (`default_on` of its `[drafter.policy.block_shortlist]`), once it has a
+measured throughput gain against the full head; Qwen4-35B-A3B declares `default_on = false` and takes the lever only
+on an explicit `STRIX_DFLASH_SHORTLIST_HEAD=1`. The binding
 then answers the unset switch with `1` under FAST and TURBO when its rows are available
 (`profile::drafter::with_shortlist_default`); `STRIX_DFLASH_SHORTLIST_HEAD=0` restores the full head, and EXACT and
 the other tiers never take the default. The resident decoder's drafter (`spec::dflash::Resident`, the Inkling 2
@@ -61,8 +63,12 @@ full head on every pass.
 ## `STRIX_DFLASH_GRAPH` on the post-mix adapter
 
 The post-mix adapter binds the drafter's solo draft-pass graph (`graph_context_rows()`, `graph_identity()`, route
-`draft`) only on an explicit `STRIX_DFLASH_GRAPH=1`. Unset or `0`, every pass stays eager, which is the incumbent route,
-until the same-build device check shows the graph and eager proposals are equal. The captured context tail is
+`draft`) by default: unset or `STRIX_DFLASH_GRAPH=1` admits it while forward graphs are enabled
+(`STRIX_SERVE_FORWARD_GRAPHS`), the rule the drafter's graph path follows on every other target.
+`STRIX_DFLASH_GRAPH=0` keeps every pass eager, which is the incumbent route, and the Qwen CLI's `--no-graph` publishes
+that `0`. The Qwen `--dflash` binding also keeps the eager route under `--baseline` and on a YaRN run while the switch
+is unset. Drafts only: the target verifies every emitted id, so the generated ids do not depend on the switch. The
+captured context tail is
 padded to the drafter's block, up to the 16-row tight-row limit. Each dense form the adapter binds keeps a live row's
 bits at any call height in that range: the BF16 tight rows and the rot-lut projector's short-row A8 schedule. Shortlist
 passes stay eager. The rot-lut head and projector allocate their short-row input packs when they are built, so a

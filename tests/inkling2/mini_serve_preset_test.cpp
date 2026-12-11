@@ -209,8 +209,9 @@ int main() {
                                 "drafter=block(preset)", 0) == 0, "receipt head: " + out.receipt);
         check(std::count(out.receipt.begin(), out.receipt.end(), '\n') == 1, "receipt is one line");
         check(env.exported.empty(), "the caller's copy is untouched (fixture sanity)");
-        check(out.exported.at("STRIX_SPEC_FIXED_DEPTH") == "7" && out.exported.at("STRIX_SERVE_FIXED_DEPTH") == "1",
-              "K = 7 at every width");
+        check(out.exported.at("STRIX_SPEC_FIXED_DEPTH") == "0" && out.exported.at("STRIX_SERVE_FIXED_DEPTH") == "1" &&
+                  out.exported.at("STRIX_HIP_TURBO_PREFILL_ATTN") == "0",
+              "adaptive chain depth, fixed cohort depth, fast prefill attention");
     }
 
     // Plain decode (speculation or drafter off): the plain set replaces the attention format (SP4 gate arm, no W6

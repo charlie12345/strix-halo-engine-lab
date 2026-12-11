@@ -590,9 +590,10 @@ struct BandReference {
 }
 
 // Execution-key entries of retired levers (off when the receipt was sealed, so the execution is unchanged). A sealed
-// receipt keeps its recorded key; the comparison skips these entries.
-inline constexpr std::array<std::string_view, 1> kRetiredExecutionEntries{
+// or ordinary recorded key keeps its literal spelling; the comparison skips these entries.
+inline constexpr std::array<std::string_view, 2> kRetiredExecutionEntries{
     ",inkling2-mini-lowbit-turbo@1=0{v1}",  // STRIX_INK_LOWBIT_TURBO, retired 12-05
+    ",kda_state16=0{v1}",                   // STRIX_GLM_PF_KDA_STATE16, never executed (no consumer), retired 12-11
 };
 
 [[nodiscard]] constexpr bool remainder_matches(std::string_view recorded, std::string_view actual) noexcept {
@@ -643,7 +644,7 @@ inline constexpr std::array<std::string_view, 1> kRetiredExecutionEntries{
                 promoted_band_matches(row, key);
         const auto over = row.band_bound && row.over.empty() && !regime.require_measured_receipts
             ? row.compatibility_over : row.over;
-        return !key.reference.empty() && !regime.execution.empty() && over == key.reference;
+        return !key.reference.empty() && !regime.execution.empty() && remainder_matches(over, key.reference);
     }
     return key.joint_scope != nullptr && key.joint_scope->complete() && row.joint_scope == *key.joint_scope;
 }

@@ -62,6 +62,7 @@
 #include "strix/dist/lockstep_execution_hip.hpp"
 #include "dist/lockstep_capture_hip.hpp"
 #include "strix/moe_rot_lut_rows_plan.hpp"
+#include "strix/moe_rot_lut_prompt_plan.hpp"
 #include "strix/moe/wave_rows.hpp"
 #include "strix/hip_qwen_moe_prepared.hpp"
 #include "strix/deferred_moe_status.hpp"
@@ -5111,10 +5112,13 @@ bool exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
     if (!active) active = count;
     if (active > count) throw std::invalid_argument("known-window routed rows active count exceeds the window");
     // Decode windows and cohorts read a bound rot-lut layer through the grouped trait of this union (the plain step's
-    // bits). A full-T prompt step keeps the stored experts (prompt rows read the stored weights): recorded once.
+    // bits). A full-T prompt step that reaches this chain reads the stored experts: with the pack prompt binding off
+    // (the default) every step does; with it on, only a step the binding declined (its own record names why).
     if (prefill) {
         if (hip_rot_lut::bound_count() != 0U && !x.rows.empty() && rot_lut_routed_bound(config, x.rows.front().tensors))
-            hip_rot_lut::record_site_decline("routed_experts", "phase=prefill full-T step runs the stored experts");
+            hip_rot_lut::record_site_decline("routed_experts", config.prompt_rot_lut ?
+                "phase=prefill full-T step declined by the pack prompt binding runs the stored experts" :
+                "phase=prefill full-T step runs the stored experts");
     } else if (exact_rot_lut_rows_enqueue(config, x, count, active)) {
         return true;
     } else if (!moe_exact_window_rows_profile(config)) {
@@ -5399,6 +5403,49 @@ static void prompt_h32_image(const HipMoeExpertsLauncherConfig& config, const Mo
     p.down = layer->image[2];
     p.compact_rawdots = false;
 }
+// The pack prompt binding (prompt_rot_lut; strix/moe_rot_lut_prompt_plan.hpp): the three routed banks of the step's
+// layer when they are a bound rot-lut pack the envelope's FP16 tile can run. False keeps the step on its incumbent
+// selection: silently only for a layer outside the pack; a bound layer the binding does not take writes one
+// strix-decline/v1 row naming why (moe_rot_lut_prompt::step_decision, the host-tested rule this function walks).
+//
+// The lookups are the binding's own (hip_rot_lut::find_bound_prompt): a prompt walk runs its rows inside a reference
+// scope, where find_bound answers nothing, and declares that scope with hip_rot_lut::PromptWalkScope so this step
+// still reaches the pack. An A8 envelope union step (the default prompt organization of an A8 expert configuration)
+// is taken like an exact union step: the pack pass reads only the BF16 rows, routes and route weights of the envelope.
+static bool prompt_rot_lut_banks(const HipMoeExpertsLauncherConfig& config, const ExactKnownRows<>& x, std::uint32_t count,
+    RotLutRoutedBanks& owners, moe_q4k_a8::known_rows::RotLutPromptBanks& banks) {
+    if (!config.prompt_rot_lut || x.rows.empty() || hip_rot_lut::bound_count() == 0U) return false;
+    const auto& t = x.rows.front().tensors;
+    if (t.fused_gate_up) return false;
+    const auto find = [&](const RuntimeTensorBinding* b, unsigned rows, unsigned columns) {
+        return hip_rot_lut::find_bound_prompt(reinterpret_cast<const void*>(b->address), rows, columns, config.expert_count);
+    };
+    owners = {find(t.gate.runtime, config.intermediate_size, config.hidden_size),
+        find(t.up.runtime, config.intermediate_size, config.hidden_size),
+        find(t.down.runtime, config.hidden_size, config.intermediate_size)};
+    moe_rot_lut_prompt::Step step;
+    step.geometry = {config.hidden_size, config.intermediate_size, config.expert_count, config.top_k};
+    step.rows = count;
+    step.registered = hip_rot_lut::registered(reinterpret_cast<const void*>(t.gate.runtime->address));
+    step.gate_bits = owners.gate ? owners.gate->view.bits : 0U;
+    step.up_bits = owners.up ? owners.up->view.bits : 0U;
+    step.down_bits = owners.down ? owners.down->view.bits : 0U;
+    step.tables = owners.gate && owners.up && owners.down && owners.gate->tables && owners.up->tables && owners.down->tables;
+    step.route_prune = config.prefill_moe_route_prune.active();
+    step.a8_union = x.a8_rows;
+    const auto decision = moe_rot_lut_prompt::step_decision(true, hip_rot_lut::prompt_scope(), step);
+    if (!decision.pack) {
+        if (decision.decline)
+            hip_rot_lut::record_site_decline("routed_experts", std::string("phase=prefill pack prompt binding: ") + decision.decline);
+        owners = {};
+        return false;
+    }
+    const auto bank = [](const hip_rot_lut::BoundMatrix& m) {
+        return moe_q4k_a8::known_rows::RotLutPromptBank{m.view.tiles, m.view.row_scale, m.tables, m.view.bits};
+    };
+    banks = {bank(*owners.gate), bank(*owners.up), bank(*owners.down)};
+    return true;
+}
 static moe_q4k_a8::known_rows::KQuantPromptRows kquant_prompt_rows(const HipMoeExpertsLauncherConfig& config,
     const ExactKnownRows<>& x, std::uint32_t count) {
     const auto& t = x.rows.front().tensors;
@@ -5464,17 +5511,33 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
         }
     }
     auto p = kquant_prompt_rows(config, x, count);
-    const bool native_h32 = moe_core::h32::paired(p.gate_type, p.up_type, p.down_type);
-    if (!config.prompt_kquant_wmma || !kquant_prompt_runtime_admitted(native_h32, strix::q4k_a8_runtime_enabled())) {
+    // A layer of a bound rot-lut pack under the pack prompt binding: the envelope's pass, CSR and merge on the pack's
+    // own tiles (no stored weight, W4A4 image or H32 image is read; FP16 product operand).
+    RotLutRoutedBanks pack_owners;
+    moe_q4k_a8::known_rows::RotLutPromptBanks pack_banks;
+    const bool pack = prompt_rot_lut_banks(config, x, count, pack_owners, pack_banks);
+    if (pack) {
+        p.rot_lut = &pack_banks;
+        p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::F16Product;
+    } else {
+        const bool native_h32 = moe_core::h32::paired(p.gate_type, p.up_type, p.down_type);
+        if (!config.prompt_kquant_wmma || !kquant_prompt_runtime_admitted(native_h32, strix::q4k_a8_runtime_enabled())) {
+            declined();
+            return;
+        }
+        p.w4a4 = prompt_w4a4_image(config, rows.front().resources->model_weights, p);
+        prompt_h32_image(config, rows.front().resources->model_weights, p);
+        // The operand is part of the admission (the Q5_1 down triplet has no BF16 code operand): set it before selecting.
+        if (config.prompt_kquant_bf16_code)
+            p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16CodeScale;
+    }
+    if (!kquant_prompt_selected(config, p)) {
+        if (pack)
+            hip_rot_lut::record_site_decline("routed_experts",
+                "phase=prefill pack prompt binding: the prompt envelope did not admit the step");
         declined();
         return;
     }
-    p.w4a4 = prompt_w4a4_image(config, rows.front().resources->model_weights, p);
-    prompt_h32_image(config, rows.front().resources->model_weights, p);
-    // The operand is part of the admission (the Q5_1 down triplet has no BF16 code operand): set it before selecting.
-    if (config.prompt_kquant_bf16_code)
-        p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16CodeScale;
-    if (!kquant_prompt_selected(config, p)) { declined(); return; }
     const auto stream = hip_execution_stream();
     check_hip(hipPeekAtLastError(), "prompt MoE WMMA stale error");
     const std::uint32_t E = config.expert_count, K = config.top_k;
@@ -5486,6 +5549,7 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     p.status_or = status;
     p.defer_merge = config.prompt_defer_routed_merge;
     moe_q4k_a8::known_rows::enqueue_kquant_prompt(p, stream);
+    if (pack) hip_rot_lut::prompt_launches.fetch_add(1U, std::memory_order_relaxed);
     // PF-2: a deferred merge ORs the row statuses into the status word later; its owner publishes then.
     if (moe_q4k_a8::known_rows::kquant_prompt_deferred_merge()) return;
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);

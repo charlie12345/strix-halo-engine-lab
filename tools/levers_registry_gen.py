@@ -42,6 +42,20 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 
 # Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
 SITE_TIERS = {
+    # docs/engine/vision-adapters.md: explicit schedules within the selected HIP arithmetic.
+    "STRIX_VISION_PACK_TILED": "exact",
+    "STRIX_VISION_STAGE_F16": "exact",
+    # docs/models/minimax-h3/decoder-schedules.md: schedules within a fixed
+    # image, video or conditioning identity, pending native qualification.
+    "STRIX_H3_VAE_GROUP_ROWS": "exact",
+    "STRIX_H3_VAE_WORKERS": "exact",
+    "STRIX_H3_VAE_UPLOAD_BATCH": "exact",
+    "STRIX_H3_VAE_ALIAS": "exact",
+    "STRIX_H3_VAE_DEVICE_FINALIZE": "exact",
+    "STRIX_H3_TE_EXPAND_TILED": "exact",
+    "STRIX_H3_TE_GEMM_PIPE": "exact",
+    "STRIX_H3_TE_VISION_GROUP": "exact",
+    "STRIX_H3_TE_UPLOAD_BATCH": "exact",
     # Widen the two Q4_K header fields once per K256 in the existing FP16 tile.
     "STRIX_QPF2K_MOE_REUSE_SCALES": "exact",
     # All slot FMAs, BF16 round trips and the global validation boundary are preserved.

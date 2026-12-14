@@ -199,7 +199,6 @@ Removal candidates, not proven dead.
 - `STRIX_SERVE_LOCAL_SLOT_PROPOSALS`
 - `STRIX_SERVE_PLAIN_ROW_PLAN`
 - `STRIX_SERVE_PREFILL_ROUTE_LOOKAHEAD`
-- `STRIX_SERVE_PROMPT_ORDER`
 - `STRIX_SERVE_ROUTE_COUNTERS`
 - `STRIX_SERVE_SIDE_FIRST`
 - `STRIX_SERVE_SPECULATIVE_BUCKET_GRAPH`
@@ -305,6 +304,7 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_FLASH_BIAS_AHEAD` | flag | on | exact | `docs/optimizations.json` |
 | `STRIX_CUDA_FLASH_SMEM_CACHE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_FP8_NEUTRAL_TAIL` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_CUDA_GDN_CONV_FOLD` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_CUDA_GQA_PROJECTION_TRACE` | flag | off | diagnostic | `docs/optimizations.md` |
 | `STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH` | flag | off | turbo | `docs/optimizations.md` |
 | `STRIX_CUDA_GROUPED_TALL_PLAN_CACHE` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -324,6 +324,8 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_PREPARED_FLASH_SWZ4` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_PROGRAM_PDL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_Q8_TMA` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_CUDA_QK_ROPE_STORE` | text | site | profile | **UNDOCUMENTED** |
+| `STRIX_CUDA_READAHEAD_LANE` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_CUDA_ROUTE_TOPK` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_ROWGROUP_PAIRED` | flag | off | exact | `docs/engine/kernels/qsa-rowgroup.md` |
 | `STRIX_CUDA_ROW_SPLIT_COMPACT` | integer | site | unclassified | `docs/optimizations.json` |
@@ -656,6 +658,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_W4A4_A8_LAYERS` | text | site | fast | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_DS41_W4A4_CACHE_LAYERS` | number | site | fast | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_DS41_W4A4_MIN_ROWS` | number | site | fast | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_DS41_W4A4_STEPS_AT_LOAD` | flag | on | fast | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_DS41_W4A4_WEIGHT` | choice | site | fast | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_DS41_WB_STREAM` | text | site | profile | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_WEIGHT_HASHES` | text | site | unclassified | `docs/models/deepseek-v4.1/prepared-load.md` |
@@ -867,6 +870,7 @@ Removal candidates, not proven dead.
 | `STRIX_GDN_PREFILL_BF16_WORKSPACE` | flag | off | profile | `docs/optimizations.json` |
 | `STRIX_GDN_PREFILL_CHECK` | flag | off | diagnostic | `docs/optimizations.json` |
 | `STRIX_GDN_PREFILL_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_GDN_Q8_GATES_GROUPED` | flag | on | exact | `docs/engine/prefill/known-input-windows.md` |
 | `STRIX_GDN_R1_INPUT_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_GDN_ROWS_LDS_LANE_MAJOR` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_GDN_ROW_SPAN_COLUMNS` | text | site | exact | `docs/getting-started/engine-reference.md` |
@@ -1454,6 +1458,8 @@ Removal candidates, not proven dead.
 | `STRIX_MM_SP4_PACK_ID` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MM_STAGING` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MM_STATE_FNV` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_MM_W4A4_CACHE_LAYERS` | text | site | unclassified | `docs/toggles.md` |
+| `STRIX_MM_W4A4_CACHE_RESERVE` | bytes | site | unclassified | `docs/toggles.md` |
 | `STRIX_MM_XB_CHECK_PIPE` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_MM_XB_CHECK_SET` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_MM_XB_CHECK_WARM` | text | site | diagnostic | **UNDOCUMENTED** |
@@ -1704,8 +1710,8 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_QSA_EIGHT_HEADS` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_QSA_KV_F16V` | text | site | profile | `docs/engine/prefill/qsa-attend-kv-tiled.md` |
 | `STRIX_PREFILL_QSA_THRESHOLD` | text | site | profile | `docs/engine/prefill/index-score-wmma.md` |
-| `STRIX_PREFILL_ROUTER_CHECK` | flag | off | diagnostic | `docs/optimizations.md` |
-| `STRIX_PREFILL_ROUTER_FUSE` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_PREFILL_ROUTER_CHECK` | flag | off | diagnostic | `docs/engine/prefill/router-bf16-wmma.md` |
+| `STRIX_PREFILL_ROUTER_FUSE` | flag | off | unclassified | `docs/engine/prefill/router-bf16-wmma.md` |
 | `STRIX_PREFILL_ROUTER_SELECT` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_PREFILL_ROUTER_TUNE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_TAIL_MASK32` | flag | off | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
@@ -1782,7 +1788,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPERSIST_QSA_TAIL` | flag | on | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_QPF2K_COMPACT_IMAGES` | text | site | unclassified | `docs/engine/prefill/compact-stage-images.md` |
 | `STRIX_QPF2K_COMPACT_INPUTS` | text | site | profile | `docs/engine/prefill/compact-stage-images.md` |
-| `STRIX_QPF2K_DEFAULTS` | flag | on | unclassified | `docs/engine/prefill/hc-output-wmma-qualification.md` |
+| `STRIX_QPF2K_DEFAULTS` | flag | on | unclassified | `docs/engine/prefill/hc-normalized-recompute.md` |
 | `STRIX_QPF2K_DENSE` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_DENSE_INLINE` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_DENSE_LEAN_SITES` | integer | site | unclassified | `docs/optimizations.md` |
@@ -1824,7 +1830,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_HC_OUT16_VEC8` | flag | off | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QPF2K_HC_OUTPUT3` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_HC_OUTPUT3_BAND` | text | site | unclassified | `docs/engine/optimization-table.md` |
-| `STRIX_QPF2K_HC_PROJ_TILE` | integer | site | unclassified | `docs/engine/prefill/hc-normalized-recompute.md` |
+| `STRIX_QPF2K_HC_PROJ_TILE` | integer | site | exact | `docs/engine/prefill/hc-normalized-recompute.md` |
 | `STRIX_QPF2K_HC_RECOMPUTE_NORM` | text | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_HC_UPCOPY` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_QPF2K_HC_UPCOPY_BASE` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -1860,9 +1866,10 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_QSA_INDEX_SHAPE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_QSA_MASK` | text | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_QSA_TRACE` | flag | off | diagnostic | `docs/engine/prefill/hc-output-wmma-qualification.md` |
-| `STRIX_QPF2K_QSA_UNION_CAP` | text | site | profile | `docs/models/qwen3.8/allon.md` |
-| `STRIX_QPF2K_QSA_UNION_STATS` | flag | off | diagnostic | **UNDOCUMENTED** |
+| `STRIX_QPF2K_QSA_UNION_CAP` | text | site | profile | `docs/engine/prefill/qsa-attend-kv-tiled.md` |
+| `STRIX_QPF2K_QSA_UNION_STATS` | flag | off | diagnostic | `docs/engine/prefill/qsa-attend-kv-tiled.md` |
 | `STRIX_QPF2K_ROUTER_OVERLAP` | flag | off | exact | `docs/optimizations.md` |
+| `STRIX_QPF2K_ROUTER_WMMA` | flag | off | fast | `docs/engine/prefill/router-bf16-wmma.md` |
 | `STRIX_QPF2K_SCHED` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_SCORE_ROWS` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_SHADOW_MAX_TOKENS` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1950,7 +1957,7 @@ Removal candidates, not proven dead.
 | `STRIX_QRTX_WIDE_RULE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QRTX_WINDOW_ROWS` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
 | `STRIX_QSA_ATTEND_BATCH` | flag | off | unclassified | `docs/engine/optimization-table.md` |
-| `STRIX_QSA_ATTEND_KV_TILED` | flag | off | exact | `docs/engine/prefill/qsa-attend-kv-tiled.md` |
+| `STRIX_QSA_ATTEND_KV_TILED` | flag | on | exact | `docs/engine/prefill/qsa-attend-kv-tiled.md` |
 | `STRIX_QSA_ATTEND_SHARED_SOFTMAX` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_CACHE_ONLY_SKIP_Q` | flag | off | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QSA_COHORT_POOL` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -2201,6 +2208,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_NATIVE_CYCLE` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_OBSERVE_EXPIRY_S` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_SERVE_OLLAMA` | flag | on | unclassified | `docs/engine/serving/ollama-api.md` |
+| `STRIX_SERVE_OVERTAKE_UNIT` | choice | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_PACK_PROMPT_CHUNKS` | flag | site | unclassified | `docs/optimizations.json` |
 | `STRIX_SERVE_PAGED_PREFIX` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_PAIR_FORWARD_GRAPH` | flag | on | unclassified | `docs/optimizations.md` |
@@ -2211,7 +2219,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_PREFILL_TIMELINE` | integer | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_PREFIX_FORK` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_PROMPT_LEAF` | flag | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
-| `STRIX_SERVE_PROMPT_ORDER` | choice | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_PROMPT_ORDER` | choice | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_PROMPT_PIECES` | number | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_PROMPT_SHARE` | number | site | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_SERVE_QUALIFIED_SCHEDULE` | flag | on | unclassified | **UNDOCUMENTED** |

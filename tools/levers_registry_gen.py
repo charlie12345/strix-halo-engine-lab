@@ -58,6 +58,12 @@ SITE_TIERS = {
     "STRIX_H3_TE_UPLOAD_BATCH": "exact",
     # Widen the two Q4_K header fields once per K256 in the existing FP16 tile.
     "STRIX_QPF2K_MOE_REUSE_SCALES": "exact",
+    # docs/engine/prefill/known-input-windows.md: one launch for the whole 64-row groups of the all-Q8 GDN gates, same
+    # kernel body and per-row chains (tests/q8_grouped_rows_tests.cpp). Default on, =0 keeps the per-group launches.
+    "STRIX_GDN_Q8_GATES_GROUPED": "exact",
+    # docs/engine/prefill/hc-normalized-recompute.md: the 128-row projection CTA keeps every accumulator's operands and
+    # ascending K chain (tests/hc_projection_tile_tests.cpp). Default 128 on rank 256, =64 is the rollback.
+    "STRIX_QPF2K_HC_PROJ_TILE": "exact",
     # All slot FMAs, BF16 round trips and the global validation boundary are preserved.
     "STRIX_CUDA_MOE_COMMIT_INJECT": "exact",
     # Only a scheduling choice inside the existing BF16 rowgroup identity.
@@ -71,6 +77,9 @@ SITE_TIERS = {
     # docs/engine/prefill/moe-swiglu-h.md: FP16 SwiGLU h with a per-(row, slot, tile) exponent; image words differ from
     # EXACT only below the FP16 normal range (tests/moe_core/swiglu_h_tiles_host_test.cpp). Default off.
     "STRIX_QPF2K_MOE_H_FP16": "fast",
+    # docs/engine/prefill/router-bf16-wmma.md: the capability prompt route's router logits on BF16 WMMA (own identity
+    # router-bf16-wmma-v1, FAST/TURBO explicit opt-in, EXACT declines). Default off.
+    "STRIX_QPF2K_ROUTER_WMMA": "fast",
     # docs/engine/prefill/glm-index-row-split.md: row ownership and byte-copy gathering only, OFF/ON bitwise on the pair.
     "STRIX_GLM_PF_IDX_SPLIT": "exact",
     # docs/engine/serving/serving.md: native EXACT R1 scratch is reused after completion.
@@ -180,6 +189,7 @@ SITE_TIERS = {
     "STRIX_DS41_W4A4_A8_LAYERS": "fast",
     # Same document: resident codes of that body's layers between prompts (bitwise within the route; FAST MoE only).
     "STRIX_DS41_W4A4_CACHE_LAYERS": "fast",
+    "STRIX_DS41_W4A4_STEPS_AT_LOAD": "fast",
     # Same document: the weight image rule of that body (mse_s16 = contract dense-iu4a4-rot-v3; FAST MoE only).
     "STRIX_DS41_W4A4_WEIGHT": "fast",
     # docs/engine/paged-kv-binding.md, include/strix/paged_levers.hpp. Opt-in candidates (default off / unset).

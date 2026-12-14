@@ -8,6 +8,7 @@
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/ds41_prefill_tuning.hpp"
+#include "strix/ds41_flash_runs.hpp"
 #include "strix/hip_ds41_dense_fp16.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
@@ -377,6 +378,9 @@ std::uint32_t w4a4_cache_layers() {
     if (raw == nullptr || raw[0] == '\0' || std::string_view(raw) == "auto") return kW4a4CacheAuto;
     return strix::envcfg::number<std::uint32_t>("STRIX_DS41_W4A4_CACHE_LAYERS", 0U, 0U, 64U);
 }
+// STRIX_MOE_EXPERT_GEMM=w4a4: build the step tables of the W4A4 layers at load (default on; =0: each layer's first W4A4
+// pass searches its table, the earlier route). Bitwise either way (Impl::prebuild_w4a4_steps). Read once, at load.
+bool w4a4_steps_at_load() { return strix::envcfg::flag("STRIX_DS41_W4A4_STEPS_AT_LOAD", true, strix::EnvFlagMatch::exact); }
 std::uint32_t prefill_moe_window_cap() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_PREFILL_MOE_WINDOW_CAP", 16384U, 1U, 65536U); }
 bool prefill_joint_layer() { return strix::envcfg::flag("STRIX_DS41_PREFILL_JOINT_LAYER", true, strix::EnvFlagMatch::exact); }
 std::uint32_t prefill_joint_layer_rows() { return strix::envcfg::number<std::uint32_t>("STRIX_DS41_PREFILL_JOINT_LAYER_ROWS", 1024U, 0U, 65536U); }
@@ -700,6 +704,9 @@ struct DevicePrefill::Impl {
     Dev<std::uint8_t> prefill_ring;
     // ds41-attn-bf16flash-v1: BF16 mirrors of the ring (per entry, as written) and of the layer's compressed cache
     Dev<std::uint16_t> ring16, kv16;
+    // ds41-attn-bf16flash-v1: the flash calls' partials, chunk_rows x kHeads x (2 + kHeadDim) (one slot per row and head;
+    // a call covers a run of a chunk's windows, ds41_flash_runs.hpp)
+    Dev<float> flash_partial;
     Dev<std::uint64_t> restore_pos;  // absolute positions of an imported D1 window, rebuilt once per suffix
     bool flash_run = false;   // fresh prompt, or an admitted D1 suffix that also mirrors the restored history
     bool flash_attn_at(std::uint32_t layer) const {
@@ -729,6 +736,8 @@ struct DevicePrefill::Impl {
         };
         make(prefill_capacity, ring16, kv16);
         for (auto& sq : group) make(sq.prefill_capacity, sq.ring16, sq.kv16);
+        if (flash_partial.p == nullptr)
+            flash_partial = Dev<float>(std::size_t{options.chunk_rows} * ds41::attn::kHeads * (2U + ds41::attn::kHeadDim));
     }
     // Group pass (run_group; PrefillOptions::group_members > 0): one sequence state per member beside the full-size one
     // above (attn / prefill_ring / rows_done / local_rows_done / last_row_local are the solo sequence's), sized for
@@ -973,7 +982,7 @@ struct DevicePrefill::Impl {
     // the common MoE scratch, or the host may now be under pressure.
     [[nodiscard]] std::string check_w4a4(const std::vector<std::uint8_t>& mask, unsigned prompt_rows, ds41::w4a4_cache::Window& window) {
         namespace cache = ds41::w4a4_cache;
-        if (cache::layer_bits(mask) == 0U) return "no eligible layers at this row threshold and A8 policy";
+        if (cache::layer_bits(mask) == 0U) return cache::kNoLayers;
         if (!w4a4_routed) w4a4_routed = std::make_unique<w4a4::Routed>(expert_first, expert_end, model.config.num_hidden_layers);
         const auto widest = w4a4_capacity(prompt_rows);
         const auto minimum = std::min(options.chunk_rows, widest);
@@ -990,14 +999,14 @@ struct DevicePrefill::Impl {
             std::size_t free_bytes = 0, total_bytes = 0;
             if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
                 clear_allocation_error();
-                return "device memory query failed";
+                return cache::kMemoryQuery;
             }
             const auto available = cache::budget(free_bytes, total_bytes, 0U, ::strix::host_memory::read_meminfo());
             window = cache::plan_window(minimum, options.chunk_rows, widest, available, missing, pending);
             if (window.rows == widest) break;
             // Do not trade a pass window for resident codes from an earlier request.
         } while (w4a4_routed->evict_cache(stream) != 0U);
-        if (window.rows == 0U) return "insufficient device/host memory for the minimum W4A4 and MoE window plus reserve";
+        if (window.rows == 0U) return cache::kShortMemory;
         return {};
     }
     // The most layers that may hold resident W4A4 codes (STRIX_DS41_W4A4_CACHE_LAYERS; `auto`: every layer).
@@ -1026,10 +1035,57 @@ struct DevicePrefill::Impl {
         ds41::w4a4_cache::Window window;
         std::string why = check_w4a4(mask, rows, window);
         if (!why.empty()) {
-            if (w4a4_routed) w4a4_routed->release(stream);
+            if (w4a4_routed) w4a4_routed->release(stream, !ds41::w4a4_cache::memory_short(why));
             return why;
         }
         return allocate_w4a4(mask, window.rows, w4a4_cache_fit(mask, window));
+    }
+    // STRIX_DS41_W4A4_STEPS_AT_LOAD (default on): at load, while W4A4 is this process's route (STRIX_MOE_EXPERT_GEMM=w4a4,
+    // FAST MoE, resident experts), search the step tables of every layer a fresh prompt of up to max_positions rows can
+    // run on W4A4 (load_mask: the policy, STRIX_DS41_W4A4_A8_LAYERS and STRIX_DS41_W4A4_MIN_ROWS against each layer's
+    // widest planned rows) with the same kernel and inputs as a layer's first pass (Routed::prebuild): the same bytes, so
+    // the first long prompt reports steps_ms=0. Admitted only when those tables, the codes scratch and the widest MoE window
+    // of a max_positions prompt fit the free memory less the reserve together (check_w4a4), so the tables never take room a
+    // later admission needs; else nothing is built here and the first W4A4 pass of each layer searches it, as before.
+    // Streamed experts (no resident tensors at load) keep the first-pass search. Returns "" or why nothing was built.
+    template <class Tensor>
+    [[nodiscard]] std::string prebuild_w4a4_steps(const Tensor& tensor) {
+        namespace cache = ds41::w4a4_cache;
+        if (::strix::moe_core::expert_gemm::override_from_env() != ::strix::moe_core::expert_gemm::Override::w4a4) return "W4A4 not selected";
+        if (!w4a4_steps_at_load()) return "STRIX_DS41_W4A4_STEPS_AT_LOAD=0";
+        const bool i4 = options.fast_i4 > 0 || (options.fast_i4 < 0 && ds41::fast_profile::moe_i4_on());
+        // two ranks: the D1 vote applies the FAST MoE class per request (decline_reason(true, ...)); world 1: the options
+        const bool fast_moe = distributed() || options.fast_moe;
+        if (const char* why = w4a4::decline_reason(fast_moe, !distributed() && i4, expert_tp)) return why[0] ? why : "W4A4 not selected";
+        if (options.stream_experts) return "streamed experts (the first pass of each layer searches its table)";
+        const auto a8 = w4a4::extra_a8();
+        if (!a8) return w4a4::kBadA8;
+        const auto& c = model.config;
+        for (std::uint32_t l = 0; l < options.layers; ++l)
+            if (const char* why = w4a4::layer_reason(l, static_cast<std::uint32_t>(c.num_experts_per_tok), static_cast<std::uint32_t>(c.n_routed_experts),
+                                                     static_cast<std::uint32_t>(c.hidden_size), static_cast<std::uint32_t>(c.moe_intermediate_size));
+                why != nullptr && why[0] != 0)
+                return why;
+        // The run's own mask rule (layer_mask) at the widest rows a fresh prompt gives each layer and the run's row
+        // threshold: the decoder layers' cone stays below STRIX_DS41_W4A4_MIN_ROWS, so they hold no table.
+        const auto widest = cache::widest_layer_rows(options.layers, options.max_positions, options.window_rows,
+                                                     [this](std::uint32_t T) { return planned_layer_rows(T); });
+        const auto mask = cache::load_mask(widest, w4a4_min_rows(), *a8);
+        if (cache::layer_bits(mask) == 0U) return cache::kNoLayers;
+        ds41::w4a4_cache::Window window;
+        const std::string why = check_w4a4(mask, options.max_positions, window);
+        if (!why.empty() || window.rows != w4a4_capacity(options.max_positions)) {
+            if (w4a4_routed) w4a4_routed->release(stream);
+            return why.empty() ? "the step tables and the widest MoE window of a max_positions prompt do not fit together" : why;
+        }
+        try {
+            w4a4_routed->prebuild(mask, tensor, stream);
+        } catch (const std::runtime_error& e) {
+            clear_allocation_error();
+            w4a4_routed->release(stream);
+            return std::string("allocation failed: ") + e.what();
+        }
+        return {};
     }
     std::unique_ptr<ds41::WeightOverlay> overlay;  // weights_overlay (Q8_0 form)
     [[nodiscard]] const std::uint8_t* dev(const std::string& name) const { return weights.at(name).p; }
@@ -1038,6 +1094,14 @@ struct DevicePrefill::Impl {
         return reinterpret_cast<const std::uint16_t*>(weights.at(name).p);
     }
 };
+
+namespace {
+
+const char* expert_kind_tensor(const std::string& kind) {
+    return kind == "gate" ? "ffn_gate_exps.weight" : kind == "up" ? "ffn_up_exps.weight" : "ffn_down_exps.weight";
+}
+
+}  // namespace
 
 DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOptions& requested) : impl_(std::make_unique<Impl>()) {
     const auto t_load = std::chrono::steady_clock::now();
@@ -1456,6 +1520,13 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     }
     m.rebuild_dense_classes();
     check(hipStreamSynchronize(m.stream), "setup");
+    {  // W4A4 step tables at load (STRIX_DS41_W4A4_STEPS_AT_LOAD): before the warm-up, whose rows never reach the threshold
+        const std::string why = m.prebuild_w4a4_steps([&m](std::uint32_t layer, const char* kind) {
+            return m.dev("blk." + std::to_string(layer) + "." + expert_kind_tensor(kind));
+        });
+        if (!why.empty() && ::strix::moe_core::expert_gemm::override_from_env() == ::strix::moe_core::expert_gemm::Override::w4a4)
+            std::fprintf(stderr, "ds41 prefill: W4A4 step tables not built at load (%s); each layer's first W4A4 pass searches it\n", why.c_str());
+    }
     if (options.warmup_rows != 0U) {  // one run of a dummy prompt (first launches, scratch first touch); the next run starts fresh
         const std::uint32_t n = std::min<std::uint32_t>(options.warmup_rows, options.max_rows != 0U ? options.max_rows : options.max_positions);
         std::vector<std::uint32_t> dummy(n);
@@ -1527,14 +1598,6 @@ std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path& ggu
 }
 std::string DevicePrefill::overlay_description() const { return impl_->overlay ? impl_->overlay->describe() : std::string{}; }
 std::filesystem::path DevicePrefill::overlay_path() const { return impl_->overlay ? impl_->overlay->path() : std::filesystem::path{}; }
-
-namespace {
-
-const char* expert_kind_tensor(const std::string& kind) {
-    return kind == "gate" ? "ffn_gate_exps.weight" : kind == "up" ? "ffn_up_exps.weight" : "ffn_down_exps.weight";
-}
-
-}  // namespace
 
 DevicePrefill::DraftSeed DevicePrefill::draft_seed() const noexcept {
     const auto& m = *impl_;
@@ -2000,7 +2063,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
     auto deferred = snapshots.release_if_admitted(admitted, m.snap_next);
     if (!admitted || !d1_w4a4) {  // W4A4 is not this request's route: the pair holds none of its memory
         m.w4a4_pair_mask = 0U;
-        if (m.w4a4_routed) m.w4a4_routed->release(m.stream);
+        if (m.w4a4_routed) m.w4a4_routed->release(m.stream, !ds41::w4a4_cache::memory_short(w4a4_memory));
     }
     if (!admitted) {
         std::fprintf(stderr, "deepseek41 D1: %zu prompt tokens, no paired D1 admission (this rank: %s%s; peer: %s); previous prefill route\n",
@@ -2044,7 +2107,7 @@ PrefillResult DevicePrefill::run_full_prompt(std::span<const std::uint32_t> toke
         m.w4a4_pair_mask = w4a4_pair ? mine[3] : 0U;
         m.w4a4_pair_min_rows = w4a4_pair ? w4a4_min : 0U;
         m.w4a4_pair_down = w4a4_pair ? mine[5] : 0U;
-        if (!w4a4_pair && m.w4a4_routed) m.w4a4_routed->release(m.stream);
+        if (!w4a4_pair && m.w4a4_routed) m.w4a4_routed->release(m.stream, !ds41::w4a4_cache::memory_short(w4a4_memory));
     }
     // The vote admits this request only: a later run / extend outside this route (an explicit arm of the quality runner,
     // a group pass) declines W4A4 again instead of inheriting the agreement. The memory stays (resident codes).
@@ -3606,6 +3669,9 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     // deltas and sums (enqueue_quantize_a8's bits, from the same values it stores) instead of a separate pass
                     const bool fast_o_a = m.options.fp16_fast && m.fp16_at(8U, layer, n);
                     const bool o_a8_fused = !fast_o_a && !m.bf16_at(layer) && !m.fast_attn_at(layer) && prefill_o_a8_fused();
+                    // ds41-attn-bf16flash-v1: the chunk's flash calls, one per run of windows (ds41_flash_runs.hpp)
+                    std::vector<ds41::flash_runs::Run> flash_runs;
+                    std::vector<attn::hip::AttentionView> flash_views;
                     // this rank's windows of the chunk in local order (a chunk starts at a window; a group pass has one chunk): the
                     // window's rows, its window number in the run (candidate slot), and the member whose state it uses
                     for (std::size_t jw = grp != nullptr ? 0U : r0 / W; jw < mine_wins.size() && wins[mine_wins[jw]].lrow0 < r0 + n; ++jw) {
@@ -3698,7 +3764,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             if (v.ring16 == nullptr || (r.ratio != 0U && v.kv16 == nullptr))
                                 throw std::logic_error("ds41-attn-bf16flash-v1: missing mirror of the window's sequence");
                             if (q16_chunk) v.q16 = reinterpret_cast<const std::uint16_t*>(q_bank(r0)) + std::size_t{w0 - r0} * QL;
-                            attn::hip::enqueue_attention_flash_prefill(v, ls);
+                            // one call per run of the chunk's windows, after the lanes join (ds41_flash_runs.hpp)
+                            if (ds41::flash_runs::append(flash_runs, win.seg, w0, Rw, static_cast<std::uint32_t>(jw))) flash_views.push_back(v);
                             if (!flash_reported) {
                                 std::fprintf(stderr, "deepseek41 prefill effective attention: ds41-attn-bf16flash-v1 q16=%d\n", q16_chunk ? 1 : 0);
                                 flash_reported = true;
@@ -3710,6 +3777,16 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                     for (auto& ln : m.lanes) {
                         check(hipEventRecord(ln.done, ln.stream), "lane done");
                         check(hipStreamWaitEvent(st, ln.done, 0), "chunk join");
+                    }
+                    // every window's index list is in: the chunk's flash attention, one call per run (the runs share the
+                    // chunk-sized partial in stream order)
+                    for (std::size_t k = 0; k < flash_runs.size(); ++k) {
+                        attn::hip::AttentionView fv = flash_views[k];
+                        fv.rows = flash_runs[k].rows;
+                        fv.partial = m.flash_partial.p;
+                        fv.tickets = nullptr;
+                        if (fv.rows > m.options.chunk_rows) throw std::logic_error("ds41-attn-bf16flash-v1: a flash run exceeds the chunk partial");
+                        attn::hip::enqueue_attention_flash_prefill(fv, st);
                     }
                     mark_part(3);
                     drain_windows(2U);

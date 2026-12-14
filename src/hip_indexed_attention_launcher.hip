@@ -6616,10 +6616,14 @@ void qsa_union_stats_end(unsigned layer, hipStream_t stream) {
     qsa_fast::UnionStatsResult result{};
     check_hip(hipMemcpyAsync(&result, d.result, sizeof(result), hipMemcpyDeviceToHost, stream), "QSA union stats copy");
     check_hip(hipStreamSynchronize(stream), "QSA union stats completion");
-    std::fprintf(stderr, "qpf2k qsa union stats layer %u rows %llu tiles %llu per_row_blocks %.3f union_blocks mean %.3f p50 %u p90 %u max %u chunks %llu padded %llu\n",
+    // tile_inflation: compute steps of the tile height that ran against two tiles of half its height over the same rows
+    // (strix::QsaAttendTileWork: 2 chunks / half_chunks, >= 1). Under STRIX_PREFILL_QSA_ATTEND_TR8=1 it is the TR=8 / TR=4
+    // attend compute ratio; the chunk fetch ratio is half of it.
+    std::fprintf(stderr, "qpf2k qsa union stats layer %u rows %llu tiles %llu per_row_blocks %.3f union_blocks mean %.3f p50 %u p90 %u max %u chunks %llu padded %llu half_chunks %llu tile_inflation %.4f\n",
         layer, result.rows, result.tiles, result.rows ? static_cast<double>(result.per_row_blocks) / static_cast<double>(result.rows) : 0.0,
         result.tiles ? static_cast<double>(result.blocks) / static_cast<double>(result.tiles) : 0.0,
-        result.p50, result.p90, result.maximum, result.chunks, result.padded);
+        result.p50, result.p90, result.maximum, result.chunks, result.padded, result.half_chunks,
+        result.half_chunks ? 2.0 * static_cast<double>(result.chunks) / static_cast<double>(result.half_chunks) : 0.0);
 }
 unsigned qsa_union_cap_for_launch() {
     const auto cap = qsa_union_cap_active();
@@ -6675,18 +6679,26 @@ bool qsa_fast_kv_pair_enabled() {
     static const bool enabled = strix::envcfg::flag("STRIX_QSA_FAST_KV_PAIR", false);
     return enabled;
 }
-// KV source of the batched four-row attend (attn_core/selected_flash_kv_tiled.hpp). STRIX_QSA_ATTEND_KV_TILED=1 reads
+// KV source of the batched four-row attend (attn_core/selected_flash_kv_tiled.hpp). STRIX_QSA_ATTEND_KV_TILED reads
 // a per-call block-tiled image of the batch's BF16 KV prefix (EXACT schedule: the staged tiles are the row source's;
-// default 0; off under the baseline, STRIX_QPF2K_DEFAULTS=0 and GSQ checkpoints, as STRIX_QSA_INDEX_PAIRED). The
-// governed option qsa_kv_f16v (STRIX_PREFILL_QSA_KV_F16V=1, identity qsa-kvf16v-v1) reads the image with FP16 V.
+// default ON (Qwen4 32K: same logits and state hash b3670cfe2ccf); =0 restores the row source; off under the baseline,
+// STRIX_QPF2K_DEFAULTS=0 and GSQ checkpoints, as STRIX_QSA_INDEX_PAIRED; without the memory for the image the row
+// attend runs, same bits). The governed option qsa_kv_f16v (STRIX_PREFILL_QSA_KV_F16V=1, identity qsa-kvf16v-v1) reads
+// the image with FP16 V.
+bool qsa_attend_kv_tiled_explicit() {
+    static const bool set = strix::envcfg::lookup_unrecorded("STRIX_QSA_ATTEND_KV_TILED") != nullptr;
+    return set;
+}
 strix::attn_core::selected_flash_kv::Source qsa_attend_kv_source() {
-    static const bool requested = strix::envcfg::flag("STRIX_QSA_ATTEND_KV_TILED", false);
+    static const bool requested = strix::envcfg::flag("STRIX_QSA_ATTEND_KV_TILED", true);
     const bool tiled = requested && qpf2k::long_context_item_enabled("STRIX_QSA_ATTEND_KV_TILED");
     return strix::attn_core::selected_flash_kv::requested_source(tiled, prefill_option_enabled(PrefillOption::qsa_kv_f16v));
 }
 // A requested image that the launched attend form does not read: said once, so a run cannot pass for the image.
 void qsa_attend_kv_declined(strix::attn_core::selected_flash_kv::Source request, strix::attn_core::selected_flash_kv::AttendDecline why) {
     namespace kvs = strix::attn_core::selected_flash_kv;
+    // The code default (unset) is not a request: a form without the image loaders runs the rows without a decline.
+    if (request == kvs::Source::tiled_bf16 && !qsa_attend_kv_tiled_explicit()) return;
     static const bool noted = [=] {
         const bool f16v = request == kvs::Source::tiled_f16v;
         return strix::profile::record_decline({f16v ? "STRIX_PREFILL_QSA_KV_F16V" : "STRIX_QSA_ATTEND_KV_TILED", "1", "rows_bf16",

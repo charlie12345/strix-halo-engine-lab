@@ -180,6 +180,14 @@ prompt attention (`pf_mha`) remains limited to one slot. With multiple slots the
 prompt attention and reports the reason. An explicit `STRIX_HY4_PF_MHA=1` is refused at startup.
 The single-slot serial route accepts seeded sampling. Logit transforms require a cohort route.
 
+One-slot serving resolves the FAST prompt-window cells (`prompt_rows`, `pf_mha`) at the longest prompt of
+their gate band (32,568 tokens on gfx1151) and chooses the prompt route per request: a prompt inside the
+band runs the prompt windows, as the rank binary does for it, and a longer prompt of a larger `--ctx` runs
+the verify rows. Before, a context beyond the band (the pack's `context_length` is the default) declined
+those cells for every request. EXACT, an explicit `--prompt-rows`, several slots, the layer pair and the
+tensor pair keep their resolution. `STRIX_HY4_SERVE_PROMPT_BAND=0` restores the resolution at the longest
+admitted prompt. Startup prints the band when it applies.
+
 On one node, DFly2 discovery and `--dfly FILE|beside|off` also apply with multiple slots.
 While one request is active the selector can use that slot's DFly2 arm. Each slot shares its own
 target KV with its draft layers and retains its last committed hidden row and sparse key selections.
@@ -213,7 +221,13 @@ restores the plain tensor lane alone. `--profile fast|turbo`, `--prompt-rows R` 
 one-node cells, as `--tp-rank` does: each rank runs the whole prompt in windows and every decode step is a
 tensor-parallel step. Startup prints `hy4 serve tp2 ... speculation=... [priced step_ms=... trip_ms=... gathers=...
 link=...] prompt=... head=...`. Tensor-parallel ranks
-refuse `STRIX_HY4_PROMPT_Q8_F16` and a rot-lut pack that covers the head. The
+refuse `STRIX_HY4_PROMPT_Q8_F16` and a rot-lut pack that covers the head.
+Under `--profile fast|turbo`, `STRIX_HY4_PF_ROUTER_WMMA=1` (lever `pf_router_wmma`, identity `router-f16-wmma-v1`)
+computes the prompt windows' MoE router logits on the shared dense FP16 WMMA core
+([`src/moe_core/router_f16_wmma.hpp`](../../../src/moe_core/router_f16_wmma.hpp)): an FP16 copy of each FP32
+`ffn_gate_inp` (3 MiB per layer) is made at load and a row whose FP16 product overflows is recomputed on the exact
+chain form. Selection, bias and weights are unchanged. The lever is explicit opt-in until its FAST gate and timing
+receipt; EXACT refuses it, and a router compacted by `STRIX_HY4_ROUTER_BF16=1` keeps the exact rows path. The
 [2026-12-11 results](../../../README.md#results) report a FAST TP2 HTTP device run
 on USB4 with token IDs matching `--no-mtp`. The evidence applies to the reported greedy workload.
 Sampled-request parity on the device pair and broader serving qualification remain pending.

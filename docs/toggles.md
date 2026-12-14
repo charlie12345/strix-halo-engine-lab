@@ -511,6 +511,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_HTTP_EAGER_SLOTS` | qwen | AUTO capacity; every slot built at start (0);... | [batched-decoding](engine/serving/serving.md#batched-decoding) |
 | `STRIX_MMX_LINEAR_V11` | minimax | 1 | [mm-linear-v11](optimizations.md#mm-linear-v11) |
 | `STRIX_MMX_PREFILL_PIPE_PAIR` | minimax | auto | [mm-pf-pipe-pair](optimizations.md#mm-pf-pipe-pair) |
+| `STRIX_MMX_PF_LDS_INPUT` | minimax | 1 | [mm-pf-lds-input](optimizations.md#mm-pf-lds-input) |
 | `STRIX_MM_XFER` | minimax | XFER on, PFX loaded, interleave on | [mm-routes](optimizations.md#mm-routes) |
 | `STRIX_MTP_JOINT_PLAN` | qwen | calibrated-c3 when STRIX_MTP_BATCH_JO... | [joint-plan-rule](engine/scheduling/joint-serving-windows.md#joint-plan-rule) |
 | `STRIX_MTP_JOINT_RULE_FILE` | qwen | calibrated-c3 when STRIX_MTP_BATCH_JO... | [joint-plan-rule](engine/scheduling/joint-serving-windows.md#joint-plan-rule) |
@@ -610,6 +611,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_GLM_PF_WIRE_BF16` | glm | on under FAST and TURBO on the two-rank pair | [glm-pf-wire-bf16](optimizations.md#glm-pf-wire-bf16) |
 | `STRIX_GLM_TIERB` | glm | fused | [glm-attn-tierb-fused](optimizations.md#glm-attn-tierb-fused) |
 | `STRIX_IU4_ONE_SWEEP` | qwen (27B HIP) | 1 | [qwen27-hip-decode-step](optimizations.md#qwen27-hip-decode-step) |
+| `STRIX_LOOP_LORA_GROUP` | qwen (27B HIP) | 1 | [qwen27-hip-loop-lora-group](optimizations.md#qwen27-hip-loop-lora-group) |
 | `STRIX_LM_HEAD_COHORT_LEAN` | qwen | 1 | [qwen-lm-head-cohort-lean](optimizations.md#qwen-lm-head-cohort-lean) |
 | `STRIX_LM_HEAD_ROWS_LEAN` | qwen | 2 | [qwen-lm-head-rows-lean](optimizations.md#qwen-lm-head-rows-lean) |
 | `STRIX_MINIMAX_GU4_SCALAR` | minimax | ON (build time) | [mm-gu4](optimizations.md#mm-gu4) |

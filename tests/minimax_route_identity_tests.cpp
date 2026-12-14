@@ -114,6 +114,8 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/serve/replicated_cohort.hpp",
     "include/strix/serve/slot_windows.hpp",
     "src/spec/dspark/device/markov_cand_kernels.hpp",
+    "include/strix/spec/dspark/markov_cand_gate.hpp",  // included by markov_cand_kernels.hpp
+    "include/strix/spec/dspark/output_split.hpp",      // included by src/minimax/dspark/hip_minimax_dspark.hpp
     "src/spec/dspark/markov_wave_dot.hpp",
     "include/strix/qwen35/mtp/mtp_draft_discovery.hpp",
     "include/strix/spec/draft/drafter_discovery.hpp",
@@ -125,6 +127,8 @@ constexpr const char* exact_scope_files[] = {
     "src/spec/verify/row_rule.cpp",
     "src/ernie/hip/dspark/ernie_dspark_binding.hpp",
     "src/ernie/hip/dspark/ernie_dspark_device.hpp",
+    "src/spec/dspark/device/markov_cand_hinges.hpp",    // included by ernie_dspark_device.hpp
+    "include/strix/spec/dspark/markov_cand_plan.hpp",   // included by ernie_dspark_device.hpp
     "src/spec/dspark/device/tap_mean_device.hpp",
     "include/strix/spec/lookup/consensus_copy.hpp",
     "src/spec/lookup/consensus_copy.cpp",
@@ -718,12 +722,17 @@ void refreshed_selector_proofs() {
     struct Wiring { const char* id; const char* path; const char* required; };
     constexpr Wiring wiring[] = {
         {"serve-prefill-schedule", "src/minimax/serve/serve_runtime.cpp", "md::serve_pfx_default(cli)"},
+        // The rank binary's module default takes the same baseline rule from the resolver (minimax_defaults_tests).
+        {"serve-prefill-schedule", "apps/minimax_rank_main.cpp", "strix::minimax::defaults::rank_pfx_default(argv[3])"},
         {"serve-prefill-schedule", "src/minimax/serve/serve_runtime.cpp", "shared.policy.context_rows = long_contexts ? eng.capacity() : 0U"},
         {"serve-prefill-schedule", "src/minimax/serve/serve_runtime.cpp", "drafter_policy.max_rows = long_contexts ? eng.capacity() : opt.max_rows"},
         {"serve-cycle-pack", "include/strix/session/cycle_pack.hpp", R"("STRIX_SERVE_CYCLE_PACK", lever::Exactness::bitwise, false)"},
         {"prefill-pipe-n16", "src/minimax/moe/mmx_prefill.hip", "mode == 2 && !g_pipe_n16_pair"},
         {"prefill-pipe-n16", "src/minimax/moe/mmx_prefill.hip", R"(env_choice("STRIX_MMX_PREFILL_PIPE_N16", 0, {"0", "1", "auto"}))"},
         {"prefill-pipe-tail", "src/minimax/moe/mmx_prefill.hip", "v == 1U ? 0x7FU : v >> 1U"},
+        {"prefill-lds-input", "src/minimax/moe/mmx_prefill.hip", R"(env_choice("STRIX_MMX_PF_LDS_INPUT", 0, {"0", "1"}))"},
+        {"prefill-lds-input", "src/minimax/moe/mmx_prefill.hip", "if (attrs.localSizeBytes == 0) return true;"},
+        {"prefill-lds-input", "src/moe_core/grouped_core.hpp", "static_assert(!kLds || (MT == 8 && Tiles == 2)"},
         {"serve-conversation", "src/minimax/serve/minimax_lead.hpp", R"(flag("STRIX_MM_SERVE_CONVERSATION", false, strix::EnvFlagMatch::exact))"},
         {"serve-conversation", "src/minimax/serve/serve_runtime.cpp", "eng.set_unaligned_resume(conversation_agreed)"},
         // Default by slot count: one slot keeps the private lead (its lane speculator), two or more take the shared route.

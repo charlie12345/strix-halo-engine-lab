@@ -1779,6 +1779,31 @@ the decode app keeps 16-row windows unless `--wide-exact N`, the pair app keeps 
 - **Implementation / evidence:** [engine](../src/qwen35/hip/engine.hip), [IU4 dense core](../src/core/dense_linear_iu4.hpp),
   [row-block grid](../src/core/dense_iu4_rows.hpp), [options](../include/strix/qwen35/hip_engine.hpp)
 
+<a id="qwen27-hip-loop-lora-group"></a>
+
+### Qwen 27B HIP looped decode: grouped LoRA A projections
+
+**Engine:** `qwen` (27B dense, HIP, `--loop N` with a depth adapter). **Control:** `STRIX_LOOP_LORA_GROUP`.
+**Default:** 1.
+
+Three adapter sites of a layer read the same rows, the layer's input norm: the GDN projections qkv, b and a, or the
+attention projections q, k and v. Each site adds `B (A x)` to its own output. A one-row window (a decode step) runs the
+three A matrices as one stacked projection of that input and each B on its slice of the result, so the layer visit
+issues one A launch instead of three. The plan, the stacked matrix and the admission rule are shared host code
+(`include/strix/core/loop_lora_group.hpp`); the engine uploads the stacked rows once and binds its dense family.
+
+- **Preconditions:** A changed loop depth with a depth adapter; a one-row window; a layer with at least two adapter sites
+  on its input norm whose A matrices share the input width. Windows of more rows (prompt, verify) run site by site.
+- **Fallback notice:** None. The site-by-site form computes the same values.
+- **Exactness evidence:** The dense family computes each output row from that row's weights and the shared input, so a
+  stacked row holds the value of the single projection. `strix-loop-lora-group-tests` compares both forms bit for bit
+  in the family's summation order on the host. Device identity against `STRIX_LOOP_LORA_GROUP=0` (ids, logits and
+  per-pass state) is pending.
+- **Off switch:** STRIX_LOOP_LORA_GROUP=0 (one allocation and one A launch per site, as before).
+- **Measured gain:** None measured. The launch count drops by two per adapter layer visit.
+- **Implementation / evidence:** [plan](../include/strix/core/loop_lora_group.hpp),
+  [engine](../src/qwen35/hip/engine_decode.hip), [test](../tests/loop_lora_group_tests.cpp)
+
 <a id="qwen27-hip-fast-window"></a>
 
 ### Qwen 27B HIP: FAST and TURBO prefill with the 512-row window inside the gated bands
@@ -3747,7 +3772,72 @@ per draft instead of a full-vocabulary scan and host exchange per step.
 - **Exactness evidence:** Target verify is unchanged, so committed tokens equal plain greedy (ids == greedy on every gated session); top-C v2 payloads == v1 == CPU, including ties, +/-0 and NaN.
 - **Off switch:** STRIX_MM_MARKOV=full (C/H/TOPC: 1024/2048/v1)
 - **Measured gain:** ~1.7 ms saved per draft; DSpark median tok/s +1.1 to +1.6 % across json/code/English/Spanish prompts, acceptance unchanged
-- **Implementation / evidence:** [38-item resolver](../src/minimax/engine/mm_defaults.cpp), [rank gates](../apps/minimax_rank_main.cpp)
+- **Implementation / evidence:** [38-item resolver](../src/minimax/engine/mm_defaults.cpp), [rank gates](../apps/minimax_rank_main.cpp), [shared form resolver](../src/minimax/dspark/markov_form.hpp), [serve drafts](../src/minimax/serve/minimax_device_draft.hpp)
+- **Serve:** the pair server binds the same form for paired-head drafts (startup rank agreement of form, C, |H|, exchange and check; `rank R: MiniMax dspark markov ... blocks= fallbacks= checks=` at shutdown). The measured gain above is the rank CLI's; serve native timing is pending.
+
+<a id="mm-markov-device-gate"></a>
+
+### DSpark Markov device gate
+
+**Engine:** `minimax`. **Control:** `STRIX_MM_MARKOV_DEVICE_GATE`. **Default:** 1 (EXACT schedule; resolver item
+`markov_device_gate`, `STRIX_MM_BASELINE=1` resolves 0).
+
+With the candidate form and the device payload exchange, each drafted block waits on the host three times: after the
+top-C selection, for the two count arrays, and for the picks. With `=1` the shared gated chain kernels
+(`gated_cand_kernel` / `gated_pick_kernel`, [admission predicate](../include/strix/spec/dspark/markov_cand_gate.hpp))
+test both payloads' counts on the device. The counts then return with the picks, so the block has one copy and one
+wait.
+
+- **Preconditions:** `STRIX_MM_MARKOV=cand` (or `ab` sessions running cand) and `STRIX_MM_MARKOV_XCHG=device`. With the
+  host exchange the payload is already on the host, so the form stays `host` (reason `host-exchange`). The full chain
+  reports `full-chain`.
+- **Fallback notice:** A nonfinite base logit refuses the chain on both ranks at the same block (the gated kernels write
+  nothing). Both ranks return false after the single wait and run the full chain, as the host form does. Shutdown line:
+  `gate=device host-waits= refused=`.
+- **Exactness evidence:** The admitted chain uses the same kernel bodies, payload and order as the host form, so it
+  proposes the same drafts bit for bit. The target verifies every token. Host tests: the predicate equals the
+  incumbent decision on all 3^14 count patterns at three values of C, plus a two-rank protocol model. ISA: all 9
+  pre-existing candidate-chain kernels are identical. The two gated kernels have 0 scratch and 0 spills.
+- **Off switch:** `STRIX_MM_MARKOV_DEVICE_GATE=0` restores the host form. Any value other than 0 or 1 is refused.
+- **Measured gain:** pair decode +2 % together with the output-split drafter (EXACT, gfx1151 pair, same drafts).
+- **Implementation:** [form resolver](../src/minimax/dspark/markov_form.hpp), [CandMarkov::draft_gated](../src/minimax/dspark/markov_cand.hip).
+
+<a id="mm-dspark-tp2"></a>
+
+### DSpark output-split drafter (TP2)
+
+**Engine:** `minimax`. **Control:** `STRIX_MM_DSPARK_TP2` (`0`/`none`, `mlp`, `1`/`all`). **Default:** `all` (EXACT
+schedule; resolver item `dspark_tp2`, `STRIX_MM_BASELINE=1` resolves `none`).
+
+The 5-layer MXFP8 drafter body (1.72 GB) is replicated, so each rank reads all of it for every drafted block. With the
+split, rank r stores and reads only its half of the output rows of the split linears. One device exchange of the two
+`[rows][n]` halves, followed by two strided copies, rebuilds the full activation on both ranks
+([plan](../include/strix/spec/dspark/output_split.hpp)).
+
+| Set | Split kinds | Exchanges per layer | Weights read per rank and draft | Saved per rank |
+|---|---|---|---|---|
+| none | — | 0 | 1.72 GB | — |
+| mlp | gate, up, down | 2 (252 KiB sent at 7 rows) | 1.14 GB | 0.58 GB (−2.7 ms at 215 GB/s, floor) |
+| all | q, o, gate, up, down | 4 (448 KiB sent at 7 rows) | 0.88 GB | 0.84 GB (−3.9 ms at 215 GB/s, floor) |
+
+The saving also applies to device memory, per node.
+
+- **Preconditions:** Two ranks, the drafter's built-in MXFP8 linears (no `--dspark-exl3`; its hook carries whole
+  matrices), and block passes in lockstep (no `STRIX_MM_SERVE_SLOT_DRAFT` slot-owner drafts). `STRIX_MM_BASELINE=1`
+  resolves off. Both ranks agree the placement with one `peer2` before the upload. A mismatch aborts both ranks.
+- **Exactness evidence:** Every output element is still one rank's complete dot product of its own weight row, in the
+  kernel's own order. The gathered activations equal the replicated ones bit for bit, so the drafts are unchanged and
+  the target verifies every token. Host test: a replica of the kernels' lane order (chunk-16, xor butterfly), split vs
+  replicated, bitwise at 1, 7 and 32 rows on both ranks, with a negative control. ISA: all 89 drafter kernels are
+  identical, with no new kernel and no new device buffer (the halves use the pass's existing activation buffers).
+- **Cost:** 20 (all) or 10 (mlp) device exchanges per drafted block, plus 2 strided copies each. Whether they cost
+  less than the bytes they save depends on the link's small-message latency.
+- **Measured gain:** `all` on the gfx1151 pair: 840 MB less device memory per node and, with the Markov device gate,
+  pair decode +2 % (EXACT, same drafts). A configuration that does not meet the preconditions resolves `none` and
+  prints its reason (`world`, `linear-hook`, `rank-local-drafts`, `baseline`).
+- **Off switch:** `STRIX_MM_DSPARK_TP2=0` restores the replicated drafter. Any value other than those listed is refused.
+- **Implementation:** [drafter](../src/minimax/dspark/hip_minimax_dspark.hip) (`gather_halves`, `split_linear`), serve
+  startup ([serve_runtime.cpp](../src/minimax/serve/serve_runtime.cpp)), rank CLI spec sessions.
 
 <a id="mm-pf-core-v4"></a>
 
@@ -3899,6 +3989,43 @@ LDS stage, one barrier per k tile. Rows beyond the last full band keep the PIPE 
 - **Off switch:** `STRIX_MMX_PREFILL_DENSE_BAND=0` (default)
 - **Measured gain:** None that clears noise, so it stays opt-in. Kernel bench at T4096 (band vs PIPE, interleaved): band 4 q -0.9 %, o -3.9 %, q+k+v -1.3 %, k+v +5.7 %; band 8 is slower (+2.3 to +13.6 %). TP2 32K TTFT, band 4 vs PIPE: -1.05 % (band first) and -0.57 % (PIPE first), mean -0.8 %, below the ±3 % single-run spread; band 8 +0.6 % (one pair). Default flip needs more pairs.
 - **Implementation / evidence:** [kernel](../src/moe_core/grouped_core.hpp), [dispatch](../src/minimax/moe/mmx_prefill.hip), [bench tests](../tests/hip_mmx_moe_bench.hip)
+
+<a id="mm-pf-lds-input"></a>
+
+### Prefill MT8 PIPE input rows staged in LDS
+
+**Engine:** `minimax`. **Control:** `STRIX_MMX_PF_LDS_INPUT`. **Default:** 1 (resolver item `pf_lds_input`;
+`STRIX_MM_BASELINE=1` resolves 0, and the kernel library's own default without the resolver stays 0).
+
+The four waves of an MT8 PIPE CTA cover different output columns of the same 128 rows, so without the stage each
+wave loads the same eight A row tiles of every K step from global memory. With the switch on, the CTA loads them once:
+each of the 128 threads loads one 32-byte row of the next K step and stores it into an 8 KiB LDS double buffer; the
+waves read their fragments from LDS (bank 0 before the weight decode, bank 1 after bank 0's WMMAs). There is one
+LDS-only barrier per K step, so global prefetches stay in flight across it. The two 16-byte halves of a row are kept in
+two planes, so every LDS access of a wave touches consecutive 16-byte slots (no bank conflicts; lanes 16-31 read the
+same slots as lanes 0-15). Applies to the unpaired CTAs of `dq_pipe_pair_kernel` and `dq_pipe_kernel` (device plan)
+and to `dense_pipe_fused_kernel<8>`. The paired bands, N16, the PIPE_TAIL instantiations and the host-plan kernels keep
+the global loads.
+
+- **Preconditions:** v4 prefill core with PIPE (the default) and the device plan; values 0 or 1; restart both ranks.
+- **Resources (gfx1151):** LDS 8 KiB per CTA (the pair kernel's exchange grows from 4 to 8 KiB and also holds the
+  stage; the dense kernel reuses its 8 KiB drain). VGPRs with clang 23: pair kernel 233 (incumbent 239-247), unpaired
+  kernel 224 (239-247), dense kernel 213-221 (239-247); no scratch and no spills, occupancy 6 (Packed dense: 7). The CI
+  image's ROCm 7.2.4 compiler builds the staged dense kernel without scratch (212-229 VGPRs). There, the staged pair and
+  unpaired kernels keep the incumbent's spill (48 B / 28 spills; 60 B / 30 spills against the incumbent's 56 B / 31). Their
+  allowance lines carry these values. A staged kernel that needs scratch is declined at its first launch
+  (`strix-decline/v1`, origin backend), and the incumbent kernel runs.
+- **Exactness evidence:** Pure data movement: same fragments, WMMA chain and stores. Host test
+  `strix-moe-pipe-input-stage-tests` checks that the copy covers every byte once and that fragments equal the global
+  loads byte for byte. It also checks that the schedule never reads a buffer in the barrier phase that writes it, and
+  that the LDS accesses are free of bank conflicts (a row-major negative control is caught). With the switch off, the
+  kernels are ISA-identical per function to the incumbent build. Native device-bench arms: `test_prefill_device` `*.lds`
+  and `test_prefill_dense` `lds` (both arms bitwise equal).
+- **Off switch:** `STRIX_MMX_PF_LDS_INPUT=0` restores the global loads.
+- **Measured gain:** EXACT, gfx1151 pair prefill of 2 x 32.5K tokens: -581 ms.
+- **Implementation / evidence:** [stage map](../src/moe_core/pipe_input_stage.hpp), [kernel](../src/moe_core/grouped_core.hpp),
+  [dispatch](../src/minimax/moe/mmx_prefill.hip), [host test](../tests/moe_pipe_input_stage_tests.cpp),
+  [bench tests](../tests/hip_mmx_moe_bench.hip)
 
 <a id="core-iu4-wscale-defer"></a>
 
@@ -8334,7 +8461,7 @@ selection steps are in the [Qwen4 model guide](models/qwen4-35b-a3b.md).
 | <a id="qwen4-udplus-pack"></a> **Qwen4 UD+5 comparison pack**. The format keeps Q4_K routed gate/up in blocks 0–23. Admission uses tensor types. | `Supply a GGUF admitted as qwen4-udplus-q5ple-v1`<br>Supply the Q8_0 pack. | **TURBO-class comparison pack, unqualified.** Explicit asset. An explicit weight selection bypasses G5 substitution under the HIP launcher preset. | allin50 base | pending integrated run |
 | <a id="qwen4-g5-conversion"></a> **Qwen4 G5 conversion recipe**. Quantizes earlier routed gate/up from BF16 and copies later gate/up and all down from the checked source pack. | `--recipe tools/qwen4/recipes/g5.json --recipe-source GGUF` / `or --expert-raise gate_up:q5_k@0-23 with --reuse GGUF`<br>Omit `--recipe` or `--expert-raise` when building the incumbent pack. | **TURBO pack tooling.** Explicit build option. The G5 recipe is available with the recipe-capable converter. | allin50 plus recipe candidate | pending integrated run |
 | <a id="qwen4-q8hc-recipe"></a> **Qwen4 Q8HC quality recipe**. Creates qwen4-strix-q8hc-v1 with Q8_0 dense weights, experts, indexer and PLE, BF16 HC mixers, and F32 auxiliaries. | `--recipe tools/qwen4/recipes/q8hc.json`<br>Choose the existing pack instead. | **FAST quality candidate.** Explicit converter recipe and explicit asset selection. | candidate bundle | pending integrated run |
-| <a id="qwen4-ple-table-storage"></a> **Qwen4 Q8_0 PLE table**. Stores the PLE n-gram lookup table in Q8_0. Repack converts the BF16 table in an existing GGUF and keeps the remaining tensors. | `--ple-type q8_0` / `--repack-ple PACK`<br>Omit the PLE table override. | **Pack construction and qualification.** Explicit pack construction. Legacy pack formats stay selected by their pack recipe. | candidate bundle | pending integrated run |
+| <a id="qwen4-ple-table-storage"></a> **Qwen4 Q8_0 PLE table**. Stores the PLE n-gram lookup table in Q8_0. Repack stores the table from BF16 values, those of the pack or of `--ple-source`, a file of the same checkpoint, and keeps the remaining tensors. Tensor types admit the G5 and UD+5 packs with this table as qwen4-udplus-g5-q8ple-v1 and qwen4-udplus-q8ple-v1. | `--ple-type q8_0` / `--repack-ple PACK [--ple-source BF16_FILE]`<br>Omit the PLE table override. | **Pack construction and qualification.** Explicit pack construction. Legacy pack formats stay selected by their pack recipe. | candidate bundle | pending integrated run |
 | <a id="qwen4-ple-projection-storage"></a> **Qwen4 Q8_0 PLE projections**. Stores the PLE key and value projection weights as Q8_0 on an opt-in TURBO candidate. The PLE table has its own setting. | `--ple-proj-q8`<br>Omit `--ple-proj-q`8. | **Pack construction and qualification.** Off. The legacy Q8_0 and Q4_K packs use BF16 PLE projections by default. | candidate bundle | pending integrated run |
 | <a id="qwen4-dense-bf16-storage"></a> **Qwen4 dense BF16 weights**. Keeps eligible dense matrices in BF16 while the routed experts keep the selected quantized types. | `--dense-bf16`<br>Omit `--dense-bf`16. | **Pack construction and qualification.** Off on legacy packs that otherwise quantize the dense weights. | candidate bundle | pending integrated run |
 | <a id="qwen4-expert-storage-overrides"></a> **Qwen4 expert role overrides**. Quantizes routed gate/up or down from the release as Q5_K, Q6_K or Q8_0 in the selected blocks. The converter rejects overlapping overrides. | `--expert-raise ROLE:TYPE[@LO-HI]`<br>Omit `--expert-raise`. | **Pack construction and qualification.** Explicit. Omitted roles and blocks follow the selected pack and source. | allin50 base | pending integrated run |

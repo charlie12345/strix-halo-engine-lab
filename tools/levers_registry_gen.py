@@ -58,6 +58,26 @@ SITE_TIERS = {
     "STRIX_H3_TE_UPLOAD_BATCH": "exact",
     # Widen the two Q4_K header fields once per K256 in the existing FP16 tile.
     "STRIX_QPF2K_MOE_REUSE_SCALES": "exact",
+    # docs/engine/shared-cores.md: two row tiles per wave on the Q8_0 x A8 dense core's 16-tile CTA columns; every chain
+    # keeps its operands and ascending k order (per-kernel ISA identity of the one-row-tile kernels). Default off.
+    "STRIX_F16_Q8A8_ROWS2": "exact",
+    # docs/engine/shared-cores.md: the A operand staged once per CTA stage in LDS (core kStageA), its 4 x 4 wave form and
+    # the column-fast grid of the staged forms; every chain keeps its operands and order. STAGE_A alone is default off;
+    # ROWS4 (which implies the A stage) and COLFAST are default on, =0 restores the one-row-tile form / rows-fast grid.
+    "STRIX_F16_Q8A8_STAGE_A": "exact",
+    "STRIX_F16_Q8A8_ROWS4": "exact",
+    "STRIX_F16_Q8A8_COLFAST": "exact",
+    # docs/engine/shared-cores.md: the 32-k weight and A stages of the staged forms (30,720 bytes of LDS; value 2 issues
+    # the next stage's loads after the WMMAs) and the per-launch grid rule; the same loads, decodes and chains. Default off.
+    "STRIX_F16_Q8A8_STAGE32": "exact",
+    "STRIX_F16_Q8A8_COLFAST_AUTO": "exact",
+    # docs/engine/shared-cores.md: the 64-k kRows4 form with the next stage's loads issued with no branch around them
+    # (the core's kStageHold: no weight-load wait ahead of the WMMAs); the same loads, decodes and chains. Default on,
+    # =0 keeps the kRows4 kernel.
+    "STRIX_F16_Q8A8_STAGE_HOLD": "exact",
+    # docs/engine/prefill/routed-moe-organizations.md: the pinned core2 down values run the same body without the
+    # occupancy pin (one include, same bits; register allocation and residency only). Default off.
+    "STRIX_QPF2K_MOE_UNPIN": "exact",
     # docs/engine/prefill/known-input-windows.md: one launch for the whole 64-row groups of the all-Q8 GDN gates, same
     # kernel body and per-row chains (tests/q8_grouped_rows_tests.cpp). Default on, =0 keeps the per-group launches.
     "STRIX_GDN_Q8_GATES_GROUPED": "exact",
@@ -66,12 +86,43 @@ SITE_TIERS = {
     "STRIX_QPF2K_HC_PROJ_TILE": "exact",
     # All slot FMAs, BF16 round trips and the global validation boundary are preserved.
     "STRIX_CUDA_MOE_COMMIT_INJECT": "exact",
+    # docs/optimizations.md#mm-markov-device-gate: where the MiniMax candidate Markov chain's admission is decided (host
+    # waits or a device test of the same counts); the same drafts bit for bit (tests/minimax_dspark_tp2_tests.cpp).
+    "STRIX_MM_MARKOV_DEVICE_GATE": "exact",
+    # docs/optimizations.md#mm-dspark-tp2: output-split placement of the MiniMax drafter's dense linears over the pair;
+    # every output is still one rank's whole dot product in the kernel's order, so the drafts are unchanged bit for bit.
+    "STRIX_MM_DSPARK_TP2": "exact",
+    # docs/models/deepseek-v4.1/dspark-drafter.md: where the candidate Markov chain's admission is decided (host wait or
+    # device test of the same counts); the same drafts bit for bit (tests/dspark_markov_gate_tests.cpp). Default on, =0 host.
+    "STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE": "exact",
+    # Draft-only identities: the target verifies every drafted row, so served ids are the exact path's whatever the
+    # drafts (tests/dspark_shortlist_domain_tests.cpp, tests/dspark_markov_cand_plan_tests.cpp,
+    # tests/ernie_dspark_tests.cpp). The DS41 shortlist is on by default (=0 restores the full head); the ERNIE chain
+    # stays opt-in (default off), acceptance and timing receipts pending.
+    # docs/models/deepseek-v4.1/dspark-drafter.md: the DSpark shortlist head (static + control + prompt/stream slots).
+    "STRIX_DS41_DSPARK_SHORTLIST": "exact",
+    "STRIX_DS41_DSPARK_SHORTLIST_ROWS": "exact",
+    "STRIX_DS41_DSPARK_SHORTLIST_SLOTS": "exact",
+    # docs/models/ernie-5.5-flash-preview/engine-bind.md: the device candidate Markov chain of the ERNIE DSpark readout.
+    "STRIX_ERNIE_DSPARK_MARKOV_CAND": "exact",
+    "STRIX_ERNIE_DSPARK_MARKOV_C": "exact",
+    "STRIX_ERNIE_DSPARK_MARKOV_H": "exact",
     # Only a scheduling choice inside the existing BF16 rowgroup identity.
     "STRIX_CUDA_ROWGROUP_PAIRED": "exact",
+    # docs/optimizations.md#mm-pf-lds-input: the MT8 PIPE A rows staged once per CTA in LDS; same fragments, K chains
+    # and stores (tests/moe_pipe_input_stage_tests.cpp; incumbent kernels ISA-identical). Raw default 0; the MiniMax
+    # resolver (pf_lds_input) exports 1, STRIX_MM_BASELINE=1 or =0 restores the global loads.
+    "STRIX_MMX_PF_LDS_INPUT": "exact",
     # docs/architecture/backend-intel.md. Opt-in scheduling only, native qualification pending.
     "STRIX_INTEL_REFERENCE_BATCH": "exact",
     "STRIX_INTEL_REFERENCE_REUSE": "exact",
     "STRIX_INTEL_GATHER_IMAGE_BYTES": "exact",
+    # docs/models/deepseek-v4.1/dspark-drafter.md: chained 2-block DSpark windows, opt-in (default 0). Only which drafts
+    # the target verifies changes; every served token is the target's greedy token (tests/ds41_dspark_tests.cpp).
+    "STRIX_DS41_DSPARK_CHAIN2": "exact",
+    "STRIX_DS41_DSPARK_CHAIN2_MIN_SURV": "exact",
+    "STRIX_DS41_DSPARK_CHAIN2_CTX": "exact",
+    "STRIX_DS41_DSPARK_CHAIN2_COSTS": "exact",
     # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.
     "STRIX_GLM_PF_WIRE_BF16": "fast",
     # docs/engine/prefill/moe-swiglu-h.md: FP16 SwiGLU h with a per-(row, slot, tile) exponent; image words differ from
@@ -239,6 +290,7 @@ SITE_TIERS = {
     "STRIX_HYBRID_ROT_LUT_CHECKPOINT": "fast",
     "STRIX_HYBRID_ROT_LUT_PACK_ID": "fast",
     "STRIX_HYBRID_ROT_LUT_ROLES": "fast",
+    "STRIX_HYBRID_ROT_LUT_ROUTED": "turbo",
     "STRIX_HYBRID_ROT_LUT_WIDE": "fast",
     # The explicit candidate arm under the EXACT / quality profile: the run then has the pack's identity, not EXACT.
     "STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN": "fast",

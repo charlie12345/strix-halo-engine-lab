@@ -107,6 +107,13 @@ inline constexpr sp::Lever table[] = {
      .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
      .source = "Explicit tiled Q8_0 FP16-operand projections in prompt windows (one node, layer pair stages); quality and timing pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "q8-prompt-f16-v1"}}}, .omit_builtin_ladder = true},
+    // FAST router-f16-wmma-v1: the prompt windows' MoE router logits (FP32 ffn_gate_inp, 512 x 3072) on the shared dense
+    // FP16 WMMA core (moe_core/router_f16_wmma.hpp) instead of the exact FP32 dense rows chains; overflow rows recompute
+    // on the exact chain form. Selection, bias and weights unchanged. Explicit opt-in until its gate and timing receipt.
+    {.name = "pf_router_wmma", .env = "STRIX_HY4_PF_ROUTER_WMMA", .option = "", .value = {}, .builtin = "0",
+     .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
+     .source = "Explicit MoE router logits of prompt windows on the shared FP16 WMMA core; quality and timing pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "router-f16-wmma-v1"}}}, .omit_builtin_ladder = true},
 };
 
 // decode_iu4 data: the pack of a GGUF part is the part's path + this suffix; a tensor's class is the name between
@@ -463,6 +470,43 @@ struct Resolved {
                        (where.empty() ? std::string(": no gate receipt yet") : "; qualified only for " + where);
     }
     return out;
+}
+
+// A persistent forward (the one-slot server) serves every prompt up to its context, but the prompt-window cells are
+// qualified per prompt band. Resolving at the longest admitted prompt declined them for EVERY request once the context
+// passed the band (the pack's context_length by default), so a short prompt ran the verify rows the rank never runs for
+// it. The server instead resolves at the band's longest prompt and sends a longer request through the verify rows
+// (the route the rank resolves for that prompt): prompt_window_band is that bound, from the gate rows.
+[[nodiscard]] constexpr std::uint64_t prompt_window_band(Device device, Topology topology,
+                                                         std::span<const Qualified> rows = qualified) noexcept {
+    std::uint64_t band = 0;
+    for (const auto& q : rows)
+        if (q.device == device && q.topology == topology && q.gate.lever == std::string_view("prompt_rows") &&
+            q.gate.max_prompt_tokens != kNoPromptBound && q.gate.max_prompt_tokens > band)
+            band = q.gate.max_prompt_tokens;
+    return band;
+}
+// The cells whose only reader is the prompt-window owner (Forward::prefill): a request that takes the verify rows runs
+// none of them, whatever the forward was built with.
+[[nodiscard]] constexpr bool prompt_window_cell(std::string_view lever) noexcept {
+    return lever == "prompt_rows" || lever == "pf_mha";
+}
+// True when the two resolutions (same inputs, two prompt lengths) agree on every cell outside the prompt windows and
+// differ in at least one prompt-window cell: only then may the band's resolution stand in for the longer prompt's.
+[[nodiscard]] inline bool differs_only_in_prompt_windows(const Resolved& longest, const Resolved& banded) {
+    const auto& a = longest.resolution.entries;
+    const auto& b = banded.resolution.entries;
+    if (a.size() != b.size() || longest.resolution.profile != banded.resolution.profile ||
+        longest.prefill_expert_a8 != banded.prefill_expert_a8 || longest.prefill_moe_w4a4 != banded.prefill_moe_w4a4)
+        return false;
+    bool windows = false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i].lever->name != b[i].lever->name) return false;
+        if (a[i].value == b[i].value) continue;
+        if (!prompt_window_cell(a[i].lever->name)) return false;
+        windows = true;
+    }
+    return windows;
 }
 
 // Why the FAST pf_mha cell does not run although the tier asked for it: several slots share the forward (Regime::slots).

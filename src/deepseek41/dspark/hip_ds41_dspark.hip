@@ -6,6 +6,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_batch_plan.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_shortlist.hpp"
 #include "strix/hip_stream_readback.hpp"
 #include <iostream>
 
@@ -19,6 +20,7 @@
 #include "strix/hip_ds41_formats.hpp"
 
 #include "../../spec/dspark/device/markov_cand_kernels.hpp"
+#include "strix/spec/dspark/markov_cand_gate.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,6 +34,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace strix::ds41::dspark {
 namespace {
@@ -40,6 +43,7 @@ void check(hipError_t status, const char* what) {
     ::strix::hip_check_prefixed("ds41 dspark: ", status, what);
 }
 namespace mc = ::strix::dspark::markov_cand;
+namespace gate = ::strix::spec::dspark::markov_gate;
 namespace hc_core = ::strix::core::hc;
 using HcForm = hc_core::PackedForm<hc_core::DeclaredArithmetic, hc_core::PackedInput::raw_with_squares, sinkhorn_iterations>;
 using HcBlock = hc_core::PackedBlock<HcForm, hidden, sum_chunk>;
@@ -582,6 +586,107 @@ struct DeviceDrafter::Impl {
         Buffer<mc::Cand> cand;
         std::array<std::uint32_t, 2U * block_size> counts{};  // both payloads' row counts (the fallback decision)
     } cs;
+    // STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE (markov_cand_gate.hpp Form::device; default 1, 0 = host form; read at construction): with one
+    // rank the candidate chain decides its admission on the device and the counts ride the draft's reply in pinned host
+    // words (2 x block_size per draft or lane); a refused chain (a nonfinite head logit) is redone with the full chain
+    // after that reply. The drafts equal the host form's bit for bit; no device memory is added.
+    bool gate_requested = gate::parse_switch(::strix::levers::raw("STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE"),
+                                             "STRIX_DS41_DSPARK_MARKOV_DEVICE_GATE", true);
+    struct PinnedCounts {
+        std::uint32_t* words = nullptr;
+        std::size_t slots = 0;  // 2 x block_size words each
+        PinnedCounts() = default;
+        PinnedCounts(const PinnedCounts&) = delete;
+        PinnedCounts& operator=(const PinnedCounts&) = delete;
+        ~PinnedCounts() {
+            if (words) (void)hipHostFree(words);
+        }
+        // Callers grow it only between draft calls (every earlier copy into it is complete).
+        void reserve(std::size_t n) {
+            if (n <= slots) return;
+            if (words) check(hipHostFree(words), "markov gate counts free");
+            words = nullptr;
+            slots = 0;
+            check(hipHostMalloc(reinterpret_cast<void**>(&words), n * 2U * block_size * sizeof(std::uint32_t), hipHostMallocDefault),
+                  "markov gate counts");
+            slots = n;
+        }
+        [[nodiscard]] std::uint32_t* slot(std::size_t i) const { return words + i * 2U * block_size; }
+        [[nodiscard]] bool admitted(std::size_t i, std::uint32_t chained, std::uint32_t C) const {
+            return gate::admitted(slot(i), slot(i) + block_size, chained, C);
+        }
+    } gate_counts;
+    DeviceDrafter::MarkovGateStats gstats;
+    // STRIX_DS41_DSPARK_SHORTLIST (ds41_dspark_shortlist.hpp; default 1, 0 = the full head; read at construction): the shortlist domain of a
+    // full-vocabulary install (sl engaged) and the full head of the draft it decides so (FullHead).
+    shortlist::Settings sl_settings = shortlist::settings(::strix::levers::raw("STRIX_DS41_DSPARK_SHORTLIST"),
+                                                          ::strix::levers::raw("STRIX_DS41_DSPARK_SHORTLIST_ROWS"),
+                                                          ::strix::levers::raw("STRIX_DS41_DSPARK_SHORTLIST_SLOTS"));
+    std::optional<::strix::spec::dspark::shortlist_domain::Domain> sl;
+    const char* sl_reason = "off";
+    std::vector<::strix::spec::dspark::shortlist_domain::Edit> sl_edits;
+    // A draft whose shortlist decision is the full head: the whole vocabulary is the domain while it runs (the packed
+    // extras stay resident and return with the scope; the candidate chain re-derives H for each domain).
+    struct FullHead {
+        Impl& m;
+        std::uint32_t saved_core;
+        std::vector<std::uint32_t> saved_extras;
+        explicit FullHead(Impl& impl) : m(impl), saved_core(impl.core) {
+            saved_extras.swap(m.extra_host);
+            m.core = vocab;
+        }
+        ~FullHead() {
+            m.core = saved_core;
+            m.extra_host.swap(saved_extras);
+        }
+        FullHead(const FullHead&) = delete;
+        FullHead& operator=(const FullHead&) = delete;
+    };
+    // The shortlist leaves (several contexts, a split head): the full vocabulary, as set_vocabulary of the full one.
+    void drop_shortlist(const char* reason) {
+        sl.reset();
+        sl_reason = reason;
+        core = vocab;
+        extra_host.clear();
+        std::fill(member.begin(), member.end(), 0U);
+    }
+    // Domain edits of the shortlist: appends (index == the extra count, in order) through push_extra, rewrites of
+    // existing extras in place (one id and one gathered head row each).
+    void apply_edits(std::span<const ::strix::spec::dspark::shortlist_domain::Edit> edits) {
+        std::vector<std::uint32_t> appends;
+        std::vector<::strix::spec::dspark::shortlist_domain::Edit> rewrites;
+        const auto have = static_cast<std::uint32_t>(extra_host.size());
+        for (const auto& e : edits) {
+            if (e.index < have) rewrites.push_back(e);
+            else if (e.index == have + appends.size()) appends.push_back(e.id);
+            else throw std::logic_error("ds41 dspark shortlist: edits out of order");
+        }
+        if (!rewrites.empty()) {
+            extra_ids_host_stage.clear();
+            for (const auto& e : rewrites) {
+                member[extra_host[e.index]] = 0U;
+                extra_host[e.index] = e.id;
+                member[e.id] = 1U;
+                extra_ids_host_stage.push_back(e.id);
+            }
+            for (std::size_t i = 0; i < rewrites.size(); ++i) {
+                check(hipMemcpyAsync(extra_ids.data + rewrites[i].index, extra_ids_host_stage.data() + i, 4U, hipMemcpyHostToDevice, stream),
+                      "shortlist extra id");
+                STRIX_HIP_LAUNCH_GGL(Wave32, gather_rows_kernel, dim3(8, 1), dim3(256), 0, stream, output.bytes.data,
+                                     static_cast<unsigned long long>(output.row_bytes), extra_ids.data, rewrites[i].index, extra_rows.data);
+            }
+            check(hipGetLastError(), "shortlist gather launch");
+            check(hipStreamSynchronize(stream), "shortlist extra rows");
+        }
+        push_extra(appends);
+    }
+    // The form of one chain call now (the world can change between calls: a cooperative draft splits the head).
+    [[nodiscard]] bool device_gate() {
+        const auto r = gate::resolve(gate_requested, mcfg.cand, world);
+        gstats.form = gate::name(r.form);
+        gstats.reason = r.reason;
+        return r.form == gate::Form::device;
+    }
     // Sequence contexts (set_sequences): what one request's drafting owns -- the stage rings, the position and the
     // draft vocabulary. The active context lives in the fields above; the others are parked here (parked[active]
     // holds nothing while it is active). Selecting swaps buffers, nothing is copied.
@@ -597,6 +702,40 @@ struct DeviceDrafter::Impl {
     };
     std::vector<Context> parked;
     std::uint32_t active = 0;
+    // Chained windows (set_chain_capture): a capturing block-1 draft writes each stage's kv entries straight into
+    // chain_block (stage si at [si][block_size][entry_bytes]; its attention reads them there, so the capture costs no
+    // copy). The per-stage scratch rings (the committed ring plus block 1's entries at positions chain_at .. chain_at + 4
+    // of context chain_seq) are built from them only when a tail block 2 is drafted (chain_build_rings), so a window
+    // without a second block pays nothing; the committed rings do not change in between (append, reset, import and
+    // skip_to move next or clear chain_valid). Valid until the next reset / import / skip_to / capture.
+    bool chain_capture = false, chain_valid = false, chain_built = false;
+    std::uint64_t chain_at = 0;
+    std::uint32_t chain_seq = 0;
+    Buffer<std::uint8_t> chain_ring[stages];
+    Buffer<std::uint8_t> chain_block;
+    [[nodiscard]] std::uint8_t* chain_entries(std::uint32_t si) {
+        constexpr std::size_t block_bytes = std::size_t{stages} * block_size * entry_bytes;
+        if (chain_block.count != block_bytes) chain_block = Buffer<std::uint8_t>(block_bytes);
+        return chain_block.data + std::size_t{si} * block_size * entry_bytes;
+    }
+    void chain_build_rings() {
+        if (chain_built) return;
+        constexpr std::size_t ring_bytes = std::size_t{window} * entry_bytes;
+        const auto slot = static_cast<std::uint32_t>(chain_at % window);
+        const std::uint32_t run = std::min(block_size, window - slot);
+        for (std::uint32_t si = 0; si < stages; ++si) {
+            if (chain_ring[si].count != ring_bytes) chain_ring[si] = Buffer<std::uint8_t>(ring_bytes);
+            const std::uint8_t* entries = chain_entries(si);
+            check(hipMemcpyAsync(chain_ring[si].data, stage[si].ring.data, ring_bytes, hipMemcpyDeviceToDevice, stream), "chain ring copy");
+            // block 1's entries at slots chain_at % 128 .., in at most two contiguous runs
+            check(hipMemcpyAsync(chain_ring[si].data + std::size_t{slot} * entry_bytes, entries, std::size_t{run} * entry_bytes,
+                                 hipMemcpyDeviceToDevice, stream), "chain tail copy");
+            if (run < block_size)
+                check(hipMemcpyAsync(chain_ring[si].data, entries + std::size_t{run} * entry_bytes, std::size_t{block_size - run} * entry_bytes,
+                                     hipMemcpyDeviceToDevice, stream), "chain tail copy");
+        }
+        chain_built = true;
+    }
     void swap_context(Context& other) {
         for (std::uint32_t si = 0; si < stages; ++si) std::swap(stage[si].ring, other.ring[si]);
         std::swap(next, other.next);
@@ -880,8 +1019,8 @@ struct DeviceDrafter::Impl {
         float* confidence_out;
     };
     [[nodiscard]] HeadIo own_io() const { return {logits.data, tokens.data, markov.data, x.data, confidence_out.data}; }
-    // Head logits of this rank's vocabulary rows, then the Markov chain and the confidence.
-    void head(std::uint32_t rows) {
+    // Head logits of this rank's vocabulary rows, then the Markov chain and the confidence. counts: see head_chain.
+    bool head(std::uint32_t rows, std::uint32_t* counts = nullptr) {
         ProductView v;
         enqueue_quantize_a8(xn.data, hidden, rows, codes.data, deltas.data, sums.data, stream);
         v.weights = output.bytes.data; v.expert_stride_bytes = 0; v.row_bytes = output.row_bytes; v.width = hidden; v.outputs = core;
@@ -895,16 +1034,36 @@ struct DeviceDrafter::Impl {
             v.weights = extra_rows.data + static_cast<std::size_t>(eb) * output.row_bytes; v.outputs = ec; v.out = logits_extra.data;
             enqueue_product(WeightFormat::q8_0, v, stream);
         }
-        head_chain(rows, own_io());
+        return head_chain(rows, own_io(), counts);
     }
     // The Markov chain and the confidence of `rows` rows whose head logits are computed: the selected context's
-    // domain, the rows' logits, head inputs and results at `io`.
-    void head_chain(std::uint32_t rows, const HeadIo& io) {
+    // domain, the rows' logits, head inputs and results at `io`. counts != nullptr and the device form admitted
+    // (device_gate()): the candidate chain is admitted on the device and both payloads' counts are copied to `counts`
+    // (pinned, 2 x block_size words) on the stream; returns true, and the caller must test them after its reply's wait
+    // (PinnedCounts::admitted) and redo the chain with redo_chain when refused. false: nothing to test.
+    bool head_chain(std::uint32_t rows, const HeadIo& io, std::uint32_t* counts = nullptr) {
+        bool gated = false, chained = false;
+        if (mcfg.cand) {
+            if (counts != nullptr && device_gate()) chained = gated = cand_head_device(rows, io, counts);
+            else chained = cand_head(rows, io);
+        }
+        if (!chained) full_chain(rows, io);  // the candidate chain did them all otherwise
+        enqueue_confidence(confidence.data, io.x, io.markov, rows, io.confidence_out, stream);
+        return gated;
+    }
+    // A refused device-admitted chain: the full chain over the same logits, then the confidence (the host form's
+    // fallback, so the draft is the host form's draft).
+    void redo_chain(std::uint32_t rows, const HeadIo& io) {
+        ++gstats.refused;
+        full_chain(rows, io);
+        enqueue_confidence(confidence.data, io.x, io.markov, rows, io.confidence_out, stream);
+    }
+    // The full Markov chain over the domain (each step one pass over every vocabulary row, writing its markov row).
+    void full_chain(std::uint32_t rows, const HeadIo& io) {
         const auto [cb, cc, eb, ec] = local_rows();
         HeadView h{io.logits, cc, cb, logits_extra.data, ec, eb, extra_ids.data, transition_token_embedding.data, markov_head.data, io.tokens,
                    io.markov, best_values.data, best_ids.data};
-        const std::uint32_t full_steps = mcfg.cand && cand_head(rows, io) ? 0U : rows;  // the candidate chain did them all
-        for (std::uint32_t i = 0; i < full_steps; ++i) {
+        for (std::uint32_t i = 0; i < rows; ++i) {
             STRIX_HIP_LAUNCH_GGL(Wave32, markov_pass_kernel, dim3(markov_blocks), dim3(256), 0, stream, h, i);
             STRIX_HIP_LAUNCH_GGL(Wave32, markov_pick_kernel, dim3(1), dim3(markov_blocks), 0, stream, h, i, world > 1U ? candidate.data : nullptr);
             if (world > 1U) {
@@ -913,7 +1072,6 @@ struct DeviceDrafter::Impl {
             }
         }
         check(hipGetLastError(), "markov launch");
-        enqueue_confidence(confidence.data, io.x, io.markov, rows, io.confidence_out, stream);
     }
     // This rank's logits of the domain positions [lo, hi) (inside local_rows()).
     mc::TwoSegments half_view(std::uint32_t lo, std::uint32_t hi, const LocalRows& l, const float* row_logits) const {
@@ -1015,6 +1173,37 @@ struct DeviceDrafter::Impl {
         }
         STRIX_HIP_LAUNCH_GGL(Wave32, markov_rows_kernel, dim3(rows), dim3(256), 0, stream, transition_token_embedding.data, io.tokens, io.markov);
         check(hipGetLastError(), "markov cand chain");
+        return true;
+    }
+    // The candidate chain admitted on the device (one rank): the same selection, chain kernels and markov rows as
+    // cand_head, with no host wait; both payloads' counts go to `counts` on the stream. A refused chain writes no token
+    // (the stale tokens are the staged ids, all inside the vocabulary, so markov_rows_kernel reads valid rows) and the
+    // caller redoes it with redo_chain after its reply. false: a half holds fewer than C positions (the caller runs the
+    // full chain, as in the host form; nothing to test).
+    bool cand_head_device(std::uint32_t rows, const HeadIo& io, std::uint32_t* counts) {
+        const auto size = core + static_cast<std::uint32_t>(extra_host.size()), half = (size + 1U) / 2U;
+        if (size - half < mcfg.C) return false;
+        cand_h(half);
+        const auto l = local_rows();
+        unsigned char *own = cs.pay[0].data, *peer = cs.pay[1].data;
+        cand_select(half_view(0U, half, l, io.logits), rows, 0U, own);
+        cand_select(half_view(half, size, l, io.logits), rows, 1U, peer);
+        check(hipGetLastError(), "markov cand select");
+        const auto counts_at = static_cast<std::size_t>(gate::payload_counts_offset(mcfg.C, block_size));
+        check(hipMemcpyAsync(counts, own + counts_at, block_size * 4U, hipMemcpyDeviceToHost, stream), "markov gate counts");
+        check(hipMemcpyAsync(counts + block_size, peer + counts_at, block_size * 4U, hipMemcpyDeviceToHost, stream), "markov gate counts");
+        const auto nh_own = static_cast<std::uint32_t>(cs.hid[0].size()), nh_peer = static_cast<std::uint32_t>(cs.hid[1].size());
+        const std::uint32_t nb = (2U * mcfg.C + nh_own + nh_peer + 7U) / 8U;
+        for (std::uint32_t k = 0; k < rows; ++k) {
+            STRIX_HIP_LAUNCH_GGL(Wave32, (mc::gated_cand_kernel<mc::F16>), dim3(nb), dim3(256), 0, stream, transition_token_embedding.data,
+                                 markov_head.data, io.tokens + k, k, block_size, rows, own, peer, mcfg.C, cs.d_hid[0].data, nh_own,
+                                 cs.d_hid[1].data, nh_peer, cs.hmax, cs.cand.data);
+            STRIX_HIP_LAUNCH_GGL(Wave32, mc::gated_pick_kernel, dim3(1), dim3(256), 0, stream, own, peer, mcfg.C, block_size, rows,
+                                 cs.cand.data, nb, io.tokens + k + 1U);
+        }
+        STRIX_HIP_LAUNCH_GGL(Wave32, markov_rows_kernel, dim3(rows), dim3(256), 0, stream, transition_token_embedding.data, io.tokens, io.markov);
+        check(hipGetLastError(), "markov gated chain");
+        ++gstats.device_chains;
         return true;
     }
     void output_projection(DeviceStage& s, float* out) {
@@ -1191,8 +1380,10 @@ struct DeviceDrafter::Impl {
     // One pass: the lanes' blocks through the stages and the head. lane_tokens / lane_rope: the call's staged inputs
     // ([request][block_size + 1] tokens, [request][block_size][rope_dim] rotary rows); replies[request] receives the
     // lane's tokens and confidence; candidates[request] its domain size.
+    // gated[request] = 1 when that lane's candidate chain was admitted on the device (its counts are in gate_counts'
+    // slot `request`, to test after the call's reply wait); counts_on: the call took the device form.
     void draft_pass(const batch::Pass& pass, std::span<const LaneState> lane_states, std::uint32_t* lane_tokens, const float* lane_rope,
-                    DraftReply* replies, std::span<std::uint32_t> candidates) {
+                    DraftReply* replies, std::span<std::uint32_t> candidates, std::span<std::uint8_t> gated, bool counts_on) {
         auto& b = *bs;
         constexpr auto token_words = block_size + 1U;
         const auto lanes = static_cast<std::uint32_t>(pass.lanes.size());
@@ -1266,8 +1457,11 @@ struct DeviceDrafter::Impl {
             std::uint32_t* lane_token = lane_tokens + std::size_t{lane.request} * token_words;
             float* lane_markov = b.markov.data + std::size_t{lane.row0} * markov_rank;
             float* lane_confidence = b.confidence.data + lane.row0;
-            head_chain(lane.depth, HeadIo{b.logits.data + g.logit_offset + std::size_t{lane.head_row0 - g.row0} * g.core, lane_token, lane_markov,
-                                          b.hx.data + std::size_t{lane.head_row0} * hidden, lane_confidence});
+            const bool lane_gated =
+                head_chain(lane.depth, HeadIo{b.logits.data + g.logit_offset + std::size_t{lane.head_row0 - g.row0} * g.core, lane_token, lane_markov,
+                                              b.hx.data + std::size_t{lane.head_row0} * hidden, lane_confidence},
+                           counts_on ? gate_counts.slot(lane.request) : nullptr);
+            gated[lane.request] = static_cast<std::uint8_t>(lane_gated);
             auto* storage = reinterpret_cast<std::byte*>(replies + lane.request);
             check(hipMemcpyAsync(storage + offsetof(DraftReply, tokens), lane_token, (lane.depth + 1U) * sizeof(std::uint32_t),
                                  hipMemcpyDeviceToDevice, stream), "batch draft token reply");
@@ -1282,8 +1476,20 @@ struct DeviceDrafter::Impl {
 DeviceDrafter::DeviceDrafter(const Weights& weights) : impl_(std::make_unique<Impl>(weights)) {}
 DeviceDrafter::~DeviceDrafter() = default;
 std::uint64_t DeviceDrafter::next() const noexcept { return impl_->next; }
-void DeviceDrafter::set_vocabulary(const Vocab& vocabulary) {
+void DeviceDrafter::set_vocabulary(const Vocab& requested) {
     auto& m = *impl_;
+    // STRIX_DS41_DSPARK_SHORTLIST: a full-vocabulary install of a one-context, one-rank drafter takes the shortlist domain.
+    m.sl.reset();
+    const auto admission = shortlist::admit(m.sl_settings.requested, requested.core == vocab && requested.extra.empty(),
+                                            sequences(), m.world);
+    m.sl_reason = admission.reason;
+    Vocab shortlisted;
+    if (admission.on) {
+        m.sl.emplace(m.sl_settings.config);
+        shortlisted.core = m.sl->core();
+        shortlisted.extra.assign(m.sl->extras().begin(), m.sl->extras().end());
+    }
+    const Vocab& vocabulary = admission.on ? shortlisted : requested;
     if (vocabulary.core > vocab || vocabulary.size() == 0U) throw std::invalid_argument("ds41 dspark draft vocabulary");
     std::vector<std::uint8_t> seen(vocab, 0U);
     for (const auto id : vocabulary.extra) {
@@ -1297,6 +1503,12 @@ void DeviceDrafter::set_vocabulary(const Vocab& vocabulary) {
 }
 std::size_t DeviceDrafter::add_vocabulary(std::span<const std::uint32_t> ids) {
     auto& m = *impl_;
+    if (m.sl) {  // the shortlist domain follows the prompt / committed stream (bounded slots, rewrites in place)
+        m.sl_edits.clear();
+        const auto n = m.sl->feed(ids, m.sl_edits);
+        m.apply_edits(m.sl_edits);
+        return n;
+    }
     std::vector<std::uint32_t> fresh;
     for (const auto id : ids)
         if (id < vocab && id >= m.core && !m.member[id]) {
@@ -1312,6 +1524,26 @@ void DeviceDrafter::set_rank(std::uint32_t rank, std::uint32_t world, RankExchan
     impl_->rank = rank;
     impl_->world = world;
     impl_->exchange = std::move(exchange);
+    if (impl_->sl && world != 1U) impl_->drop_shortlist("split-head");  // a split head keeps the full domain on both ranks
+}
+DeviceDrafter::ShortlistStats DeviceDrafter::shortlist_stats() const noexcept {
+    const auto& m = *impl_;
+    ShortlistStats out;
+    out.on = m.sl.has_value();
+    out.reason = m.sl_reason;
+    if (!m.sl) return out;
+    const auto& s = m.sl->stats();
+    out.domain = m.sl->size();
+    out.shortlist_drafts = s.shortlist_steps;
+    out.full_drafts = s.full_steps;
+    out.fallback_anchor = s.fallback_anchor;
+    out.fallback_window = s.fallback_window;
+    out.committed = s.committed;
+    out.shortlist_tokens = s.shortlist_tokens;
+    out.shortlist_hits = s.shortlist_hits;
+    out.misses = s.rare_miss_pressure;
+    out.evictions = m.sl->evictions();
+    return out;
 }
 Vocab DeviceDrafter::vocabulary() const { return Vocab{impl_->core, impl_->extra_host}; }
 DeviceDrafter::MarkovConfig DeviceDrafter::markov_config() {
@@ -1353,17 +1585,33 @@ void DeviceDrafter::import_context(const ContextSnapshot& in) {
         m.stage[i].ring.upload(in.rings[i].data(), in.rings[i].size(), m.stream);
     check(hipStreamSynchronize(m.stream), "import rings");
     m.start = in.start; m.next = in.next;
+    m.chain_valid = false;
 }
 void DeviceDrafter::reset() {
     for (auto& s : impl_->stage) check(hipMemsetAsync(s.ring.data, 0, s.ring.count, impl_->stream), "clear ring");
     check(hipStreamSynchronize(impl_->stream), "reset");
     impl_->next = 0;
     impl_->start = 0;
+    impl_->chain_valid = false;
 }
 void DeviceDrafter::skip_to(std::uint64_t position) {
     if (impl_->next != 0U) throw std::logic_error("ds41 dspark: skip_to needs an empty context");
     impl_->next = position;
     impl_->start = position;
+    impl_->chain_valid = false;
+}
+void DeviceDrafter::set_chain_capture(bool on) {
+    impl_->chain_capture = on;
+    impl_->chain_valid = false;
+}
+Draft DeviceDrafter::draft_next_block(std::uint32_t token, ChainContext context, DraftTimes* times) {
+    auto& m = *impl_;
+    const bool tail = context == ChainContext::tail;
+    if (tail && !(m.chain_capture && m.chain_valid && m.chain_at == m.next && m.chain_seq == m.active))
+        throw std::logic_error("ds41 dspark chain: the tail context needs block 1 drafted at next() with set_chain_capture(true)");
+    if (tail) m.chain_build_rings();
+    // Block 2 runs the host-admitted chain form (no pinned count words, no device gate).
+    return draft_impl(token, false, times, block_size, nullptr, nullptr, nullptr, nullptr, nullptr, block_size, tail);
 }
 std::vector<std::uint8_t> DeviceDrafter::ring(std::uint32_t s) const { return impl_->stage[s].ring.download(impl_->stream); }
 void DeviceDrafter::set_sequences(std::uint32_t count) {
@@ -1371,6 +1619,7 @@ void DeviceDrafter::set_sequences(std::uint32_t count) {
     if (count == 0U) throw std::invalid_argument("ds41 dspark: at least one sequence context");
     check(hipStreamSynchronize(m.stream), "sequences");
     if (m.active != 0U) select(0U);
+    if (m.sl && count != 1U) m.drop_shortlist("sequences");  // several contexts keep their own (full) domains
     m.parked.resize(1U);  // context 0 is the active one; contexts beyond `count` are dropped
     while (m.parked.size() < count) m.parked.push_back(m.fresh_context());
     check(hipStreamSynchronize(m.stream), "sequences");
@@ -1411,6 +1660,10 @@ DeviceDrafter::Footprint DeviceDrafter::footprint(const Weights& w, std::uint32_
         e4 += 4U * u64{mk.H} + 2U * ((2U * u64{mk.C} + mk.H + 7U) / 8U);
     }
     f.scratch = 4U * e4 + e1;
+    // Impl::chain_ring: STRIX_DS41_DSPARK_CHAIN2 != 0 with STRIX_DS41_DSPARK_CHAIN2_CTX=tail (allocated on first capture)
+    if (const char* c = ::strix::levers::raw("STRIX_DS41_DSPARK_CHAIN2"), *x = ::strix::levers::raw("STRIX_DS41_DSPARK_CHAIN2_CTX");
+        c && *c && std::string_view(c) != "0" && x && std::string_view(x) == "tail")
+        f.scratch += chain_scratch_bytes;
     // Impl::reserve_batch: the batched forward's scratch, sized by set_sequences
     if (const auto bc = batch::parse_config(::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_1PASS"),
                                             ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_LANES"),
@@ -1500,8 +1753,20 @@ void DeviceTapStaging::flush(std::uint32_t slot) {
 }
 
 Draft DeviceDrafter::draft(std::uint32_t token, bool keep_logits, DraftTimes* times, std::uint32_t depth) {
-    return draft_impl(token, keep_logits, times, depth, nullptr, nullptr, nullptr);
+    auto& m = *impl_;
+    std::uint32_t* counts = nullptr;
+    if (m.device_gate()) {
+        m.gate_counts.reserve(1U);
+        counts = m.gate_counts.slot(0U);
+    }
+    if (m.sl && token < vocab &&
+        m.sl->decide(token).head == ::strix::spec::dflash::shortlist::HeadKind::full) {  // shortlist: the full head now
+        const Impl::FullHead full(m);
+        return draft_impl(token, keep_logits, times, depth, nullptr, nullptr, nullptr, counts, nullptr);
+    }
+    return draft_impl(token, keep_logits, times, depth, nullptr, nullptr, nullptr, counts, nullptr);
 }
+DeviceDrafter::MarkovGateStats DeviceDrafter::markov_gate_stats() const noexcept { return impl_->gstats; }
 
 std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requests) {
     if (requests.empty()) return {};
@@ -1509,6 +1774,10 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
     if (m.world != 1U || requests.size() > sequences())
         throw std::invalid_argument("ds41 dspark independent draft batch geometry");
     const auto selected_before = selected();
+    if (m.sl) {  // the shortlist domain has one context: its one request is the single draft (with its head decision)
+        if (requests.size() != 1U || requests[0].sequence != 0U) throw std::invalid_argument("ds41 dspark independent draft batch member");
+        return {draft(requests[0].token, false, nullptr, requests[0].depth)};
+    }
     const auto count = requests.size();
     constexpr auto token_words = block_size + 1U;
     constexpr auto rope_words = std::size_t{block_size} * rope_dim;
@@ -1540,6 +1809,11 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
     }
     const auto schedule = batch::plan(lane_requests, m.bcfg, batch::Eligibility{m.world, m.gpu_routes, m.bs ? m.bs->lanes : 0U});
     m.bstats.reason = schedule.reason;
+    // Device-admitted candidate chains: lane i's counts in pinned slot i, tested once after the replies' wait.
+    const bool counts_on = m.device_gate();
+    if (counts_on) m.gate_counts.reserve(count);
+    std::vector<std::uint8_t> gated(count, 0U);
+    const auto slot = [&](std::size_t i) { return counts_on ? m.gate_counts.slot(i) : nullptr; };
     try {
         m.batch_tokens.upload(tokens.data(), tokens.size(), m.stream);
         m.batch_rope.upload(rope.data(), rope.size(), m.stream);
@@ -1549,13 +1823,15 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
                 if (pass.single()) {  // one lane alone (a trailing pass): the single draft, the serial loop's own call
                     const std::size_t i = pass.lanes.front().request;
                     select(requests[i].sequence);
+                    bool g = false;
                     const auto single = draft_impl(requests[i].token, false, nullptr, requests[i].depth, m.batch_tokens.data + i * token_words,
-                                                   m.batch_rope.data + i * rope_words, m.batch_reply.data + i);
+                                                   m.batch_rope.data + i * rope_words, m.batch_reply.data + i, slot(i), &g);
+                    gated[i] = static_cast<std::uint8_t>(g);
                     candidates[i] = single.candidates[0];
                     ++m.bstats.single_passes;
                     continue;
                 }
-                m.draft_pass(pass, lane_states, m.batch_tokens.data, m.batch_rope.data, m.batch_reply.data, candidates);
+                m.draft_pass(pass, lane_states, m.batch_tokens.data, m.batch_rope.data, m.batch_reply.data, candidates, gated, counts_on);
             }
             for (std::size_t i = 0; i < count; ++i) std::fill_n(drafts[i].candidates.begin(), requests[i].depth, candidates[i]);
             ++m.bstats.batched_calls;
@@ -1565,12 +1841,26 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
             for (std::size_t i = 0; i < count; ++i) {
                 const auto& request = requests[i];
                 select(request.sequence);
+                bool g = false;
                 drafts[i] = draft_impl(request.token, false, nullptr, request.depth, m.batch_tokens.data + i * token_words,
-                                       m.batch_rope.data + i * rope_words, m.batch_reply.data + i);
+                                       m.batch_rope.data + i * rope_words, m.batch_reply.data + i, slot(i), &g);
+                gated[i] = static_cast<std::uint8_t>(g);
             }
             ++m.bstats.serial_calls;
         }
-        const auto replies = m.batch_reply.download(m.stream, count);
+        auto replies = m.batch_reply.download(m.stream, count);
+        // A refused device-admitted chain (a nonfinite head logit): that lane again as one host-form draft from its staged
+        // inputs (a refused chain writes no token, so they are intact), which runs the full chain as the host form does.
+        bool redone = false;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (gated[i] == 0U || m.gate_counts.admitted(i, requests[i].depth, m.mcfg.C)) continue;
+            select(requests[i].sequence);
+            (void)draft_impl(requests[i].token, false, nullptr, requests[i].depth, m.batch_tokens.data + i * token_words,
+                             m.batch_rope.data + i * rope_words, m.batch_reply.data + i, nullptr, nullptr);
+            ++m.gstats.refused;
+            redone = true;
+        }
+        if (redone) replies = m.batch_reply.download(m.stream, count);
         for (std::size_t i = 0; i < count; ++i) {
             std::copy_n(replies[i].tokens.begin(), requests[i].depth + 1U, drafts[i].tokens.begin());
             std::copy_n(replies[i].confidence.begin(), requests[i].depth, drafts[i].confidence.begin());
@@ -1585,16 +1875,25 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
 }
 
 Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTimes* times, std::uint32_t depth,
-                                const std::uint32_t* batch_tokens, const float* batch_rope, void* batch_reply) {
+                                const std::uint32_t* batch_tokens, const float* batch_rope, void* batch_reply, std::uint32_t* counts,
+                                bool* gated_out, std::uint64_t offset, bool tail) {
     using clock = std::chrono::steady_clock;
     auto& m = *impl_;
     constexpr std::uint32_t rows = block_size;
     if (token >= vocab) throw std::invalid_argument("ds41 dspark draft token");
     if (depth == 0U || depth > rows || (keep_logits && depth != rows))
         throw std::invalid_argument("ds41 dspark draft depth");
+    if ((offset != 0U || tail) && (batch_reply || offset >= window)) throw std::invalid_argument("ds41 dspark chained block geometry");
     const auto start = clock::now();
-    const std::uint64_t first = m.next, oldest = std::max(first > window ? first - window : std::uint64_t{0}, m.start);
-    const auto ring_keys = static_cast<std::uint32_t>(first - oldest);
+    // A chained block (offset > 0) reads the ring's positions [oldest, next) (ring) or, through the scratch rings,
+    // [oldest, first) (tail); offset 0 is the usual draft: first = next.
+    const std::uint64_t first = m.next + offset, oldest = std::max(first > window ? first - window : std::uint64_t{0}, m.start);
+    const auto ring_keys = static_cast<std::uint32_t>(tail ? first - oldest : (m.next > oldest ? m.next - oldest : 0U));
+    const bool capture = m.chain_capture && offset == 0U && !batch_reply;
+    if (capture) {
+        m.chain_valid = false;
+        m.chain_built = false;
+    }
     std::uint32_t block_tokens[block_size + 1U] = {token, noise_token, noise_token, noise_token, noise_token, 0U};
     if (batch_reply) {
         check(hipMemcpyAsync(m.tokens.data, batch_tokens, sizeof(block_tokens), hipMemcpyDeviceToDevice, m.stream),
@@ -1619,9 +1918,10 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
         enqueue_rms_norm(m.qa.data, rows, q_rank, s.q_norm.data, m.qan.data, m.stream);
         m.q8_linear(s.q_b, m.qan.data, rows, m.q.data);
         enqueue_rope(m.q.data, rows, q_width, head_dim, m.rope_table.data, false, m.stream);
-        m.kv_entries(s, m.xn.data, rows, first, m.block_entries.data);
-        enqueue_block_attention(m.q.data, rows, s.ring.data, ring_keys, oldest, m.block_entries.data, s.sinks.data, m.key_scratch.data, m.o.data,
-                                m.stream);
+        std::uint8_t* const entries = capture ? m.chain_entries(si) : m.block_entries.data;  // capture: kept for block 2
+        m.kv_entries(s, m.xn.data, rows, first, entries);
+        enqueue_block_attention(m.q.data, rows, tail ? m.chain_ring[si].data : s.ring.data, ring_keys, oldest, entries, s.sinks.data,
+                                m.key_scratch.data, m.o.data, m.stream);
         enqueue_rope(m.o.data, rows, q_width, head_dim, m.rope_table.data, true, m.stream);
         m.output_projection(s, m.y.data);
         enqueue_hc_post(m.y.data, m.streams.data, rows, m.attn_mix.data, m.streams2.data, m.stream);
@@ -1646,7 +1946,8 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
     // Head: hc_pre with the last stage's FFN pre coefficients, final norm, target output head, Markov chain.
     enqueue_hc_pre(m.streams.data, depth, pre, mix_count, m.x.data, m.stream);
     enqueue_rms_norm(m.x.data, depth, hidden, m.final_norm.data, m.xn.data, m.stream);
-    m.head(depth);
+    const bool gated = m.head(depth, counts);
+    if (gated_out) *gated_out = gated;
     if (auto* reply = static_cast<Impl::DraftReply*>(batch_reply)) {
         auto* storage = reinterpret_cast<std::byte*>(reply);
         check(hipMemcpyAsync(storage + offsetof(Impl::DraftReply, tokens), m.tokens.data,
@@ -1662,6 +1963,15 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
         std::copy_n(received.tokens.begin(), depth + 1U, out.tokens.begin());
         std::copy_n(received.confidence.begin(), depth, out.confidence.begin());
     } else {
+        const auto tokens = m.tokens.download(m.stream, depth + 1U);
+        const auto conf = m.confidence_out.download(m.stream, depth);
+        std::copy(tokens.begin(), tokens.end(), out.tokens.begin());
+        std::copy(conf.begin(), conf.end(), out.confidence.begin());
+    }
+    // Device-admitted chain of a draft that read its own reply (above, after the stream's wait): a refused chain is
+    // redone over the same resident logits with the full chain and read again (a batch reply is tested by draft_batch).
+    if (gated && !batch_reply && !gate::admitted(counts, counts + block_size, depth, m.mcfg.C)) {
+        m.redo_chain(depth, m.own_io());
         const auto tokens = m.tokens.download(m.stream, depth + 1U);
         const auto conf = m.confidence_out.download(m.stream, depth);
         std::copy(tokens.begin(), tokens.end(), out.tokens.begin());
@@ -1687,6 +1997,11 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
         const auto end = clock::now();
         times->head_ms = std::chrono::duration<double, std::milli>(end - head_start).count();
         times->total_ms = std::chrono::duration<double, std::milli>(end - start).count();
+    }
+    if (capture) {
+        m.chain_valid = true;
+        m.chain_at = m.next;
+        m.chain_seq = m.active;
     }
     return out;
 }

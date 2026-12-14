@@ -502,8 +502,10 @@ own constraints. The server therefore resolves:
 - **the prefill arithmetic**: the automatic FP16 prefill profile of the single-request route
   whenever the decode profile is the dense-A8 profile and no prefill profile is explicit
   (`STRIX_PREFILL_F16=0` declines it). A server whose MTP owner is an explicit sidecar keeps this
-  arithmetic with `hc_output_wmma`, `index_proj_wmma`, `index_score_wmma` and `gdn_fp16_chunk` off, the
-  exclusion verified bundles already take (`STRIX_SERVE_FP16_MTP=0` declines the arithmetic instead);
+  arithmetic with every governed prefill option off (`hc_output_wmma`, `index_proj_wmma`,
+  `index_score_wmma`, `gdn_fp16_chunk`, `qsa_attend_tr8`, `ple_rows_f16`, `gdn_gates_f16`,
+  `prompt_packet`, `qsa_threshold`, `qsa_kv_f16v`): the one exclusion list verified bundles take on
+  the single-request route (`STRIX_SERVE_FP16_MTP=0` declines the arithmetic instead);
 - **the decode profile**: a server that sets no `--numerical-profile` and no low-level
   organization flag takes the single-request decode profile and organization. An explicit
   profile or organization is preserved as before.
@@ -750,6 +752,12 @@ commands above, replace `"${ORG[@]}"` with the same `"${DENSE_A8[@]}"` array.
 Regenerate the golden and use its new SHA. Keep the explicit T8192 flags on
 the dump only. The serving command can use `--http-batch 4` to admit up to
 four concurrent requests, subject to the available KV and workspace budget.
+The dump and the server may report different `qwen.prefill_identity` values: governed
+HTTP MTP keeps `hc_output_wmma`, `gdn_fp16_chunk` and the other
+[governed MTP prefill exclusions](#default-prompt-prefill) off, while the
+CLI dump keeps the prefill options it resolves. A native golden records the calibration
+and decode rows that replay recomputes, not the prompt prefill options, so replay is
+unaffected. Only YaRN goldens also pin the prompt prefill profile identity.
 
 ```bash
 DENSE_A8=(--unqualified-context --optimization-profile auto
@@ -1477,10 +1485,21 @@ Long-context and append-fence native qualification remains pending.
 
 Rank `--spec ...:auto` uses the same frozen structural admission and the ordinary session as its plain
 oracle. `auto:legacy` preserves the previous automatic controller; `fixed:K` and diagnostics remain
-explicit. The serve-specific environment does not rewrite rank policies. Candidate Markov remains
-applicable to promoted rank auto and explicit neural policies; serve still runs the full Markov chain.
-Passive grouped trailing taps, the net-cost active/probe controller and serve candidate
-Markov integration remain pending. See [DSpark qualification](dspark-auto-qualification.md) before claiming performance qualification.
+explicit. The serve-specific environment does not rewrite rank policies. Candidate Markov applies
+to promoted rank auto and explicit neural policies and to serve's paired-head drafts (`draft` and
+the packed lane-speculation `draft_batch`): one payload exchange per drafted block, with the same
+`STRIX_MM_MARKOV*` resolver as the rank CLI. Both ranks agree the form, C, |H|, exchange and check at
+startup; a nonfinite logit falls back to the full chain on both ranks. Slot-owner drafts
+(`STRIX_MM_SERVE_SLOT_DRAFT`) keep their local chain. `STRIX_MM_MARKOV=full` restores the full chain.
+Drafts only: served tokens remain the target's greedy tokens. Serve native timing is pending.
+Two default placements keep the drafts bit-identical (`STRIX_MM_MARKOV_DEVICE_GATE=0` and `STRIX_MM_DSPARK_TP2=0`
+restore the incumbent forms): `STRIX_MM_MARKOV_DEVICE_GATE=1` makes the chain's admission a device test, so each block has one host wait instead
+of three ([device gate](../../optimizations.md#mm-markov-device-gate)). `STRIX_MM_DSPARK_TP2=all|mlp` (default `all`) splits the drafter's
+dense linears by output rows over the pair and gathers them with device exchanges, so each rank reads and stores
+0.84 / 0.58 GB less per draft ([output split](../../optimizations.md#mm-dspark-tp2)). The split needs lockstep block passes
+(not with slot-owner drafts) and the built-in MXFP8 linears (not with `--dspark-exl3`). Both ranks agree on it at
+startup.
+Passive grouped trailing taps and the net-cost active/probe controller remain pending. See [DSpark qualification](dspark-auto-qualification.md) before claiming performance qualification.
 
 The resolver defaults to `STRIX_MM_SERVE_SCHED=interleave`, `STRIX_MM_SERVE_SERVICE_MS=250`
 and `STRIX_MM_SERVE_SHORT_FIRST=1`. GPU exactness and HTTP load measurements appear below.

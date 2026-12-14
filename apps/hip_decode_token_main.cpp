@@ -2755,9 +2755,10 @@ static int run_decode_entry(
     // router declines other widths at launch.
     // Every tier: the gate row runs the scalar projection's gemv_tree body and sigmoid on the same activations, so the
     // 64 gate bytes and the router logits are bitwise those of the separate scalar launch (hip_shared_router_gate_tests).
-    const bool shared_router_gate = !options.baseline && options.parallel_moe_router &&
-        strix::envcfg::flag("STRIX_ROUTER_SHARED_GATE", true) &&
-        strix::hip_shared_router_gate_reservation(manifest) != 0U;
+    // One resolution with the host planner (serial_route_buffers): the planner sizes and identifies this arena.
+    const auto route_buffers = strix::decode_cli::serial_route_buffers(options, manifest,
+        binding_request.moe_expansion.active());
+    const bool shared_router_gate = route_buffers.shared_router_gate;
     const auto shared_gate_binding = shared_router_gate ? strix::make_hip_shared_router_gate_binding() : nullptr;
     catalog_config.shared_router_gate = shared_gate_binding;
     strix::kernels::KernelRegistry
@@ -2777,8 +2778,7 @@ static int run_decode_entry(
         buffer_request.stream_element_bytes = static_cast<std::uint32_t>(catalog_config.residual_precision.streams);
         buffer_request.fp32_router_input = catalog_config.residual_precision.fp32_router_input;
     }
-    buffer_request.moe_route_validation = (binding_request.moe_expansion.active() && options.parallel_moe_router) ||
-        (!options.baseline && strix::envcfg::flag("STRIX_MOE_ROUTE_VALIDATE_FUSED", true));
+    buffer_request.moe_route_validation = route_buffers.moe_route_validation;
     buffer_request.shared_router_gate = shared_router_gate;
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
@@ -2860,9 +2860,11 @@ static int run_decode_entry(
             throw std::invalid_argument("prefill numerical profile may differ from the decode profile only in dense A8 "
                 "or in the prefill-only arithmetic of a fast prefill profile");
         auto prefill_binding_request = binding_request;
+        // The sibling runs on the decode serial arena (sibling_scratch_binding), so it keeps every arena-shaping
+        // field of the decode request, the shared router gate slot and the route status word included. The route
+        // launcher admits each from the bound bytes and both keep the incumbent bits (the gate row runs the scalar
+        // gemv_tree body; the fused selector runs the same select and only adds the status word).
         auto prefill_buffer_request = buffer_request;
-        prefill_buffer_request.shared_router_gate = false;
-        prefill_buffer_request.moe_route_validation = false;
         prefill_binding_request.dense_a8 = prefill_buffer_request.dense_a8 = prefill_dense_a8;
         std::string gsq_moe_receipt;
         if (fast) {

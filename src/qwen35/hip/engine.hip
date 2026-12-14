@@ -147,8 +147,9 @@ void wide_dense(const Tensor& w, float* out, unsigned rows, hipStream_t s, const
     v.row_bytes = std::uint32_t(w.row_bytes); v.k_bytes = 0U; v.in = w.inputs; v.count = w.outputs; v.rows = rows;
     v.x_stride = w.inputs; v.out_stride = w.outputs; v.accumulate = 0U;
     if (!q::supported(v)) throw std::runtime_error("q8a8 view not supported");
-    if (q::waves_for(rows, w.inputs) == 16U) q::launch_form<16>(v, q::form_for(), s);
-    else q::launch_form<8>(v, q::form_for(), s);
+    const unsigned form = q::form_for();
+    if (q::waves_of(v, 0U, form) == 16U) q::launch_form<16>(v, form, s);
+    else q::launch_form<8>(v, form, s);
 }
 void wide_quant(const float* x, unsigned inputs, unsigned rows, hipStream_t s, const WideScratch& wide) {
     STRIX_HIP_LAUNCH(Rdna3Layout, ops::a8::quantize_codes_deltas_kernel<<<dim3((inputs / 32U + 7U) / 8U, rows), 256, 0, s>>>(x, inputs, wide.codes, wide.deltas));
@@ -172,6 +173,13 @@ void linear_add(const Tensor& w, const float* x, float* out, unsigned rows, hipS
         dispatch_rows<wd::Format::bf16, dl::Epilogue::accumulate>(
             count, w, w, x + std::size_t(r) * w.inputs, out + std::size_t(r) * w.outputs, s);
     });
+}
+// STRIX_LOOP_LORA_GROUP (default on; 0 = one A launch per site): a one-row looped window runs the A projections of the
+// adapter sites that read the layer's input norm as ONE stacked launch (strix/core/loop_lora_group.hpp). Same weights,
+// same per-output sums, same bits; two launches fewer per adapter layer visit.
+bool loop_lora_group() {
+    static const bool on = strix::envcfg::flag("STRIX_LOOP_LORA_GROUP", true);
+    return on;
 }
 // STRIX_DECODE_FUSE (default on; 0 = the separate launches): decode launch fusion, see run_range.
 bool decode_fuse() {
@@ -864,10 +872,23 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
     next.layers.resize(cfg.layers);
     for (const auto& lpk : pack.layers) {
         auto& dst = next.layers[lpk.layer];
+        // The A rows of the sites that read the input norm are uploaded once, stacked: the same bytes and the same
+        // resident / visited accounting as one upload per site (every member is read on the same visits). Off keeps
+        // one allocation per site.
+        if (loop_lora_group()) dst.group = core::plan_lora_input_group(lpk, gdn_index[lpk.layer] != ~0U);
+        if (dst.group.grouped())
+            dst.a_in = next.loop_rows(core::stack_lora_input_a(lpk, dst.group), lpk.core ? T - 1U : 1U);
         for (const auto& lo : lpk.lora) {
             LoopLora l;
             l.site = lo.site;
-            l.a = next.loop_rows(lo.a, lpk.core ? T - 1U : 1U);
+            if (const auto* member = dst.group.find(lo.site)) {
+                l.a = dst.a_in;  // a view of the member's rows
+                l.a.data = dst.a_in.data + std::size_t{member->first} * dst.a_in.row_bytes;
+                l.a.outputs = member->rank;
+                l.a.bytes = std::size_t{member->rank} * dst.a_in.row_bytes;
+            } else {
+                l.a = next.loop_rows(lo.a, lpk.core ? T - 1U : 1U);
+            }
             for (const auto& b : lo.b) l.b.push_back(next.loop_rows(b));
             dst.lora.push_back(std::move(l));
         }
@@ -911,6 +932,7 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
     next.delta = rows(H);
     next.ta = rows(rank_max);
     next.t = rows(rank_max);
+    next.t_floats = mul(rank_max, RS);
     next.g = rows(I);
     next.u = rows(I);
     if (RS > core::ThinkingRows::mask_rows) {

@@ -894,6 +894,10 @@ void test_batched_sampled_windows() {
     cfg.max_draft = 5U;
     cfg.verify_first_device_draft = true;
     CohortDecoder on(device, cfg), off(reference, cfg);
+    // The planner prices draft windows from elapsed time. Give both arms
+    // the same clock when comparing their exact draft and acceptance counts.
+    on.set_fake_clock(1.0);
+    off.set_fake_clock(1.0);
     for (std::uint32_t lane = 0; lane < 3U; ++lane) {
         CohortRequest request;
         request.id = 7U + lane;
@@ -1369,6 +1373,7 @@ DrainRun run_drain(bool draft, std::uint32_t copy_lanes, std::uint32_t prose_lan
     cfg.prior = {13.3, 0.113, 0.13, 0.0};  // the RTX C8 decode prior; host timings would make the plan noisy
     cfg.learn_cost = false;
     CohortDecoder dec(be, cfg);
+    dec.set_fake_clock(1e-6);  // Draft pricing still samples elapsed time with the prior frozen.
     std::vector<CohortRequest> reqs;
     for (std::uint32_t i = 0; i < lanes; ++i) {
         CohortRequest r;
@@ -2787,7 +2792,7 @@ void test_gap_debt() {
         bool repaid = true;
         for (int k = 0; k < 20000 && !b_done; ++k) {
             const double debt = dec.prompt_debt_ms();
-            const std::size_t pieces = std::count(be.trace.begin(), be.trace.end(), 'P');
+            const auto pieces = static_cast<std::size_t>(std::count(be.trace.begin(), be.trace.end(), 'P'));
             dec.step();
             if (pieces != 0U && std::count(be.trace.begin(), be.trace.end(), 'P') > static_cast<std::ptrdiff_t>(pieces) &&
                 debt > 1e-9)

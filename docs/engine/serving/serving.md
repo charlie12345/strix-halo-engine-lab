@@ -1042,7 +1042,8 @@ window stream shared by all slots. The calibration replay runs once.
   messages `thinking.type` other than `enabled` / `disabled` and non-null `output_config` members. Neutral values are accepted.
   Enabled `thinking.budget_tokens` is accepted and stated in `strix.note` as not enforced, unless the server runs
   with `--http-anthropic-thinking-budget enforce`, which maps it to `thinking-budget-v1` ([thinking budget](#thinking-budget)).
-  `GET /v1/capabilities` lists these features as unavailable. Logprobs and transforms are available only on executing Qwen routes ([below](#logprobs-and-logit-transforms)); other engines refuse them.
+  Check `GET /v1/capabilities` for the executing route's [logprobs and logit transforms](#logprobs-and-logit-transforms).
+  An unsupported active policy returns HTTP 400 with the field name.
 
 Streaming sends `reasoning_content` and `content` deltas as they are decoded (holding back only
 bytes that may belong to a stop string, a `</think>` or `<tool_call>` marker, an incomplete UTF-8
@@ -1056,6 +1057,28 @@ event and close without a final finish reason or `[DONE]`. Messages sends
 `event: error` with `{"type":"error","error":{"type":"api_error","message":"...","status":507,"code":"session_budget"}}`
 and closes without `message_delta` or `message_stop`. These errors affect only the
 request; the server continues serving.
+
+#### Early tool-call delivery
+
+`STRIX_SERVE_TOOL_DELTAS=1` opts direct `POST /v1/chat/completions` streams into earlier
+tool events. Set `0` or omit the switch to keep final delivery. Restart the service between
+settings. The switch changes only the timing and grouping of events. It uses the built-in
+`<tool_call>` parser, a nonempty tool list and the standard chat envelope. Custom parsers,
+family-supplied output, translated requests, selection specifications, disabled tools and
+other API routes retain their usual contracts.
+
+Collect `delta.tool_calls` by `index`. The first part carries `id`, `type` and the function
+name. Concatenate `function.arguments` at that index. If the name arrives first, the argument
+string starts empty. Argument values are sent once the call closes, or from the final parse
+for a cut frame. A later parameter with the same key can replace the earlier value before
+closure. The stream checks delivered names and argument bytes against the final parse. A
+disagreement fails the stream. Wait for successful completion and validate the arguments
+before using a call. A name alone, truncation or a failed response cannot authorize an action.
+
+When requested, `GET /v1/capabilities` reports `chat_tool_deltas.eligible`. A participating
+stream with receipts enabled reports `tool-frame-deltas@1`, `early_names`,
+`closed_before_finish` and `calls` in the final `strix.chat_tool_deltas` object.
+Compare time to first function name and first closed call separately from generation speed.
 
 ### Thinking budget
 
@@ -1144,10 +1167,8 @@ exactly one of `response.completed`, `response.incomplete`, `response.failed`. T
 
 Qwen chat, completions and Responses execute these greedy-only policies on the same
 resolved host selection route as constrained JSON and thinking budgets. Other slots retain their
-selected routes. Effective temperature greater than zero is refused with 400; the
-capabilities document advertises availability and execution. DeepSeek and MiniMax
-continue to refuse these requests. The two feature switches above default to on;
-disabling a feature refuses requests requiring it.
+selected routes. Effective temperature greater than zero is refused with 400 on these Qwen routes.
+The two Qwen feature switches above default to on. Disabling a feature refuses requests requiring it.
 
 Chat accepts `logprobs:true` and integer `top_logprobs` in [0,20]. Completions accepts
 integer `logprobs` in [0,5], including zero to request the chosen-token score only.
@@ -1185,6 +1206,13 @@ sampling `greedy-logit-transform-v1`, set `unconstrained_greedy_equal:false` and
 untransformed greedy output. Neutral values (0, 0, 1, empty bias) without a scoring
 request retain the ordinary route. JSON constraints compose as transform, mask,
 greedy; scoring uses the resulting eligible row.
+
+The DeepSeek V4.1 pair's text cohort route binds the shared final-logit reader.
+Both ranks gather the requested vocabulary row in the same order. Grouped and
+stepped prompts, resumed prompts, and prompts served alongside decode keep
+their own first-token scores. A plain greedy lane keeps split-head selection.
+The native compatibility route still refuses active penalties and bias.
+Neither pair route exposes HTTP logprobs through this binding.
 
 A cohort session whose backend reads final logits executes penalties and `logit_bias`
 through the shared row selection. Routes that bind thinking budgets can combine

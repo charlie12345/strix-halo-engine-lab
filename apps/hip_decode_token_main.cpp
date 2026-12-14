@@ -1287,7 +1287,8 @@ static int run_decode_entry(
             "  --deploy FILE|auto --deploy-check (host-only deployment JSON; includes effective config)\n"
             "  --pair-mode auto|replica|split|disaggregate (server config: pair_mode)\n"
             "  --pair-form auto|single|replica|layer-pair-serve|tp2-resident (server config: pair_form)\n"
-            "  --profile exact|fast|turbo (none: the FAST preset; exact: the bit-exact reference; also accepts quality)\n"
+            "  --profile exact|fast|turbo|quality (default EXACT for identified Qwen4-35B-A3B, FAST otherwise)\n"
+            "  --dflash DIR [--dflash-speculate | --dflash-score-only] (greedy MTP verification or serial scoring)\n"
             "  --allow-pending (benchmark runnable pending profile rows; unqualified)\n"
             "  --optimization-profile auto|manual (default auto, qualified checkpoint only)\n"
             "  --baseline / STRIX_BASELINE=1 (historical resolution, controlled defaults off)\n"
@@ -1472,7 +1473,7 @@ static int run_decode_entry(
         auto weights = strix::qwen_fused::read_model_header(options.model_path);
         strix::qwen::q8_planes4::admit(weights);
         strix::qwen_packs::require_qwen4_h32_pack(weights, h32_tier_admitted());
-        auto described_model = strix::qwen_description::resolve_described_model(weights);
+        auto described_model = strix::qwen_description::resolve_described_model(weights, options.native_positions);
         strix::decode_cli::bind_moe_expansion(options, described_model);
         described_model.attention_kv_storage = options.attention_kv_storage;
         strix::qwen_description::refuse_unless_described(described_model, weights);
@@ -1594,7 +1595,7 @@ static int run_decode_entry(
     const auto planes4_tensors = options.q8_planes4_tensors = strix::qwen::q8_planes4::admit(info);
     strix::q8_weight_projection_organization::validate_decode_layout(strix::qwen::profile::q8_layout(options.product_profile),
         planes4_tensors, options.residency == strix::HipModelResidencyMode::resident_copy);
-    auto model = strix::qwen_description::resolve_described_model(info);
+    auto model = strix::qwen_description::resolve_described_model(info, options.native_positions);
     strix::decode_cli::bind_moe_expansion(options, model);
     if (options.product_profile.moe_expansion.active() && (coop_rank || target_input_export || strix::qwen_pp::pipe_enabled()))
         throw std::invalid_argument("--moe-topk excludes cooperative execution, target export and paired prefill");
@@ -2611,8 +2612,8 @@ static int run_decode_entry(
     auto target_architecture = original_work_device->architecture();
     if (const auto suffix = target_architecture.find(':'); suffix != std::string::npos)
         target_architecture.resize(suffix);
-    if (target_architecture != "gfx1151")
-        throw std::invalid_argument("native decoder requires observed gfx1151 without architecture override");
+    if (!strix::device::qualified_hip_uma(bound, target_architecture, original_work_device->device_index()))
+        throw std::invalid_argument("native decoder requires a qualified bound HIP UMA target and matching wave layout");
 
     strix::ExecutionBindingRequest
         binding_request;
@@ -3656,17 +3657,17 @@ static int run_decode_entry(
     const auto registered_observation = [&] {
         auto caps=prompt_capabilities;
         auto post=prompt_memory;
-        const auto physical=strix::observe_linux_uma_memory().memory;
         const auto device=strix::decode_cli::observe_prefill_memory(caps);
-        post.total=physical.mem_total_bytes; post.available=physical.mem_available_bytes;
+        post.total=device.total; post.available=device.available;
+        post.uma_policy=device.uma_policy;
         post.gtt_limit=device.gtt_limit; post.gtt_used=device.gtt_used;
         post.yarn_registered_rolling_owner=ple_reclaimer && ple_reclaimer->rolling()?ple_reclaimer->owner_bytes():0U;
         post.refresh_registered=[&](strix::decode_cli::PrefillMemory& sample) {
             auto fresh_caps=prompt_capabilities;
-            const auto fresh_physical=strix::observe_linux_uma_memory().memory;
             const auto fresh_device=strix::decode_cli::observe_prefill_memory(fresh_caps);
-            sample.total=fresh_physical.mem_total_bytes.value_or(0);
-            sample.available=fresh_physical.mem_available_bytes.value_or(0);
+            sample.total=fresh_device.total.value_or(0);
+            sample.available=fresh_device.available.value_or(0);
+            sample.uma_policy=fresh_device.uma_policy;
             sample.gtt_limit=fresh_device.gtt_limit.value_or(0);
             sample.gtt_used=fresh_device.gtt_used.value_or(0);
         };

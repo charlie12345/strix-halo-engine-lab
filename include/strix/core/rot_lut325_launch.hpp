@@ -139,10 +139,13 @@ struct PairList {
     bool pair_inputs{};
 };
 
+inline constexpr unsigned kWmmaChunk = 32U;
+
 // One walk of one bank (matrices == 1: raw projections) or of a gate and
 // an up bank of the same shape (matrices == 2: the family's activation of
-// both). out is [pairs, shape.rows]. chunk is 1 or 4 and never changes
-// a bit: 1 when most experts hold one pair, 4 for grouped prompt rows.
+// both). out is [pairs, shape.rows]. chunk is 1, 4 or 32 (kWmmaChunk) and
+// never changes a bit: 1 when most experts hold one pair, 4 for small
+// grouped windows, 32 for tiled integer WMMA prefill/verify.
 template <class S>
 struct BasicWalkA8Launch {
     S shape;
@@ -155,7 +158,8 @@ struct BasicWalkA8Launch {
     unsigned chunk = 1;
 
     [[nodiscard]] bool valid(unsigned matrices) const noexcept {
-        if (!shape.bytes() || !input_rows || (chunk != 1 && chunk != 4) || !matrices || matrices > 2) return false;
+        if (!shape.bytes() || !input_rows || (chunk != 1 && chunk != 4 && chunk != kWmmaChunk) || !matrices || matrices > 2)
+            return false;
         for (unsigned m = 0; m < matrices; ++m)
             if (tiles[m].size() != shape.bytes() || reinterpret_cast<std::uintptr_t>(tiles[m].data()) % kAlignment)
                 return false;
@@ -173,13 +177,15 @@ struct BasicWalkA8Launch {
 using WalkA8Launch = BasicWalkA8Launch<Shape>;
 
 // Ordered fold of a row's top_k pairs: out[r] = sum over k in slot order of
-// coefficients[r, k] * projected[pair(r, k)], from +0 by FP32 FMA. inverse
-// maps (r, k) to its pair (the expert-major lists); null means r * top_k + k.
+// coefficients[r, k] * projected[pair(r, k)], from +0 by FP32 FMA, plus optional
+// shared[r] when non-null. inverse maps (r, k) to its pair (the expert-major lists);
+// null means r * top_k + k.
 struct CombineLaunch {
     unsigned rows{}, top_k{}, width{};
     std::span<const float> projected, coefficients;
     const std::uint32_t* inverse{};
     std::span<float> out;
+    const float* shared{};
 
     [[nodiscard]] bool valid() const noexcept {
         if (!rows || rows > 65535U || !top_k || !width) return false;
@@ -188,6 +194,34 @@ struct CombineLaunch {
                out.size() == std::uint64_t{rows} * width;
     }
 };
+
+// Default tile burst per wave for the integer walk, and a backend-neutral selector that trims the burst when a
+// smaller value materially reduces CTA wave-tail quantization on the active device's CU/SM count (never hardcoded).
+inline constexpr unsigned kWalkWaves = 4U;
+inline constexpr unsigned kBurstTiles = 8U;
+
+[[nodiscard]] constexpr unsigned select_walk_burst(unsigned panels, unsigned ksteps, unsigned groups,
+                                                   unsigned cu_count, unsigned ctas_per_cu = 8U) noexcept {
+    const unsigned max_burst = ksteps >= kBurstTiles ? 1U : kBurstTiles / ksteps;
+    if (max_burst <= 1U || panels == 0U || groups == 0U || cu_count == 0U || ctas_per_cu == 0U) return max_burst;
+    const unsigned cap = cu_count * ctas_per_cu;
+    const auto grid_x_for = [&](unsigned b) noexcept { return 1U + (panels - 1U) / (kWalkWaves * b); };
+    const unsigned base_ctas = grid_x_for(max_burst) * groups;
+    if (base_ctas >= 4U * cap) return max_burst;
+    unsigned best_b = max_burst;
+    double best_waste = 2.0;
+    for (unsigned b = max_burst; b >= 1U; --b) {
+        const unsigned ctas = grid_x_for(b) * groups;
+        const unsigned waves = (ctas + cap - 1U) / cap;
+        const double waste = static_cast<double>(waves * cap - ctas) / static_cast<double>(waves * cap);
+        // Require a meaningful reduction (> 2 percentage points) before shrinking burst.
+        if (waste + 0.02 < best_waste) {
+            best_waste = waste;
+            best_b = b;
+        }
+    }
+    return best_b;
+}
 
 // CPU counterpart for the gather and ordered combine with host spans.
 void moe(View matrix, std::span<const float> x, unsigned inputs, Routes routes, std::span<float> output);

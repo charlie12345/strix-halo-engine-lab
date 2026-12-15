@@ -358,6 +358,16 @@ void block_case(unsigned inter, unsigned hidden, unsigned experts, unsigned rows
     const std::string what = "block inter=" + std::to_string(inter) + " hidden=" + std::to_string(hidden) + " R=" + std::to_string(rows) +
                              (grouped ? " grouped chunk=" : " direct chunk=") + std::to_string(chunk);
     same(actual, expected, what);
+    if (grouped && chunk == rl::kWmmaChunk) {
+        // Also verify combine_pairs with optional shared addition matches FMA-fold + shared bit for bit.
+        const auto shared_host = random_values(std::size_t{rows} * hidden, rows + 91U, 0.013F);
+        const Buffer<float> dshared(shared_host);
+        std::vector<float> expected_shared(expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i) expected_shared[i] = expected[i] + shared_host[i];
+        ok(gpu::combine_pairs({rows, top, hidden, w.pair_out.span(), dc.span(), li.data(), w.out.span(), dshared.data()}, nullptr));
+        ok(hipDeviceSynchronize());
+        same(w.out.read(), expected_shared, what + " +shared");
+    }
     if (!negative) return;
     // Negative control: one staged input byte changed by one step must change the result, and the comparison must
     // report it. A comparison that cannot fail proves nothing.
@@ -559,26 +569,27 @@ int main(int argc, char** argv) try {
     stage_cases();
     unsigned walks = 0;
     for (const unsigned l : {1U, 2U, 4U, 8U, 16U, 32U})  // every lane count, three K steps, a partial last wave group
-        for (const unsigned chunk : {1U, 4U}) {
+        for (const unsigned chunk : {1U, 4U, rl::kWmmaChunk}) {
             walk_case({5 * 32 / l, 64 * l * 3, 3}, 1, 2, false, chunk, false, false);
             walk_case({96 / l, 64 * l * 3, 5}, 7, 3, true, chunk, l == 8, false);
             walks += 2;
         }
-    for (const unsigned chunk : {1U, 4U}) {
+    for (const unsigned chunk : {1U, 4U, rl::kWmmaChunk}) {
         walk_case({37, 2048, 7}, 9, 4, false, chunk, true, false);  // 37 panels: a burst that ends inside the matrix
         walk_case({37, 2048, 7}, 9, 4, true, chunk, true, false, true);   // the clamped activation, grouped
         walk_case({5, 4096, 9}, 1, 8, false, chunk, true, true, true);    // the same on a decode step with a poisoned pair
         walk_case({38, 1024, 7}, 9, 4, true, chunk, false, true);   // two rows per tile, a poisoned pair
         walk_case({5, 4096, 9}, 1, 8, false, chunk, true, true);    // a decode step with one expert outside the bank
-        walks += 3;
+        walks += 5;
     }
     // The routed block at the rank widths of a 4096-wide model with a 1024-wide expert slice.
     block_case(128, 4096, 9, 1, 4, false, 1, true);
     block_case(128, 4096, 9, 6, 4, true, 1, false);
     block_case(128, 4096, 9, 6, 4, true, 4, false);
     block_case(64, 512, 7, 23, 3, true, 4, false);
+    block_case(128, 4096, 5, 41, 4, true, rl::kWmmaChunk, false);  // > 32 pairs/expert: multi-tile WMMA prefill
     window_case();
-    std::printf(STRIX_PAIR_TEST_NAME " moe PASS stage=4 walks=%u blocks=4 window=1 exact-bits guards refusals negative-control\n", walks);
+    std::printf(STRIX_PAIR_TEST_NAME " moe PASS stage=4 walks=%u blocks=5 window=1 exact-bits guards refusals negative-control\n", walks);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, STRIX_PAIR_TEST_NAME " moe test: %s\n", e.what());

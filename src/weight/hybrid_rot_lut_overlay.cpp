@@ -1,34 +1,41 @@
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
 
+#include "core/sha256.hpp"
+
 #include <utility>
 
 namespace strix::weight::hybrid_rot_lut {
 namespace {
 
-std::string hex16(const Digest256& d) {
+std::string hex_of(const Digest256& d, std::size_t bytes) {
     static constexpr char digits[] = "0123456789abcdef";
     std::string s;
-    for (std::size_t i = 0; i < 8U; ++i) {
+    s.reserve(bytes * 2U);
+    for (std::size_t i = 0; i < bytes; ++i) {
         s.push_back(digits[d.bytes[i] >> 4U]);
         s.push_back(digits[d.bytes[i] & 15U]);
     }
     return s;
 }
 
+std::string hex16(const Digest256& d) { return hex_of(d, 8U); }
+
 }  // namespace
 
-Overlay Overlay::open(const Family& family, const Request& request, std::string_view regime, std::ostream& log) {
+Overlay Overlay::open_impl(const Family& family, const Request& request, std::string_view regime, std::ostream* log) {
     Overlay off;
     if (!request.on()) return off;
     const auto decline = [&](profile::DeclineOrigin origin, std::string reason) {
-        static_cast<void>(profile::record_decline(decline_of(request.pack, origin, regime, std::move(reason)), log));
+        if (log != nullptr)
+            static_cast<void>(profile::record_decline(decline_of(request.pack, origin, regime, std::move(reason)), *log));
         return Overlay{};
     };
     if (family.classify == nullptr) return decline(profile::DeclineOrigin::backend, "the family declares no tensor roles");
     if (auto refusal = tier_refusal(request); !refusal.empty()) {
         // The record a family resolver writes for the same request (no regime): the two collapse in the process log.
-        static_cast<void>(profile::record_decline(
-            decline_of(request.pack, profile::DeclineOrigin::resolver, {}, std::move(refusal)), log));
+        if (log != nullptr)
+            static_cast<void>(profile::record_decline(
+                decline_of(request.pack, profile::DeclineOrigin::resolver, {}, std::move(refusal)), *log));
         return off;
     }
     if (!request.checkpoint)
@@ -116,28 +123,38 @@ Overlay Overlay::open(const Family& family, const Request& request, std::string_
     out.family_ = std::string(family.name);
     out.routed_storage_ = std::string(family.routed_storage);
     out.regime_ = std::string(regime);
-    // A selected role without a launch site in this build keeps its incumbent matrices: one record per role.
-    for (const Role role : {Role::head, Role::dense, Role::shared_expert, Role::drafter}) {
-        if ((request.roles & mask(role)) == 0U) continue;
-        bool unbound = false;
-        for (const auto& site : out.sites_) unbound = unbound || (site.role == role && !site.bound);
-        if (unbound)
+    if (log != nullptr) {
+        // A selected role without a launch site in this build keeps its incumbent matrices: one record per role.
+        for (const Role role : {Role::head, Role::dense, Role::shared_expert, Role::drafter}) {
+            if ((request.roles & mask(role)) == 0U) continue;
+            bool unbound = false;
+            for (const auto& site : out.sites_) unbound = unbound || (site.role == role && !site.bound);
+            if (unbound)
+                static_cast<void>(profile::record_decline(
+                    decline_of(std::string(role_name(role)) + "@" + out.summary_.tag, profile::DeclineOrigin::backend, regime,
+                               "role " + std::string(role_name(role)) + " has no " + std::string(family.name) +
+                                   " launch site in this build for a matrix of the pack: it stays on the incumbent storage"),
+                    *log));
+        }
+        // A selected width the pack (or the family's build) has no routed entry for: the routed banks stay, one record.
+        if ((request.routed || request.routed275) && out.routed_bound_ == 0U) {
+            const std::string width(routed_word(request));
             static_cast<void>(profile::record_decline(
-                decline_of(std::string(role_name(role)) + "@" + out.summary_.tag, profile::DeclineOrigin::backend, regime,
-                           "role " + std::string(role_name(role)) + " has no " + std::string(family.name) +
-                               " launch site in this build for a matrix of the pack: it stays on the incumbent storage"),
-                log));
-    }
-    // A selected width the pack (or the family's build) has no routed entry for: the routed banks stay, one record.
-    if ((request.routed || request.routed275) && out.routed_bound_ == 0U) {
-        const std::string width = request.routed275 ? "rot-lut275" : "rot-lut325";
-        static_cast<void>(profile::record_decline(
-            decline_of(std::string("routed-expert@") + out.summary_.tag, profile::DeclineOrigin::load, regime,
-                       std::string(kRoutedEnv) + "=" + width + ": the pack codes no routed-expert " + width +
-                           " entry; the routed banks stay on " + out.routed_storage_),
-            log));
+                decline_of(std::string("routed-expert@") + out.summary_.tag, profile::DeclineOrigin::load, regime,
+                           std::string(kRoutedEnv) + "=" + width + ": the pack codes no routed-expert " + width +
+                               " entry; the routed banks stay on " + out.routed_storage_),
+                *log));
+        }
     }
     return out;
+}
+
+Overlay Overlay::open(const Family& family, const Request& request, std::string_view regime, std::ostream& log) {
+    return open_impl(family, request, regime, &log);
+}
+
+Overlay Overlay::probe(const Family& family, const Request& request) {
+    return open_impl(family, request, {}, nullptr);
 }
 
 const AdmittedSite* Overlay::find(std::string_view tensor) const noexcept {
@@ -164,6 +181,17 @@ Status Overlay::bind_tiles(const AdmittedSite& site, rot_lut::PackTiles& out) co
 Status Overlay::bind_tiles(const AdmittedSite& site, rot_lut::PackTiles275& out) const {
     if (!pack_) return {Error::malformed, "hybrid rot-lut overlay is off"};
     return rot_lut::bind_tiles(*pack_, site.tensor, out);
+}
+
+std::string Overlay::content_hex() const {
+    if (!pack_) return {};
+    return hex_of(pack_->identity(), pack_->identity().bytes.size());
+}
+
+Digest256 effective_head_digest(std::string_view identity) {
+    strix::core::Sha256 h;
+    h.update(identity.data(), identity.size());
+    return {h.finish()};
 }
 
 std::string Overlay::describe() const {

@@ -870,6 +870,7 @@ struct Engine::Impl {
         std::uint64_t workspace;
         std::size_t rows;
         bool sp4;
+        ::strix::weight::hybrid_rot_lut::Pass pass;
         bool operator==(const HeadBinding&) const = default;
     };
     std::optional<device::native::StreamOwner> head_capture_stream;
@@ -1346,14 +1347,18 @@ struct Engine::Impl {
     ::strix::hip_rot_lut::HybridDevice hybrid;
     ::strix::hip_rot_lut::HybridDevice::HeadWindow hybrid_head{};
     void load_hybrid_rot_lut(std::uint64_t vocab_first);
+    [[nodiscard]] std::string hybrid_head_identity() const {
+        return hybrid.effective_head_identity(
+            resident.head && ::strix::weight::hybrid_rot_lut::process_request().on(), hybrid_head);
+    }
     // True when the overlay's head ran the pass ([count][kHidden] FP32 -> y [count][vn]); false: the caller's head runs.
     bool hybrid_head_rows(const float* x, std::size_t count, float* y, ::strix::weight::hybrid_rot_lut::Pass pass,
                           hipStream_t stream) {
         return hybrid_head && hybrid.launch(hybrid_head.view, hybrid_head.role, pass, x, static_cast<unsigned>(count), y, stream);
     }
     void enqueue_head_tiles(const float* rows_in, std::size_t n, float* out, std::size_t tile_rows, hipStream_t stream,
-                            ::strix::weight::hybrid_rot_lut::Pass pass = ::strix::weight::hybrid_rot_lut::Pass::decode);
-    void head_decode(const float* rows_in, std::size_t n);
+                            ::strix::weight::hybrid_rot_lut::Pass pass);
+    void head_decode(const float* rows_in, std::size_t n, ::strix::weight::hybrid_rot_lut::Pass pass);
 
     std::vector<std::uint32_t> head_argmax(const float* rows_in, std::size_t n);
 

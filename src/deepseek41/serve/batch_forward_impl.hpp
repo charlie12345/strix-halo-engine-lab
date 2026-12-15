@@ -21,6 +21,8 @@
 #include "xport/ds41_adapter.hpp"
 #include "hip_deepseek41_prefill_xport.hpp"
 #include "strix/ds41_decode_xport.hpp"
+#include "strix/ds41_stage_state.hpp"
+#include "strix/engram/step_worker.hpp"
 #include "strix/ds41_engram.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "strix/ds41_moe.hpp"
@@ -194,8 +196,7 @@ struct BatchForward::Impl {
     std::string trellis_announced;          // identity of the prepared sites (TrellisContext::announced_identity)
     std::uint64_t trellis_device = 0;       // weights + staging + HEADOUT rows + o_a group staging (== footprint().trellis)
     std::uint64_t trellis_library = 0;      // the library workspaces (queried at load; not in footprint())
-    // The bound hybrid head's row buffer, inside trellis_device (known only once the pack binds, so not in
-    // footprint().trellis; the residency ledger reserves it for a requested pack).
+    // Head-rows bytes added solely for the bound hybrid head (0 when trellis HEADOUT already owns head_rows).
     std::uint64_t hybrid_head_rows_bytes = 0;
     std::map<std::string, const ds41::TrellisSite*> trellis_sites;
     Dev<float> tr_gate, tr_up, tr_act;  // trellis shared expert [R][I] (F32)
@@ -257,6 +258,7 @@ struct BatchForward::Impl {
     } trace_events;
     hipStream_t stream = nullptr;
     std::array<ds41::attn::LayerAttention, 40> roles{};
+    std::vector<ds41::pipe::LayerStateUse> state_uses;
 
     // ---- per request (slot) ----
     struct LayerState {
@@ -347,6 +349,7 @@ struct BatchForward::Impl {
     bool expert_tp = false;
     ds41::VocabSlice head_slice{};
     std::unique_ptr<ds41::EngramRowReader> engram_reader;
+    engram::StepWorker engram_worker;
     std::vector<std::uint8_t> engram_bytes;
     // STRIX_DS41_ENGRAM_ASYNC=1: the NVMe reads run on a host thread, one batch per Engram layer straight into its
     // pinned staging, while the plan is enqueued; each layer's upload waits only for its own rows (same bytes).
@@ -447,12 +450,12 @@ struct BatchForward::Impl {
     }
     void zero_slot(Slot& s) {
         for (auto& L : s.layers) {
-            check(hipMemsetAsync(L.ring.p, 0, L.ring.bytes(), stream), "ring");
+            if (L.ring.p != nullptr) check(hipMemsetAsync(L.ring.p, 0, L.ring.bytes(), stream), "ring");
+            if (L.kv != nullptr) {
+                check(hipMemsetAsync(L.kv, 0, L.kv_bytes, stream), "kv cache");
+                check(hipMemsetAsync(L.idx, 0, L.idx_bytes, stream), "index cache");
+            }
             if (L.carry[0].p != nullptr) {
-                if (L.kv != nullptr) {
-                    check(hipMemsetAsync(L.kv, 0, L.kv_bytes, stream), "kv cache");
-                    check(hipMemsetAsync(L.idx, 0, L.idx_bytes, stream), "index cache");
-                }
                 for (int k = 0; k < 2; ++k) {
                     check(hipMemsetAsync(L.carry[k].p, 0, L.carry[k].bytes(), stream), "carry");
                     check(hipMemsetAsync(L.carry_valid[k].p, 0, L.carry_valid[k].bytes(), stream), "carry");

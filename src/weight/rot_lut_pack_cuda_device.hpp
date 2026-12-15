@@ -38,9 +38,10 @@ struct CalibSession;
 int calib_open(int device, CalibSession*& session, std::string& detail);
 void calib_close(CalibSession* session) noexcept;
 // The factor in the pair basis: h and u k x k (calib::Factor), v and m the block metrics (k / 64 blocks of 64 x 64,
-// pair_calib::block_metrics). Copied to the device; the pointers are not kept.
+// pair_calib::block_metrics), and optional block-64 permutation group_order (k / 64 entries, or null for identity).
+// Copied to the device; the pointers are not kept.
 int calib_bind_factor(CalibSession* session, std::size_t k, const double* h, const double* u, const double* v, const double* m,
-                      std::string& detail);
+                      const std::uint32_t* group_order, std::string& detail);
 
 struct CalibRequest {
     const float* w = nullptr;  // rows x k, source basis
@@ -62,5 +63,16 @@ struct CalibResult {
     std::size_t slabs = 0, peak_device_bytes = 0;
 };
 int calib_code(CalibSession* session, PairFormat format, const CalibRequest& request, CalibResult& out, std::string& detail);
+
+// Fast CUDA calibrated coder session (--cuda-fast): GPU FP64 Reverse-Cholesky factor (cuSOLVER + cuBLAS) +
+// GPU FP32 FFMA row coder (cublasSgemm + FP32 warp descent).
+struct FastCalibSession;
+int fast_calib_open(int device, FastCalibSession*& session, std::string& detail);
+void fast_calib_close(FastCalibSession* session) noexcept;
+int fast_calib_build_factor(FastCalibSession* session, std::size_t k, const double* raw_moments_lower, double damp, bool act_order,
+                            double bound, double& identity_error, std::string& detail);
+int fast_calib_bind_factor(FastCalibSession* session, std::size_t k, const double* h, const double* u, const double* v, const double* m,
+                           const std::uint32_t* group_order, std::string& detail);
+int fast_calib_code(FastCalibSession* session, PairFormat format, const CalibRequest& request, CalibResult& out, std::string& detail);
 
 }  // namespace strix::weight::rot_lut::cuda_pack::device

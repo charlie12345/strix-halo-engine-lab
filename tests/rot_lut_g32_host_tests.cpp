@@ -593,6 +593,25 @@ void inverse_identity(std::mt19937& rng) {
     for (std::size_t i = 0; i < k; ++i)
         for (std::size_t j = 0; j <= i; ++j) singular[i * k + j] = 1.0;  // rank one
     check(throws([&] { (void)calib::verified_inverse_factor(singular, k, 0.0); }), "a singular matrix without damp throws");
+    // Reverse-Cholesky + 32-probe Rademacher check: agrees with verified_inverse_factor to FP64 rounding and keeps
+    // thread independence and refusals.
+    const auto rev = calib::verified_inverse_factor_reverse(h, k, calib::kDefaultDamp, 3U);
+    const auto rev1 = calib::verified_inverse_factor_reverse(h, k, calib::kDefaultDamp, 1U);
+    check(rev.identity_error < calib::kIdentityBound, "reverse factor: |U^T U H z - z| < 1e-5");
+    check(rev.u == rev1.u && rev.identity_error == rev1.identity_error, "reverse factor independent of thread count");
+    check(rev.dead == factor.dead && rev.h == factor.h, "reverse factor keeps damped H and dead mask");
+    double max_u_diff = 0.0, max_u_norm = 0.0;
+    for (std::size_t idx = 0; idx < k * k; ++idx) {
+        max_u_diff = std::max(max_u_diff, std::fabs(rev.u[idx] - factor.u[idx]));
+        max_u_norm = std::max(max_u_norm, std::fabs(factor.u[idx]));
+    }
+    check(max_u_diff <= 1e-11 * max_u_norm, "reverse factor U matches verified_inverse_factor to 1e-11 relative");
+    std::printf("reverse factor: reported identity error %.3g, max |U_rev - U| / |U| = %.3g\n",
+                rev.identity_error, max_u_diff / std::max(max_u_norm, 1e-30));
+    check(throws([&] { (void)calib::verified_inverse_factor_reverse(h, k, calib::kDefaultDamp, 1U, 1e-30); }),
+          "reverse factor: a missed bound throws");
+    check(throws([&] { (void)calib::verified_inverse_factor_reverse(singular, k, 0.0); }),
+          "reverse factor: a singular matrix without damp throws");
 }
 
 // An input that never fired takes the mean diagonal of the inputs that did: the damping of the live inputs follows
@@ -989,8 +1008,41 @@ void cone_from_full_moments(std::mt19937& rng) {
         }
     }
     const double tau = calib::cone_tau(k);
-    check(calib::shrink_cone_moments(own, routed, pooled, k, tau) == bank.shrunk(1U, tau), "cone from full moments == accumulator, an expert with rows");
+    check(bank.effective_rows(1U) > 0.0 && bank.effective_rows(1U) < static_cast<double>(routed),
+          "Kish n_eff is strictly below raw row count for unequal router gates");
+    check(calib::shrink_cone_moments_effective(own, bank.effective_rows(1U), pooled, k, tau) == bank.shrunk(1U, tau),
+          "cone from full moments with Kish n_eff == accumulator, an expert with rows");
     check(calib::shrink_cone_moments({}, 0U, pooled, k, tau) == bank.shrunk(2U, tau), "cone from full moments == accumulator, an expert without rows");
+    // Kish n_eff exact check: equal gates -> n_eff == rows; 500 tiny gates (0.02) + 5 dominant gates (0.60) -> n_eff ~ 5.01.
+    {
+        calib::RoutedConeMoments kish(2U, k);
+        for (std::size_t r = 0; r < 20U; ++r) kish.add_routed(0U, 0.35, x.data() + (r % rows) * k);
+        check(std::fabs(kish.effective_rows(0U) - 20.0) < 1e-12, "Kish n_eff equals raw rows for uniform gates");
+        for (std::size_t r = 0; r < 500U; ++r) kish.add_routed(1U, 0.02, x.data() + (r % rows) * k);
+        for (std::size_t r = 0; r < 5U; ++r) kish.add_routed(1U, 0.60, x.data() + (r % rows) * k);
+        check(kish.rows(1U) == 505U && kish.effective_rows(1U) > 5.0 && kish.effective_rows(1U) < 6.5,
+              "Kish n_eff catches skewed router gates (505 rows -> ~5.6 effective)");
+    }
+    // Own-diagonal shrinkage (w2 / down_proj): preserves expert diagonal energy ratios, shrinks off-diagonals by
+    // n_eff / (n_eff + tau), gives dead neurons 1 + damp, unseen experts (1 + damp) I, and ignores pooled moments.
+    {
+        auto x_dead = x;
+        for (std::size_t r = 0; r < rows; ++r) x_dead[r * k + 7U] = 0.0F;
+        calib::RoutedConeMoments down(2U, k);
+        for (std::size_t r = 0; r < 40U; ++r) down.add_routed(0U, 0.4, x_dead.data() + r * k);
+        const auto h_down = down.shrunk(0U, tau, calib::kDefaultDamp, calib::ConeTarget::own_diagonal);
+        const auto h_unseen = down.shrunk(1U, tau, calib::kDefaultDamp, calib::ConeTarget::own_diagonal);
+        const auto factor_down = calib::verified_inverse_factor_reverse(h_down, k, 0.0);
+        check(factor_down.identity_error < calib::kIdentityBound, "own-diagonal shrunk moments pass factor identity");
+        check(std::fabs(h_down[7U * k + 7U] - (1.0 + calib::kDefaultDamp)) < 1e-12 && h_down[7U * k + 0U] == 0.0,
+              "own-diagonal: dead SwiGLU neuron gets 1 + damp and zero off-diagonals");
+        check(std::fabs(h_unseen[0] - (1.0 + calib::kDefaultDamp)) < 1e-15 && h_unseen[1] == 0.0,
+              "own-diagonal: unseen expert gets isotropic (1 + damp) I without pooled moments");
+        const auto h_full_diag = calib::shrink_cone_moments_effective(own, bank.effective_rows(1U), {}, k, tau, calib::kDefaultDamp,
+                                                                      calib::ConeTarget::own_diagonal);
+        check(h_full_diag == bank.shrunk(1U, tau, calib::kDefaultDamp, calib::ConeTarget::own_diagonal),
+              "own-diagonal from full moments (empty pool) == accumulator");
+    }
     check(throws([&] { (void)calib::shrink_cone_moments(own, routed, std::vector<double>(k * k, 0.0), k, tau); }) &&
               throws([&] { (void)calib::shrink_cone_moments(own, routed, pooled, k + 1U, tau); }) &&
               throws([&] { (void)calib::shrink_cone_moments(own, routed, pooled, k, -1.0); }),

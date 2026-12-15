@@ -395,6 +395,7 @@ std::uint32_t max_serve_slots(const Args& a) {
 
 strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dist::Communicator* comm, std::uint32_t rank) {
     strix::deepseek41::BatchForwardOptions o;
+    o.first_layer = !a.hetero_listen.empty() ? a.hetero_cut : 0U;
     o.layers = a.layers;
     o.max_positions = a.context;
     o.slots = a.slots;
@@ -541,9 +542,9 @@ void bind_worker_status(serve::DeploymentCallbacks& d, const Args& a, std::strin
 
 // STRIX_HYBRID_ROT_LUT_PACK as the pair hello compares it, before either rank loads: empty without a request (the
 // route hash of a launch without a pack is unchanged), else the requested pack's content identity (SHA-256 of the
-// file; "unreadable" when this rank cannot read it), the role selection and the wide route. Ranks that request
-// different packs, or only one of them a pack, fail the hello. Whether the pack then binds is compared at load
-// (BatchForward: hybrid_head_identity()).
+// file; "unreadable" when this rank cannot read it), the role selection, the wide route and any routed width. Ranks
+// that request different packs, or only one of them a pack, fail the hello. Whether the pack then binds is compared
+// at load (BatchForward: hybrid_head_identity()).
 std::string hybrid_request_identity() {
     namespace hy = strix::weight::hybrid_rot_lut;
     const auto& request = hy::process_request();
@@ -554,7 +555,9 @@ std::string hybrid_request_identity() {
     } catch (const std::exception&) {
         content = "unreadable";
     }
-    return "|hybrid " + content + " roles " + hy::roles_text(request.roles) + (request.wide == hy::WideRoute::f16 ? " wide f16" : "");
+    return "|hybrid " + content + " roles " + hy::roles_text(request.roles) +
+           (request.wide == hy::WideRoute::f16 ? " wide f16" : "") +
+           ((request.routed || request.routed275) ? " routed " + std::string(hy::routed_word(request)) : std::string{});
 }
 
 // Use the same namespace in the pair hello, execution identity and both persistent tiers.
@@ -819,20 +822,29 @@ struct VisionStack {
     explicit VisionStack(strix::vision::GgufWeights&& s) : source(std::move(s)) {}
 };
 
-// Loads and admits the vision GGUF (pinned size + SHA-256, strict validation, match to the target), builds the device
-// tower and the bridge. The weights are uploaded now when STRIX_VISION_RESIDENT (default on), else by the first image.
-// Throws std::exception on any refusal (the server then does not start). Nothing of the file is printed or copied.
+// Loads and admits the vision GGUF (strict validation + target match before full read; pinned size + SHA-256
+// enforced for the 1017 source revision while structurally validated 1214 vision checkpoints are accepted cleanly),
+// builds the device tower and the bridge. The weights are uploaded now when STRIX_VISION_RESIDENT (default on),
+// else by the first image. Throws std::exception on any refusal (the server then does not start).
 std::unique_ptr<VisionStack> make_vision_stack(const Args& a, const strix::deepseek41::Config& target, const serve::BpeTokenizer& tokenizer,
                                                const serve::media::Limits& limits) {
     namespace ds = strix::deepseek41;
     namespace vis = strix::vision;
     vis::HostBudget budget;
-    budget.exact_bytes = ds::pinned_file(ds::PinnedFileKind::vision_bf16).bytes;
+    budget.admit = [&](const strix::gguf::FileInfo& header) {
+        const auto vm = ds::validate_vision(header);
+        ds::require_vision_matches_target(vm.config, target);
+        if (vm.config.source_revision == ds::pinned_source_revision) {
+            const auto& pin = ds::pinned_file(ds::PinnedFileKind::vision_bf16);
+            if (header.file_size != pin.bytes)
+                throw std::invalid_argument(std::string(pin.file_name) + ": byte count differs from the admitted file");
+        }
+    };
     auto st = std::make_unique<VisionStack>(vis::GgufWeights{std::filesystem::path(a.vision), ds::vision_reader_limits(), budget});
     const auto sha = strix::sha256_bytes_fast(std::span<const std::byte>(st->source.bytes()));
-    ds::admit_file(ds::PinnedFileKind::vision_bf16, st->source.bytes().size(), sha);
     st->model = ds::validate_vision(st->source.info());
     ds::require_vision_matches_target(st->model.config, target);
+    ds::admit_vision_file(st->model.config, st->source.bytes().size(), sha);
     st->adapter = std::make_unique<ds::VisionAdapter>(st->model.config, strix::model_content_identity_hex(sha));
     st->adapter->bind(st->source, st->weights);
     const vis::EncoderConfig cfg = st->adapter->config();
@@ -2749,6 +2761,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     const auto weights = fwd.weight_bytes(), per_slot = fwd.state_bytes_per_slot(), workspace = fwd.workspace_bytes();
     const auto trellis = fwd.trellis_bytes() + fwd.trellis_library_bytes();
     const auto trellis_id = fwd.trellis_identity();
+    const auto hybrid = fwd.hybrid_bytes();
     const std::uint64_t pool_bytes = a.pool != 0U ? fwd.pool_bytes() : 0U;  // the pool's arenas, allocated at start-up
     config.status_extra = [&](serve::Json& out) {
         const auto [free, total] = fwd.device_memory();
@@ -2761,6 +2774,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
             mem.set("trellis_bytes", serve::Json(trellis));
             mem.set("trellis_identity", serve::Json(trellis_id));
         }
+        if (hybrid != 0U) mem.set("hybrid_rot_lut_bytes", serve::Json(hybrid));
         mem.set("device_free_bytes", serve::Json(static_cast<std::uint64_t>(free)));
         mem.set("device_total_bytes", serve::Json(static_cast<std::uint64_t>(total)));
         out.set("memory", std::move(mem));
@@ -5399,6 +5413,7 @@ void describe(const Args& a) {
         mem.set("workspace_bytes", serve::Json(f.workspace));
         mem.set("kv_pool_bytes", serve::Json(f.pool));
         if (f.trellis != 0U) mem.set("trellis_bytes", serve::Json(f.trellis));  // + the library workspaces (queried at load)
+        if (f.hybrid != 0U) mem.set("hybrid_rot_lut_bytes", serve::Json(f.hybrid));
         std::uint64_t dspark = 0;
         if (const auto contexts = dspark_context_slots(a, r); dw && contexts != 0U) {
             const auto df = strix::ds41::dspark::DeviceDrafter::footprint(dw->weights, contexts);
@@ -5410,7 +5425,7 @@ void describe(const Args& a) {
             dspark = dspark_footprint_bytes(dw->weights, a, r);
         }
         // the target (BatchForward::footprint) + the drafter; the trellis library workspaces and hipMalloc rounding are not in it
-        mem.set("total_bytes", serve::Json(f.weights + f.state_per_slot * a.slots + f.workspace + f.pool + f.trellis + dspark));
+        mem.set("total_bytes", serve::Json(f.weights + f.state_per_slot * a.slots + f.workspace + f.pool + f.trellis + f.hybrid + dspark));
         ranks.push(std::move(mem));
     }
     mode.set("memory", std::move(ranks));

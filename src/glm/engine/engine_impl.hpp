@@ -511,12 +511,14 @@ struct Engine::Impl {
     // unchanged. The routed experts are never in the overlay.
     ::strix::hip_rot_lut::HybridDevice hybrid;
     ::strix::hip_rot_lut::HybridDevice::HeadWindow hybrid_head{};
+    std::string hybrid_head_id = "none";
     void bind_hybrid_rot_lut();
     // The effective outcome both ranks agreed on (hybrid_rot_lut_agreement.hpp identity_text), "" when the request is off:
     // published to the receipts, the pair hello and the prefix identity through Engine::hybrid_identity().
     std::string hybrid_identity;
     // Device bytes of the overlay head staged beside the trellis head (0: no overlay head to stage); the ledger's swap peak.
     std::uint64_t hybrid_swap_peak_bytes() const;
+    [[nodiscard]] std::string hybrid_routed_identity() const;
     // STRIX_HYBRID_ROT_LUT_ROUTED=rot-lut325 (glm/load/glm_hybrid_rot_lut.hpp): the MoE layers whose 288 x 3 routed
     // matrices the pack codes as rot-lut325 entries. Decided before the memory plan (open_routed_rot_lut325, host only),
     // so the plan and the load both skip those layers' EXL3 routed slices and allocate one bank per layer instead
@@ -534,9 +536,13 @@ struct Engine::Impl {
     void load_routed_rot_lut325(LayerW& w, const std::string& m);
     void report_routed_rot_lut325();
     // A layer on a rot-lut325 bank has no EXL3 routed image for a prefill path's own MoE: its chunk rows take the
-    // engine's MoE seam in blocks of 8 rows, as for a path that asks for the seam (moe_by_row).
+    // engine's MoE seam in grouped wide tiles (up to kRotLutPrefillRows rows per call: one shared-expert GEMM and
+    // expert-major grouped WMMA routed walks instead of B=8 ungrouped Chunk=1 slices).
+    static constexpr unsigned kRotLutPrefillRows = 512U;
     bool moe_rows_by_seam(const LayerW& w) const { return w.moew.r325.on() || pf->moe_by_row(); }
-    unsigned moe_seam_block(const LayerW& w) const { return w.moew.r325.on() ? 8U : std::clamp(pf->moe_row_block(), 1U, 8U); }
+    unsigned moe_seam_block(const LayerW& w) const {
+        return w.moew.r325.on() ? kRotLutPrefillRows : std::clamp(pf->moe_row_block(), 1U, 8U);
+    }
     // Head of `count` final-normed rows: [count][kHidden] FP32 -> out [count][vocab_n].
     void run_head(const float* in, float* out, unsigned count, hipStream_t s,
                   ::strix::weight::hybrid_rot_lut::Pass pass = ::strix::weight::hybrid_rot_lut::Pass::decode) {

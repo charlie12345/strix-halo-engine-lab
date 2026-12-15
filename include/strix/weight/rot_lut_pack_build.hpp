@@ -62,6 +62,8 @@ struct Recipe {
     double damp = calib::kDefaultDamp;   // relative damping of the moments
     std::optional<double> iso_var{};     // output-variance correction of the row scales (the vocabulary head)
     unsigned threads = 1U;               // never changes the bytes
+    bool act_order = true;               // pair formats: sort 64-col blocks by descending tr(H'_gg) before LDLQ
+    bool cuda_fast = false;              // pair formats: --cuda-fast (GPU FP64 factor + FP32 FFMA coder)
 };
 
 struct CodedMatrix {
@@ -141,8 +143,9 @@ inline calib::Factor make_factor(std::vector<double> moments, std::size_t column
 // (empty: an expert that received none takes the pool) shrunk towards the pooled moments of the bank's input with
 // strength tau, unit mean diagonal plus damp. Both full, lower triangle filled, source basis.
 inline std::vector<double> cone_moments(const std::vector<double>& own, std::uint64_t own_rows, const std::vector<double>& pooled,
-                                        std::size_t columns, double tau, double damp) {
-    return calib::shrink_cone_moments(own, own_rows, pooled, columns, tau, damp);
+                                        std::size_t columns, double tau, double damp,
+                                        calib::ConeTarget target = calib::ConeTarget::pooled) {
+    return calib::shrink_cone_moments(own, own_rows, pooled, columns, tau, damp, target);
 }
 
 // w: rows x columns in the source basis; rotated in place. factor: null for the plain squared error, or make_factor of
@@ -173,10 +176,12 @@ inline CodedMatrix code_matrix(std::vector<float>& w, std::size_t rows, std::siz
     return code_matrix(w, rows, columns, &factor, recipe);
 }
 
-// The cone of a routed expert's entry: the pooled input its own moments were shrunk towards, and the strength.
+// The cone of a routed expert's entry: the pooled input its own moments were shrunk towards (or empty/self-diag for
+// own-diagonal shrinkage on down_proj/w2), the strength and the target.
 struct Cone {
     std::string_view pooled_input;
     double tau = 0.0;
+    calib::ConeTarget target = calib::ConeTarget::pooled;
 };
 
 // Calibration digest of an entry coded with statistics: `statistics` is the SHA-256 of the statistics file, `input` the
@@ -209,15 +214,22 @@ inline Digest256 calibration_identity(const Digest256& statistics, std::string_v
     number(std::bit_cast<std::uint64_t>(calib::kIsoVarMin));
     number(std::bit_cast<std::uint64_t>(calib::kIsoVarMax));
     if (pair_width(recipe.bits)) {
-        // A pair entry: the generation of the calibrated pair coder (block feedback, exact group descent, sweeps).
-        constexpr std::string_view pair_tag = "strix-rot-lut-pair-calibration@1";
+        // A pair entry: the generation of the calibrated pair coder (block-64 act_order, weighted multi-scale feedback seed,
+        // exact group descent, sweeps).
+        constexpr std::string_view pair_tag = "strix-rot-lut-pair-calibration@2";
         hash.update(pair_tag.data(), pair_tag.size());
+        number(recipe.act_order ? 1U : 0U);
+        if (recipe.cuda_fast) {
+            constexpr std::string_view fast_tag = "cuda-fast-f32@1";
+            hash.update(fast_tag.data(), fast_tag.size());
+        }
     }
     number(cone ? 1U : 0U);
     if (cone) {
         number(cone->pooled_input.size());
         hash.update(cone->pooled_input.data(), cone->pooled_input.size());
         number(std::bit_cast<std::uint64_t>(cone->tau));
+        if (cone->target != calib::ConeTarget::pooled) number(static_cast<std::uint64_t>(cone->target));
     }
     return {hash.finish()};
 }
@@ -227,6 +239,7 @@ struct PairFormat325 {
     using Shape = core::rot_lut325::Shape;
     using Group = core::rot_lut325::Group;
     static constexpr unsigned kBits = kPairBits, kPairCodes = core::rot_lut325::kPairCodes;
+    static constexpr double kSeedRms = core::rot_lut325::PairCodebook::kSeedRms;
     static constexpr cuda_pack::PairDeviceFormat kDevice = cuda_pack::PairDeviceFormat::rot_lut325;
     static constexpr std::string_view kName = "rot-lut325";
     static constexpr int level_x(unsigned code) { return core::rot_lut325::level_x(code); }
@@ -251,6 +264,7 @@ struct PairFormat275 {
     using Shape = core::rot_lut275::Shape;
     using Group = core::rot_lut275::Group;
     static constexpr unsigned kBits = kPair275Bits, kPairCodes = core::rot_lut275::kPairCodes;
+    static constexpr double kSeedRms = core::rot_lut275::PairCodebook::kSeedRms;
     static constexpr cuda_pack::PairDeviceFormat kDevice = cuda_pack::PairDeviceFormat::rot_lut275;
     static constexpr std::string_view kName = "rot-lut275";
     static constexpr int level_x(unsigned code) { return core::rot_lut275::level_x(code); }
@@ -339,9 +353,11 @@ inline CodedMatrix code_pair_matrix(std::span<const float> w, std::size_t rows, 
 }
 
 // The verified inverse factor of an input's moments for a pair entry: the moments (columns x columns, lower triangle
-// filled, source basis) in the H64 basis of the pair formats. damp as make_factor.
-inline calib::Factor make_pair_factor(std::vector<double> moments, std::size_t columns, double damp, unsigned threads = 1U) {
-    return pair_calib::make_factor(std::move(moments), columns, damp, threads);
+// filled, source basis) in the H64 basis of the pair formats. damp as make_factor; act_order sorts 64-col blocks by
+// descending tr(H'_gg) before Reverse-Cholesky.
+inline calib::Factor make_pair_factor(std::vector<double> moments, std::size_t columns, double damp, unsigned threads = 1U,
+                                      bool act_order = true) {
+    return pair_calib::make_factor(std::move(moments), columns, damp, threads, act_order);
 }
 
 // A calibrated pair entry of a [rows, columns] matrix in the source basis, coded against `factor` (make_pair_factor).
@@ -416,6 +432,41 @@ inline CodedMatrix code_pair_matrix(cuda_pack::PairCalibDevice& device, std::spa
     out.relative_output_error = coded.output_energy > 0.0 ? coded.output_error / coded.output_energy : 0.0;
     out.plain_output_error = coded.output_energy > 0.0 ? coded.plain_output_error / coded.output_energy : 0.0;
     out.factor_identity_error = factor->identity_error;
+    return out;
+}
+
+// Fast CUDA calibrated coder (--cuda-fast): codes against a factor built and resident on the GPU via
+// PairCalibDevice::bind_moments_gpu().
+template <class P>
+inline CodedMatrix code_pair_matrix_resident(cuda_pack::PairCalibDevice& device, std::span<const float> w, std::size_t rows,
+                                             std::size_t columns, double factor_identity_error, const Recipe& recipe) {
+    namespace pair = core::rot_lut_pair;
+    if (rows == 0U || rows > UINT32_MAX || columns > UINT32_MAX || w.size() != rows * columns)
+        throw std::invalid_argument(std::string(P::kName) + " pack: bad matrix size");
+    const typename P::Shape shape{static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), 1U};
+    if (shape.bytes() == 0U)
+        throw std::invalid_argument(std::string(P::kName) + " pack: a matrix needs complete 64-column groups and tiles");
+    for (const float v : w)
+        if (!std::isfinite(v)) throw std::invalid_argument(std::string(P::kName) + " pack: non-finite source weight");
+    cuda_pack::PairCalibRows coded;
+    device.code_rows_resident(P::kDevice, w, rows, columns, recipe.options.feedback, recipe.options.refit, recipe.options.cd_sweeps, coded);
+    std::vector<typename P::Group> groups(coded.scales.size());
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        pair::Pairs pairs;
+        for (unsigned p = 0; p < pair::kPairs; ++p) pairs.code[p] = coded.codes[g * pair::kPairs + p];
+        pairs.scale = coded.scales[g];
+        groups[g] = P::encode(pairs);
+    }
+    CodedMatrix out;
+    out.bits = P::kBits;
+    out.rows = rows;
+    out.columns = columns;
+    out.calibrated = true;
+    out.entry.payload = P::image(shape, groups);
+    out.relative_weight_error = coded.weight_energy > 0.0 ? coded.weight_error / coded.weight_energy : 0.0;
+    out.relative_output_error = coded.output_energy > 0.0 ? coded.output_error / coded.output_energy : 0.0;
+    out.plain_output_error = coded.output_energy > 0.0 ? coded.plain_output_error / coded.output_energy : 0.0;
+    out.factor_identity_error = factor_identity_error;
     return out;
 }
 

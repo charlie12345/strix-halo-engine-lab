@@ -22,8 +22,9 @@
 // (core::rot_lut325::kIntegerIdentity), for every pass. Off (the default), routed entries of an admitted pack stay
 // unbound and the routed banks are untouched. A family without a routed site refuses a pack that codes a routed
 // bank, as before. kRoutedEnv=rot-lut275 is the same statement for rot-lut275 entries (2.75 bit per weight,
-// core::rot_lut275::kIntegerIdentity) of a family whose routed launch reads that width (Family::routed275_site); the
-// switch selects one width, and entries of the other width stay unbound.
+// core::rot_lut275::kIntegerIdentity) of a family whose routed launch reads that width (Family::routed275_site);
+// kRoutedEnv=rot-lut275+325 (or rot-lut325+275 / auto) binds both widths so a mixed pack replaces each layer at the
+// width the pack codes for it. Selecting a single width leaves entries of the other width unbound.
 //
 // One contract for every family and backend. A family supplies its tensor naming map (Family::classify) and the
 // matrices its build has a launch site for; everything else is here: the switches, the tier rule, the pack admission
@@ -39,9 +40,9 @@
 //                                      checks every bound matrix's shape against the loaded model.)
 //   STRIX_HYBRID_ROT_LUT_PACK_ID       64 hex digits: pinned content identity of the pack (optional).
 //   STRIX_HYBRID_ROT_LUT_ROLES         comma list of head, dense, shared-expert, drafter (default: all four).
-//   STRIX_HYBRID_ROT_LUT_ROUTED        off (default) | rot-lut325 | rot-lut275: bind the pack's routed-expert entries
-//                                      of that pair width in place of the family's routed banks (TURBO first gate;
-//                                      refused under EXACT).
+//   STRIX_HYBRID_ROT_LUT_ROUTED        off (default) | rot-lut325 | rot-lut275 | rot-lut275+325 | rot-lut325+275 | auto:
+//                                      bind the pack's routed-expert entries of the selected pair width(s) in place of
+//                                      the family's routed banks (TURBO first gate; refused under EXACT).
 //   STRIX_HYBRID_ROT_LUT_WIDE          off (default) | f16: draft and prefill passes of 17 rows or more through the
 //                                      FP16 evaluation (its own numerical identity; decode and verify stay integer).
 //   STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN  0 (default) | 1: admit the overlay under the EXACT / quality profile as an
@@ -163,12 +164,19 @@ struct Request {
     std::optional<Digest256> checkpoint, pin;
     RoleMask roles = kOverlayRoles;
     WideRoute wide = WideRoute::off;
-    bool routed = false;              // kRoutedEnv=rot-lut325: bind rot-lut325 routed-expert entries
-    bool routed275 = false;           // kRoutedEnv=rot-lut275: bind rot-lut275 routed-expert entries
+    bool routed = false;              // kRoutedEnv=rot-lut325|rot-lut275+325|auto: bind rot-lut325 routed-expert entries
+    bool routed275 = false;           // kRoutedEnv=rot-lut275|rot-lut275+325|auto: bind rot-lut275 routed-expert entries
     bool exact_opt_in = false;
     Tier tier = Tier::exact;
     [[nodiscard]] bool on() const noexcept { return !pack.empty(); }
 };
+
+[[nodiscard]] constexpr std::string_view routed_word(bool routed325, bool routed275) noexcept {
+    return routed325 && routed275 ? "rot-lut275+325" : routed275 ? "rot-lut275" : routed325 ? "rot-lut325" : "off";
+}
+[[nodiscard]] constexpr std::string_view routed_word(const Request& r) noexcept {
+    return routed_word(r.routed, r.routed275);
+}
 
 using Lookup = std::function<const char*(const char*)>;
 
@@ -221,8 +229,9 @@ struct Resolution {
 // a preset kTierEnv that names another tier (std::invalid_argument). A tier refusal is the record Overlay::open
 // writes for the same request, so a run that meets both declines once.
 [[nodiscard]] inline Resolution resolve(const Family& family, const Lookup& env, profile::Name tier, bool baseline);
-// One line for --print-effective-config.
-[[nodiscard]] inline std::string describe(const Family& family, const Resolution& resolution);
+// One line for --print-effective-config (with include_path=false, omits mount paths so path-independent pair hashes
+// depend only on verified pack identity rather than filesystem layout).
+[[nodiscard]] inline std::string describe(const Family& family, const Resolution& resolution, bool include_path = true);
 
 // ---- load side -------------------------------------------------------------------------------------------------------------
 struct AdmittedSite {
@@ -245,9 +254,14 @@ public:
     // Opens and admits the pack of `request` for `family`. Never throws for a decline. `log` receives the records.
     [[nodiscard]] static Overlay open(const Family& family, const Request& request, std::string_view regime,
                                       std::ostream& log);
+    // Host-only admission probe (footprint / capacity planning): identical admission rules to open(), without writing
+    // to stderr or mutating profile::process_declines().
+    [[nodiscard]] static Overlay probe(const Family& family, const Request& request);
 
     [[nodiscard]] bool on() const noexcept { return pack_ != nullptr; }
     [[nodiscard]] const rot_lut::PackSummary& summary() const noexcept { return summary_; }
+    // Full 64-hex SHA-256 content identity of the verified pack (empty when off).
+    [[nodiscard]] std::string content_hex() const;
     [[nodiscard]] const std::vector<AdmittedSite>& sites() const noexcept { return sites_; }
     [[nodiscard]] const AdmittedSite* find(std::string_view tensor) const noexcept;
     // The vocabulary head of the pack (at most one is admitted), or nullptr.
@@ -269,6 +283,7 @@ public:
     [[nodiscard]] std::string describe() const;
 
 private:
+    static Overlay open_impl(const Family& family, const Request& request, std::string_view regime, std::ostream* log);
     std::shared_ptr<const LowbitPack> pack_;
     rot_lut::PackSummary summary_;
     std::vector<AdmittedSite> sites_;
@@ -461,7 +476,12 @@ inline Request request_from(const Lookup& env) {
         const std::string_view routed = parameters[5].value;
         if (routed == "rot-lut325") request.routed = true;
         else if (routed == "rot-lut275") request.routed275 = true;
-        else if (routed != "off") detail::reject(kRoutedEnv, routed, "expected off, rot-lut325 or rot-lut275");
+        else if (routed == "rot-lut275+325" || routed == "rot-lut325+275" || routed == "auto") {
+            request.routed = true;
+            request.routed275 = true;
+        } else if (routed != "off") {
+            detail::reject(kRoutedEnv, routed, "expected off, rot-lut325, rot-lut275, rot-lut275+325 or auto");
+        }
     }
     return request;
 }
@@ -524,20 +544,101 @@ inline Resolution resolve(const Family& family, const Lookup& env, profile::Name
     return out;
 }
 
-inline std::string describe(const Family& family, const Resolution& resolution) {
+inline std::string describe(const Family& family, const Resolution& resolution, bool include_path) {
     std::string out = "hybrid_rot_lut family=" + std::string(family.name);
-    if (resolution.decline) return out + " requested=" + resolution.decline->requested + " effective=incumbent reason=\"" +
-                                   resolution.decline->reason + "\"";
+    if (resolution.decline) {
+        out += include_path ? " requested=" + resolution.decline->requested : std::string(" requested=pack");
+        return out + " effective=incumbent reason=\"" + resolution.decline->reason + "\"";
+    }
     const Request& r = resolution.request;
     if (!r.on()) return out + " off";
-    return out + " pack=" + r.pack + " tier=" + std::string(tier_word(r.tier)) + " roles=" + roles_text(r.roles) +
+    const bool want325 = r.routed && family.routed_site;
+    const bool want275 = r.routed275 && family.routed275_site;
+    return out + (include_path ? " pack=" + r.pack : std::string()) + " tier=" + std::string(tier_word(r.tier)) +
+           " roles=" + roles_text(r.roles) +
            " bound_roles=" + roles_text(static_cast<RoleMask>(r.roles & (family.head_serves | family.bound))) + " wide=" +
            (r.wide == WideRoute::f16 ? "f16" : "off") + " routed=" +
-           (r.routed && family.routed_site ? std::string("rot-lut325 (requested; in place of ") + std::string(family.routed_storage) + ")"
-            : r.routed275 && family.routed275_site
-                ? std::string("rot-lut275 (requested; in place of ") + std::string(family.routed_storage) + ")"
+           ((want325 || want275)
+                ? std::string(routed_word(want325, want275)) + " (requested; in place of " + std::string(family.routed_storage) + ")"
                 : std::string(family.routed_storage)) +
            (r.exact_opt_in ? " exact_opt_in=1" : "");
+}
+
+// Canonical post-load effective identity of a rank's hybrid rot-lut head, for cross-rank agreement and cache keys.
+// Depends only on verified pack content, bound role and active wide arithmetic (never on the filesystem path), so two
+// ranks mounting the same bytes at different paths agree, two ranks with different bytes at the same path disagree,
+// and a rank that declined locally (OOM, SP4 conflict, shape mismatch) disagrees with a peer that bound the head.
+[[nodiscard]] inline std::string effective_head_identity(bool requested, bool bound, std::string_view tag,
+                                                         std::string_view content_hex, Role role,
+                                                         WideRoute wide, bool wide_f16_resident) {
+    if (!bound) return requested ? "declined" : "none";
+    std::string out(tag);
+    out += ":role=";
+    out += role_name(role);
+    out += ":wide=";
+    out += (wide == WideRoute::f16 && wide_f16_resident) ? "f16" : "off";
+    if (!content_hex.empty()) {
+        out += ":content=";
+        out += content_hex;
+    }
+    return out;
+}
+
+// Exact device bytes HybridDevice::load(overlay, max_rows, ..., head_rows) allocates: every bound non-routed matrix
+// (using head_rows.count for a windowed head, else site.rows) plus the A8 input pack (codes + scales for
+// min(max_rows, kIntegerRows)) and, when wide == WideRoute::f16 && max_rows >= kWideFromRows, the FP16 input pack.
+// Returns 0 when the overlay is off, has no bound non-routed site, max_rows == 0, or head_rows lies outside the head.
+[[nodiscard]] inline std::uint64_t planned_device_bytes(const Overlay& overlay, unsigned max_rows,
+                                                        RowWindow head_rows = {}) noexcept {
+    if (!overlay.on() || max_rows == 0U) return 0U;
+    std::uint64_t bytes = 0U;
+    std::uint32_t width = 0U;
+    std::size_t bound_count = 0U;
+    for (const auto& site : overlay.sites()) {
+        if (!site.bound || site.role == Role::routed_expert) continue;
+        const bool head = site.family_role == Role::head;
+        if (head && !head_rows.whole() && !inside(head_rows, site.rows)) return 0U;
+        const bool window = head && !head_rows.whole();
+        const std::uint64_t rows = window ? head_rows.count : site.rows;
+        bytes += rot_lut::resident_bytes(site.bits, site.columns, rows);
+        if (site.columns > width) width = site.columns;
+        ++bound_count;
+    }
+    if (bound_count == 0U) return 0U;
+    const unsigned integer_rows = max_rows < kIntegerRows ? max_rows : kIntegerRows;
+    const std::uint64_t code_bytes = std::uint64_t{integer_rows} * (width / 4U) * sizeof(std::uint32_t);
+    const std::uint64_t scale_bytes = std::uint64_t{integer_rows} * (width / 256U) * sizeof(float);
+    bytes += code_bytes + scale_bytes;
+    if (overlay.request().wide == WideRoute::f16 && max_rows >= kWideFromRows)
+        bytes += std::uint64_t{max_rows} * width * sizeof(std::uint16_t);
+    return bytes;
+}
+
+// True when `overlay` binds a vocabulary head matching the loaded model's (vocab, hidden) geometry.
+[[nodiscard]] inline bool head_shape_admitted(const Overlay& overlay, std::uint64_t vocab,
+                                              std::uint64_t hidden) noexcept {
+    if (!overlay.on()) return false;
+    const AdmittedSite* h = overlay.head();
+    return h != nullptr && h->bound && h->rows == vocab && h->columns == hidden;
+}
+
+// 256-bit SHA-256 digest of a canonical effective head identity string.
+[[nodiscard]] Digest256 effective_head_digest(std::string_view identity);
+
+// Post-load effective hybrid head agreement across a rank pair. Exchanges the 32-byte SHA-256 digest of
+// `local_identity` and refuses the pair whenever the two ranks' effective heads differ (local memory/SP4/shape
+// decline on one rank, different pack bytes under the same path, different role, or different active wide route).
+template <class Exchange>
+inline void agree_head_identity(std::string_view engine, std::uint32_t rank, std::string_view local_identity,
+                                Exchange&& exchange) {
+    const Digest256 local = effective_head_digest(local_identity);
+    Digest256 peer{};
+    exchange(std::as_bytes(std::span<const std::uint8_t, 32>(local.bytes)),
+             std::as_writable_bytes(std::span<std::uint8_t, 32>(peer.bytes)));
+    if (peer.bytes != local.bytes)
+        throw std::runtime_error(std::string(engine) + ": the ranks disagree on the hybrid rot-lut head (rank " +
+                                 std::to_string(rank) + " runs " + std::string(local_identity) +
+                                 "); bind the same STRIX_HYBRID_ROT_LUT_PACK on both ranks, or on neither");
 }
 
 }  // namespace strix::weight::hybrid_rot_lut

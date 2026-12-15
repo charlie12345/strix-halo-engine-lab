@@ -297,14 +297,14 @@ double host_available_gib() {
 
 }  // namespace
 
-// Only the pinned model identity and requested geometry are consulted; never reads the model.
-static std::vector<std::uint32_t> residency_keys(const std::string& path, std::uint32_t L, std::uint32_t E) {
+// Only the expected model identity and requested geometry are consulted; never reads the model.
+static std::vector<std::uint32_t> residency_keys(const std::string& path, std::uint32_t L, std::uint32_t E,
+                                                 std::string_view expected_sha256) {
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot read residency seed");
     std::string head;
     std::getline(in, head);
-    const auto& pin = strix::deepseek41::pinned_file(strix::deepseek41::PinnedFileKind::target_q2);
-    const std::string want = "ds41-residency-v1 sha256=" + std::string(pin.sha256_hex) + " layers=" + std::to_string(L) + " experts=" + std::to_string(E);
+    const std::string want = "ds41-residency-v1 sha256=" + std::string(expected_sha256) + " layers=" + std::to_string(L) + " experts=" + std::to_string(E);
     if (head.rfind(want + " ", 0) != 0) throw std::runtime_error("residency seed: model / geometry mismatch");
     std::vector<std::uint32_t> keys;
     std::string tok;
@@ -823,6 +823,8 @@ int main(int argc, char** argv) {
         const std::array candidates{strix::session::DrafterCandidate{"dspark", {}, asset.file_name, asset.bytes}};
         if (const auto found = strix::session::discover_drafter_sidecar(model, candidates, "dspark"))
             draft_file = found->path.string();
+        else if (const auto by_suffix = strix::session::find_drafter_by_suffix(model, "-DSpark-MXFP4.gguf"); !by_suffix.empty())
+            draft_file = by_suffix;
     }
     if (default_chat_draft && !draft_file.empty() && drafter_mode != strix::ds41::rtx::DrafterMode::off)
         phases_arg = "exact0,pressure,exact8,schats8,schats0";
@@ -879,6 +881,13 @@ int main(int argc, char** argv) {
             if (!draft_file.empty()) std::fprintf(stderr, "draft vocab: no auto directory; using full\n");
         }
     }
+    const bool strict_target_pin = strix::deepseek41::is_pinned_filename(
+        strix::deepseek41::PinnedFileKind::target_q2, fs::path(model).filename().string());
+    std::string target_sha256 = std::string(strix::deepseek41::pinned_file(strix::deepseek41::PinnedFileKind::target_q2).sha256_hex);
+    if (!strict_target_pin && !receipt.empty()) {
+        try { target_sha256 = strix::weight::read_receipt_sha256(receipt); }
+        catch (const std::exception& e) { if (!print_config) usage(e.what()); }
+    }
     const char* residency_env = ::strix::levers::raw("STRIX_DS41_RESIDENCY");
     const std::string auto_path = residency_env && *residency_env ? residency_env : model + ".residency";
     if (residency_seed == "auto") {
@@ -888,7 +897,7 @@ int main(int argc, char** argv) {
         if (fs::exists(auto_path, ec)) {
             try {
                 // The admitted target has 384 routed experts per layer. Rechecked against the reader below.
-                residency_keys(auto_path, layers_arg, 384);
+                residency_keys(auto_path, layers_arg, 384, target_sha256);
                 residency_seed = auto_path;
                 std::fprintf(stderr, "residency: auto seed %s\n", auto_path.c_str());
             } catch (const std::exception& e) {
@@ -901,7 +910,7 @@ int main(int argc, char** argv) {
     if (warmup_graphs == "auto") warmup_graphs = serve_dir.empty() ? "" : "0,8";
     if (residency_seed == "none") residency_seed.clear();
     if (!residency_auto && !residency_seed.empty()) {
-        try { residency_keys(residency_seed, layers_arg, 384); }
+        try { residency_keys(residency_seed, layers_arg, 384, target_sha256); }
         catch (const std::exception& e) { usage(e.what()); }
     }
     if (residency_save == "none") residency_save.clear();
@@ -1321,9 +1330,15 @@ int main(int argc, char** argv) {
     if (layers_arg == 40U || !receipt.empty()) {
         if (receipt.empty()) usage("the full model needs --receipt (admitted SHA-256 of this file)");
         const auto& pin = strix::deepseek41::pinned_file(strix::deepseek41::PinnedFileKind::target_q2);
-        try { admitted = strix::weight::admit_file(model, receipt, pin.bytes, pin.sha256_hex); }
-        catch (const std::exception& e) { usage(e.what()); }
-        o.weight_read.primary_sha256 = pin.sha256_hex;
+        try {
+            if (strict_target_pin) {
+                admitted = strix::weight::admit_file(model, receipt, pin.bytes, pin.sha256_hex);
+                target_sha256 = std::string(pin.sha256_hex);
+            } else {
+                admitted = strix::weight::admit_file_from_receipt(model, receipt, &target_sha256);
+            }
+        } catch (const std::exception& e) { usage(e.what()); }
+        o.weight_read.primary_sha256 = target_sha256;
     }
     std::ofstream js, tl;
     // a step's record (JSON line + timeline lines) is formatted and written while the next step runs (CudaStepIo::
@@ -1633,7 +1648,7 @@ int main(int argc, char** argv) {
             if (!routes.empty()) to.seed = seed_order(routes, seqmod, L, E);
             if (!residency_seed.empty()) {  // the last session's residency first (validated), then the routes' order
                 std::vector<std::uint32_t> keys;
-                try { keys = residency_keys(residency_seed, L, E); }
+                try { keys = residency_keys(residency_seed, L, E, target_sha256); }
                 catch (const std::exception& e) {
                     if (!residency_auto) usage(e.what());
                     std::fprintf(stderr, "residency: %s; using routes order\n", e.what());
@@ -1972,7 +1987,7 @@ int main(int argc, char** argv) {
             const auto t2 = ordinary_rows.accept(transaction, fed, s, engram_gate);
             auto next_token = s.tokens.empty() ? fed.back() : s.tokens.back();
             if (sampler) {
-                next_token = rs::sample_final_row(*sampler, s.logits, s.rows, std::uint64_t{pos} + s.rows);
+                next_token = rs::sample_final_row(*sampler, s.logits, s.logits_rows, std::uint64_t{pos} + s.rows);
                 p.commit_window(s.rows, next_token);
             }
             if (!stream_out.empty()) last_stream_fnv = row_fnv(0);
@@ -2204,12 +2219,15 @@ int main(int argc, char** argv) {
                     const std::vector<std::uint32_t> rows(tokens.begin() + at, tokens.begin() + at + n);
                     const auto pos = p.position();
                     const bool sample = sampler && at + n == count;
-                    if (sampler) prompt.logits = io.logits = chat_logits || sample;
+                    if (sampler) {
+                        prompt.logits = io.logits = chat_logits;
+                        prompt.logits_last_row = io.logits_last_row = !chat_logits && sample;
+                    }
                     WindowTimes wt;
                     const auto result = wide ? p.step(rows, prompt) : run_window(rows, wt);
                     if (wide) (void)ordinary_rows.accept(no_tier_token, rows, result, engram_gate);
                     qual_prompt(phase, pos, rows, result);
-                    next = sample ? rs::sample_final_row(*sampler, result.logits, n, std::uint64_t{pos} + n) : result.tokens.back();
+                    next = sample ? rs::sample_final_row(*sampler, result.logits, result.logits_rows, std::uint64_t{pos} + n) : result.tokens.back();
                     p.commit_window(n, next);
                     if (census && census_used) census_records[census_used - 1].committed = n;
                     if (draft) append_committed(n, at + n < count);
@@ -2691,7 +2709,7 @@ int main(int argc, char** argv) {
             meta << "{\"event\":\"census_request\",\"request_id\":" << census_request
                  << ",\"effective_config\":" << effective_config()
                  << ",\"binary_sha256\":\"" << census_binary_hash << "\",\"tierstream_archive_sha256\":\"" << STRIX_TIERSTREAM_SHA256
-                 << "\",\"target_admitted_sha256\":\"" << strix::deepseek41::pinned_file(strix::deepseek41::PinnedFileKind::target_q2).sha256_hex
+                 << "\",\"target_admitted_sha256\":\"" << target_sha256
                  << "\",\"draft_identity\":\"" << (census_draft_pinned ? "pinned-name-bytes" : "content") << "\",\"draft_sha256\":\"" << census_draft_hash
                  << "\",\"prompt_fnv1a64\":\"" << hex(prompt_hash)
                  << "\",\"context_position\":" << imported.position << ",\"context_digest\":\"" << hex(imported.digest())
@@ -3175,7 +3193,8 @@ int main(int argc, char** argv) {
                 io.draft_hidden = nullptr;
             } else {
                 // chats<K>[b<B>]: K predicted experts per layer, at most B prefetch copies per layer (default --prefetch-layer)
-                io.logits = chat_logits;  // the sampled path enables readback on decision rows below
+                io.logits = chat_logits;  // the sampled path enables final-row readback on decision rows below
+                io.logits_last_row = false;
                 auto* sampler = request_sampler ? &*request_sampler : nullptr;
                 const bool dphase = ph[0] == 'd';  // dchats: an alias of chats (the timeline always has dma_ms)
                 const auto kb = ph.substr(dphase ? 6 : 5);
@@ -3197,12 +3216,18 @@ int main(int argc, char** argv) {
                     } else {
                         for (std::uint32_t at = 0; at < P; ++at) {
                             const bool sample_row = sampler && at + 1U == P;
-                            if (sampler) io.logits = chat_logits || sample_row;
+                            if (sampler) {
+                                io.logits = chat_logits;
+                                io.logits_last_row = !chat_logits && sample_row;
+                            }
                             next = do_step({sq.second[at]}, name + "-prompt", at, false, false, sample_row ? sampler : nullptr);
                         }
                         if (sampler) prefetch_row0(next);
                     }
-                    if (sampler) io.logits = true;
+                    if (sampler) {
+                        io.logits = chat_logits;
+                        io.logits_last_row = !chat_logits;
+                    }
                     auto& outv = chat_plain[kb.substr(0, bpos) + "#" + std::to_string(occurrence) + "-" + c];
                     outv.assign(1, next);  // the prompt's next token, then one output per step
                     for (std::uint32_t i = 0; i < chat_steps; ++i) {
@@ -3233,6 +3258,7 @@ int main(int argc, char** argv) {
                         prev_counted = false;  // the next phase / chat starts a new cycle chain
                     }
                     qual_chat_end("plain:" + kb.substr(0, bpos) + "#" + std::to_string(occurrence) + "-" + c, name, outv);
+                    io.logits_last_row = false;
                 }
             }
         }
@@ -3476,13 +3502,16 @@ int main(int argc, char** argv) {
             auto idle_from = std::chrono::steady_clock::now();
             std::uint32_t served = 0;
             for (;;) {
-                const auto name = spool.take();
+                const double idle_left_s = serve_idle_s - std::chrono::duration<double>(std::chrono::steady_clock::now() - idle_from).count();
+                const auto wait_for = idle_left_s > 0.0
+                    ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(std::min(idle_left_s, 1.0)))
+                    : std::chrono::steady_clock::duration::zero();
+                const auto name = spool.take_wait(wait_for);
                 if (!name) {
                     if (std::chrono::duration<double>(std::chrono::steady_clock::now() - idle_from).count() > serve_idle_s) {
                         emit("{\"event\":\"serve_idle_exit\",\"idle_s\":" + std::to_string(serve_idle_s) + "}");
                         break;
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     continue;
                 }
                 const auto t_req = std::chrono::steady_clock::now();
@@ -4026,9 +4055,8 @@ int main(int argc, char** argv) {
         if (!residency_save.empty()) {  // the residency now (most recent first), for the next load's seed
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
             const auto keys = tier->residency();
-            const auto& pin = strix::deepseek41::pinned_file(strix::deepseek41::PinnedFileKind::target_q2);
             std::ostringstream rs_out;
-            rs_out << "ds41-residency-v1 sha256=" << pin.sha256_hex << " layers=" << L << " experts=" << E << " n=" << keys.size() << "\n";
+            rs_out << "ds41-residency-v1 sha256=" << target_sha256 << " layers=" << L << " experts=" << E << " n=" << keys.size() << "\n";
             for (std::size_t i = 0; i < keys.size(); ++i) rs_out << keys[i] << ((i + 1) % 32 == 0 ? "\n" : " ");
             rs::write_atomic(residency_save, rs_out.str() + "\n");
             emit("{\"event\":\"residency_saved\",\"keys\":" + std::to_string(keys.size()) + "}");

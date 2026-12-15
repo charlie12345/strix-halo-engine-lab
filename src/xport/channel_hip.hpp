@@ -4,6 +4,7 @@
 #include "channel.hpp"
 #include "staging.hpp"
 #include "row_fold.hpp"
+#include "zero_copy_grant.hpp"
 #include "busy_telemetry.hpp"
 // Shared TP2 staging/progress engine; engine-specific wire ABI lives in Traits.
 #include "strix/dist/communicator.hpp"
@@ -229,9 +230,16 @@ public:
         return !options_.replicated_state_check && wait_budget_ != 0 &&
                options_.tx_memory == Memory::host_coherent && options_.rx_memory == Memory::host_coherent;
     }
-    [[nodiscard]] unsigned replay_phase() const noexcept { return static_cast<unsigned>(next_ % slots_); }
+    [[nodiscard]] unsigned replay_phase() const noexcept { return ring_replay_phase(next_, slots_); }
     // Physical TX / RX slots: depth, plus one spare with zero-copy slots (ChannelOptions::zero_copy).
     [[nodiscard]] unsigned slot_count() const noexcept { return slots_; }
+    static constexpr unsigned kArgmaxMaxSplits = 64U;
+    static constexpr unsigned kArgmaxSplitMaxRows = 8U;
+    [[nodiscard]] void* argmax_partials() const noexcept { return argmax_scratch_dev_; }
+    [[nodiscard]] unsigned* argmax_row_counters() const noexcept {
+        return argmax_scratch_dev_ ? reinterpret_cast<unsigned*>(argmax_scratch_dev_ + kArgmaxMaxSplits * 16U) : nullptr;
+    }
+    [[nodiscard]] unsigned argmax_target_blocks() const noexcept { return argmax_target_blocks_; }
     template <class Work>
     void record_replay(Replay& replay, std::size_t messages, Work&& work) {
         begin_replay(replay, messages);
@@ -302,8 +310,11 @@ private:
                                       : run_ahead_jobs_[sequence % run_ahead_jobs_.size()];
     }
     [[noreturn]] void fail(const std::string& why, pair::FailureReason reason = pair::FailureReason::protocol) const;
+    [[nodiscard]] std::size_t slot_index(std::uint64_t sequence) const noexcept { return ring_slot_index(sequence, slots_); }
     std::byte* tx_slot(std::uint64_t sequence) const;
     std::byte* rx_slot(std::uint64_t sequence) const;
+    std::byte* fx_slot_host(std::uint64_t sequence) const;
+    std::byte* fx_slot_dev(std::uint64_t sequence) const;
 
     std::unique_ptr<dist::Transport> owned_;
     std::vector<Ticket> tickets_; // tagged API only; legacy GLM send/recv has no extra work
@@ -323,6 +334,8 @@ private:
     std::uint64_t* flags_dev_ = nullptr;
     unsigned* counter_dev_ = nullptr;
     std::uint64_t* gate_dev_ = nullptr;
+    std::byte* argmax_scratch_dev_ = nullptr;  // multi-block argmax partials [kArgmaxMaxSplits x 16B] + per-row counters
+    unsigned argmax_target_blocks_ = 1U;       // device compute units (clamped to kArgmaxMaxSplits) for split argmax
     std::uint64_t next_ = 0;       // sequences 1.. ; next_ = last sequence handed out by send()
     std::uint64_t released_ = 0;   // note_released(): highest RX sequence retired on the channel stream (caller side)
     int direct_id_ = -1;           // Transport::register_direct of the TX/RX slots; -1 = ordinary exchanges

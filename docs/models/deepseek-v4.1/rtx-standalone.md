@@ -21,15 +21,32 @@ per stage. See tierstream's
 [library reproduction guide](https://github.com/hyukudan/tierstream/blob/main/docs/reproduce.md)
 for the library side.
 
+## Experimental prompt sweep
+
+Set `STRIX_DS41_REPLICA_WIDE_PREFILL=1` before startup for 128-row prompt
+tiles in plain chat, speculative chat and session ingestion. The default,
+`0` and `--baseline` keep the existing windows. The census and prompts
+that fit one verify window also use those windows. `--print-config` reports
+`wide_prefill_rows`. Decode and verification retain their configured limits.
+
+The eager sweep borrows existing resident slots and stages the routed union
+in two groups of up to eight experts. Cold slices come from the weight file,
+including experts backed by the pinned decode tier. A capacity refusal on
+a hold leaves that layer on the file path. The combine uses original slot
+indices and the original expert split. Prompt and decode share one attention
+state and Engram history. DSpark receives committed hidden rows in order.
+Full-target logits, exported state, continuation and workload gates remain open.
+
 ## Build on Windows
 
 Use an x64 MSVC developer PowerShell with CMake (3.24 or newer), Ninja, and
 a CUDA toolkit supporting architecture 120. Build tierstream's CUDA static
 library first, using a compatible toolchain.
-This replica is built and tested against tierstream `main` at commit
-`4c823b4` (#14); the three-tier placement, whole-device budgets and file-read
-queue use its device-gated file tier and budget planner. The schedule and
-budget CPU tests link its CPU library (`build-cpu`) when that build exists.
+The replica uses tierstream's device-gated file tier and budget planner.
+The schedule and budget tests use the same archive as the replica.
+Configuration checks ABI 1,
+`SS_MFILE`, linked symbols and native option sizes. Set `STRIX_TIERSTREAM_LIBRARY`
+for an out-of-tree archive. Changing the tree or backend clears a stale override.
 
 From the repository root, with a tierstream checkout at the relative
 placeholder `TIERSTREAM`:
@@ -50,6 +67,19 @@ tree: CMake imports `build-cuda/tierstream.lib` and its `include` directory,
 then links the CUDA runtime/driver and Windows `avrt`/`winmm` libraries.
 Leaving that variable empty omits the replica target. The executable links
 `strix_ds41_cuda_tier`, `strix_ds41_cuda_prefill`, and `strix_ds41_cuda_dspark`.
+
+## Admission and integrity
+
+Full-model startup reads the entire open file for SHA-256 on every admission.
+The receipt must contain matching string fields `sha256` and `admitted_sha256`,
+integer `bytes` and `mtime_ns`, and boolean `match` set to true. Duplicate keys
+are refused. Tierstream must open the same file by volume, file number and size.
+`--weight-verify always` also builds per-expert XXH64 values from the held
+primary and checks initial loads and deferred FILE reads, even on one disk.
+This adds a second pass over expert payloads. With N greater than zero,
+`--verify N` independently rehashes the full admitted file after the run
+and samples N units for cached-copy checks. A FILE-only unit has no cached
+copy to compare.
 
 ## Run and persistent worker
 
@@ -127,6 +157,11 @@ staging buffers):
 | `--ram-inclusive-gib G\|auto\|0` | Pinned blocks that device experts keep as clean copies after a promotion; evicting such an expert is a drop, not a device-to-host copy. Only RAM left after the pinned homes is used (`auto`: up to 16 GiB) | `0` (exclusive, as before) until measured |
 | `--disk-prefetch` | Predictions may also read file-tier experts (a synchronous read on the library's service thread) | off: demand reads only |
 | `--disk-staging N` | Pinned staging buffers of the file reads | 8 |
+| `STRIX_DS41_TIER_HITS_FIRST=1` | Mixed windows compute resident gate/up and down before waiting for transfers. The GPU freezes each distinct expert once. Both passes write the original slots for one ordered combine. Requires the slot acquire helper. | off |
+| `STRIX_DS41_TIER_DISK_QUEUE_ADAPT=1` | Calibrate demand depth between one and the allocated AUTO queue. Requires AUTO. The tier3 record reports disk_depth_adapt (0 off, 1 active, 2 declined for prefetch or a single reader) and active depth. | off |
+| `STRIX_DS41_TIER_BANK_KEEP=1` | Keep bank-served FILE misses in pinned RAM at the head of the recency list. Value 2 inserts at the midpoint on supporting builds. | 0 |
+| `STRIX_DS41_TIER_CLEAN_EVICT=1` | Drop file-backed victims when no pinned block is free, avoiding a write-back. | off |
+| `STRIX_DS41_TIER_REVERT_UNUSED=1` | Return unused predictions to their source at the boundary. Already issued reads still drain. | off |
 | `--disk-queue auto\|N` | File reads in flight at once (at most `--disk-staging`). `auto` = tierstream's clamp(3 x read locations, 4, 8): one drive 4, two 6, three or more 8. Measured at 24+32 on one drive: 4 in flight +20 % plain / +26 % DSpark vs one at a time, 16 = 4 (one drive saturates), same bytes | auto; `STRIX_DS41_DISK_QUEUE=auto\|N`; `--disk-queue 1` / `--baseline` = one at a time |
 
 Which experts go where: the seed priority (the saved residency, then the
@@ -273,7 +308,7 @@ an explicit environment variable (`STRIX_DS41_RTX_BASELINE=1` over the lever's o
 
 | Profile | What runs |
 |---|---|
-| `default` (also no `--profile`) | Today's replica: every exact lever of the table below ON. `--print-config` is byte for byte the configuration without the switch. The layer-major exact prompt path is wanted here too but is pending (not in this build). |
+| `default` (also no `--profile`) | Today's replica: every exact lever of the table below ON. `--print-config` is byte for byte the configuration without the switch. The experimental layer-major prompt path requires explicit opt-in. |
 | `fast` | `default` plus every further exact lever and every bit-changing lever that has passed its quality qualification. None has yet, so `fast` runs the `default` levers and lists the fast-only rows as pending. |
 | `quality` | = `default`. DeepSeek on the RTX has no higher-precision expert pack, so there is nothing to trade for quality. |
 
@@ -295,7 +330,7 @@ an explicit environment variable (`STRIX_DS41_RTX_BASELINE=1` over the lever's o
 | Residency auto seed / save | exact | ON | ON | ON | ready | `--residency-seed none`, `--residency-save none` |
 | Warmup graphs (serve) | exact | ON | ON | ON | ready | `--warmup-graphs none` |
 | Engram RAM cache | exact | ON | ON | ON | ready | `--engram-cache-mb 0` |
-| Layer-major exact prompt path | exact | pending | pending | pending | PRO-qualified exact (about -5 %); pending owner review, not in this build | - |
+| Layer-major exact prompt path | exact | pending | pending | pending | Full-target parity pending. Explicit use is marked unqualified. | `STRIX_DS41_REPLICA_WIDE_PREFILL=1` |
 | Prefill service closed batches (batch-long) | exact | - | pending | - | pending: decision on the first member's TTFT | prefill service `--batch-max` |
 | DS FP16 dense prefill | bit-changing | - | pending | - | pending: quality qualification | prefill service |
 

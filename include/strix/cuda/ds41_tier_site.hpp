@@ -1,16 +1,19 @@
 #pragma once
 
+#include "strix/weight/source.hpp"
+
 // deepseek41 CUDA MoE site of the streamed-expert replica on tierstream's device-gated decode mode (the one weight cache
 // of every engine; design notes). Per layer, in the step's (captured) graph:
 //
-//   [layer 0]   ts_dg_enqueue_begin
+//   before segments, outside capture: ts_dg_enqueue_begin
 //   [predict]   layer l+1's router on layer l's F32 MoE input on a forked branch, then ts_dg_enqueue_predict(l)
 //   ts_dg_enqueue_export(l)   the window's ids (and the promised prediction count)
 //   the shared expert
+//   optional mixed window: freeze slots and run resident contributions
 //   ts_dg_enqueue_wait(l)
 //   resident routes (id -> slot through the library's table) + routed gate/up + down on the library's arena, combine,
 //   join of the predictor branch
-//   [last layer] ts_dg_enqueue_end
+//   after segments, outside capture: ts_dg_enqueue_end
 //
 // The host brackets every step with begin_token / end_token (ts_begin / ts_end); end_token throws when the library
 // refused the token (the outputs must be discarded). The expert bytes and the GEMVs are the engine's: only where the
@@ -26,8 +29,11 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
+
+struct ss_budget_ledger;
 
 namespace strix::ds41::cuda {
 
@@ -48,6 +54,8 @@ inline constexpr std::uint32_t kDiskQueueAuto = 0xFFFFFFFFu;
 
 struct TierSiteOptions {
     WeightReadOptions weight_read;
+    std::shared_ptr<const weight::Source> source;  // held, authenticated primary for a full model
+    bool verify_hash = false;  // verify every unit at load and on deferred FILE reads
     std::string model;                     // the GGUF the library reads the experts from
     std::uint32_t layers = 40;
     std::uint32_t slots = 0;               // persistent device slots, spares included
@@ -60,6 +68,7 @@ struct TierSiteOptions {
     std::uint32_t max_predict = 8;         // predicted experts per row at most (set_predict)
     std::uint32_t prefetch_per_layer = 4;
     std::uint32_t prefetch_per_token = 48;
+    ss_budget_ledger* ledger = nullptr;  // outlives the context, records actual library allocations
     std::uint64_t device_bytes = 0;        // the library's device budget (the arena + its controls)
     std::uint64_t host_bytes = 0;          // the library's pinned budget
     bool diag = true;                      // keep the per-layer timeline (and the demand copies' dma_ms)
@@ -73,6 +82,9 @@ struct TierSiteOptions {
     // keys by seed priority (then key order) take the pinned tier and the rest stay in the model file (read on demand,
     // through the weight_read stripes when given). UINT32_MAX = every non-resident key pinned (the two-tier cache).
     std::uint32_t pinned_units = 0xFFFFFFFFU;
+    bool hits_first = false;  // mixed routed windows only, frozen at open
+    bool disk_queue_adapt = false, clean_evict = false, revert_unused = false;
+    std::uint32_t bank_keep = 0;
     bool disk_prefetch = false;            // predictions may read file-tier experts too (off: demand reads only)
     std::uint32_t disk_staging = 8;        // pinned staging buffers of the file reads
     std::uint32_t disk_queue = 0;          // file reads in flight at once (0 = the library default, 1 = one at a time,
@@ -94,7 +106,7 @@ public:
     // Layer `layer`'s MoE site on `stream` (the step's first layer is layer 0; route_other launches another layer's
     // router on this layer's input). shared_join (CudaMoeSite::shared_join): the shared expert runs on the engine's side
     // branch, joined before the combine; hc_* (CudaMoeSite::hc_*): the FFN hc_expand folded into the combine.
-    void enqueue(std::uint32_t layer, std::uint32_t rows, const A8Rows& x, const std::uint32_t* ids, const float* weights, float* shared, float* raw, float* y,
+    void enqueue(std::uint32_t layer, std::uint32_t rows, std::span<std::uint8_t> workspace, const A8Rows& x, const std::uint32_t* ids, const float* weights, float* shared, float* raw, float* y,
                  const std::function<void(cudaStream_t)>& shared_expert,
                  const std::function<void(std::uint32_t, std::uint32_t, float*, std::uint32_t*, float*, cudaStream_t)>& route_other, cudaStream_t stream,
                  cudaEvent_t shared_join = nullptr, const float* hc_residual = nullptr, const float* hc_mixes = nullptr, float* hc_out = nullptr,
@@ -111,7 +123,9 @@ public:
     void hint_window(const std::uint32_t* tokens, std::uint32_t rows);
     [[nodiscard]] bool winpf() const noexcept;
 
-    void begin_token();
+    void begin_token(cudaStream_t stream);
+    void finish_segments(cudaStream_t stream);
+    void abort_token() noexcept;  // terminal: closes the context without accepting partial exports
     // After the step returned: ts_end (service, boundary, write-backs). Throws if the token was refused.
     void end_token(std::uint32_t rows = 1);
     // After end_token: the token's stats and per-layer timeline (kept out of the timed boundary, as the engine arm's).
@@ -141,7 +155,14 @@ public:
     // time, pinned drops, victim discards, clean copies kept / dropped, file-tier and clean-copy units now.
     [[nodiscard]] std::string tier3_json() const;
     static bool can_disk_tier() noexcept;  // the linked tierstream has SS_DG_DISK_TIER
+    [[nodiscard]] static constexpr std::uint64_t bank_slots(std::uint32_t rows, std::uint32_t k) noexcept {
+        return 2ULL * rows * k + 1U;  // two demand banks and the abort guard
+    }
+    [[nodiscard]] std::uint64_t predictor_bytes() const noexcept;
     [[nodiscard]] std::uint64_t device_bytes() const noexcept;
+    // Between tokens. A synchronous callback may read the held slots, and must finish all
+    // consumers before it returns. Missing entries are supplied by the prompt streamer.
+    void with_prompt_experts(const std::function<void(const std::vector<ExpertWeights>&)>& consume);
     [[nodiscard]] std::uint64_t host_bytes() const noexcept;
 
 private:

@@ -481,9 +481,9 @@ int main(int argc, char** argv) {
             // the DS/MiniMax 'hp' host path (STRIX_DIST_CRC_PARALLEL / HOST_CRC_OVERLAP / HOST_CHUNK_BYTES) is set by rank_defaults
             (void)::setenv("STRIX_DIST_WAIT_TIMEOUT_MS", "600000", 0);
             auto opened = strix::dist::open_pair(transport_spec, opt.rank);
-            pair_link = rd::prefill_link(opened.usb4_topology.streams, opened.direct != nullptr);
+            pair_link = rd::prefill_link(opened.link_layout);
             measured_prefill_pair = rd::ordinary_lossy_prefill(request, eff) &&
-                rd::measured_prefill_pair(opened.usb4_topology.streams, opened.direct != nullptr) && !deployment.plan;
+                rd::measured_prefill_pair(opened.link_layout) && !deployment.plan;
             auto probe = rd::single_lane_prefill(measured_prefill_pair,
                     rd::kPrefillProbePrompt, opt.capacity, opt.max_rows, decode_n, true, pair_link);
             rd::apply_promotion_scope(probe, promotion);

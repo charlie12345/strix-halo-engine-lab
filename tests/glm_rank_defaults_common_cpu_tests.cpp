@@ -344,6 +344,17 @@ void test_glm_turbo_pair_and_scope() {
     CHECK(rd::prefill_settings(rd::prefill_link(link2bq20, false), true) != rd::prefill_settings("usb4-host-2x1x40", true));
     std::array<Stream, 1> one_cable{{{"0", 40.0}}};
     CHECK(!rd::measured_prefill_pair(device, one_cable, false));
+    // RoCE v2 25 Gb/s RDMA with GPU-direct is a measured layout with its own execution key; host-only and other
+    // unmeasured RDMA rates decline.
+    const auto rdma25_direct = strix::dist::classify_rdma_link(25U, true);
+    CHECK(rd::measured_prefill_pair(device, rdma25_direct));
+    CHECK(rd::prefill_link(rdma25_direct) == "rdma-host-25+direct");
+    CHECK(rd::prefill_settings(rd::prefill_link(rdma25_direct), true) != rd::kTurboPrefillSettings);
+    CHECK(rd::single_lane_prefill(true, 8192, 8448, 8192, 64, true, rd::prefill_link(rdma25_direct)).link ==
+          "rdma-host-25+direct");
+    CHECK(!rd::measured_prefill_pair(device, strix::dist::classify_rdma_link(25U, false)));
+    CHECK(!rd::measured_prefill_pair(device, strix::dist::classify_rdma_link(100U, true)));
+    CHECK(!rd::measured_prefill_pair(device, strix::dist::classify_rdma_link(0U, true)));
 
     for (const bool peer_admitted : {false, true}) {
         bool admitted = true;

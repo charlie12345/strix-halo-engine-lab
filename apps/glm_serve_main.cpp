@@ -1555,8 +1555,8 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             (void)::setenv("STRIX_DIST_USB4_TIMEOUT_MS", "600000", 0);
             (void)::setenv("STRIX_DIST_WAIT_TIMEOUT_MS", "600000", 0);
             auto opened = strix::dist::open_pair(transport_spec, opt.rank);
-            pair_link = rd::prefill_link(opened.usb4_topology.streams, opened.direct != nullptr);
-            turbo_prefill_device = rd::ordinary_lossy_prefill(request, eff) && rd::measured_prefill_pair(opened.usb4_topology.streams, opened.direct != nullptr);
+            pair_link = rd::prefill_link(opened.link_layout);
+            turbo_prefill_device = rd::ordinary_lossy_prefill(request, eff) && rd::measured_prefill_pair(opened.link_layout);
             auto transport = std::move(opened.host);
             const auto& receipt = opened.receipt;
             if (deployment.provider) {

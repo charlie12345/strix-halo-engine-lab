@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -295,17 +296,22 @@ public:
     [[nodiscard]] weight::BorrowedShards file_form_weights() const;
     void share_prefill_weights(PrefillOptions&) const;
     // Host-only, before load: names and bytes file_form_weights() can return for these options (tensors a load
-    // may convert are left out). A deployment sizes the device prefill's own weights against it.
+    // may convert are left out). A deployment sizes the device prefill's own weights against it. trellis_replaced:
+    // the tensors with no Q8_0 copy at all under STRIX_DS41_TRELLIS_PREFILL=1 (strix/ds41_prefill_trellis.hpp; the
+    // prefill binds their trellis sites and loads nothing for them); empty when the binding is off.
     [[nodiscard]] static std::map<std::string, std::uint64_t> file_form_weight_sizes(const std::filesystem::path& gguf,
                                                                                     const BatchForwardOptions& options,
-                                                                                    std::vector<bool>* hybrid_layers = nullptr);
+                                                                                    std::vector<bool>* hybrid_layers = nullptr,
+                                                                                    std::shared_ptr<const weight::hybrid_rot_lut::Overlay>* prefill_overlay = nullptr,
+                                                                                    std::set<std::string>* trellis_replaced = nullptr);
     [[nodiscard]] const TargetModel& model() const noexcept;
     // The decode identity: true when the routed experts run expert TP (ds41-expert-tp2-i1152-v1), false expert parallel.
     [[nodiscard]] bool expert_tp() const noexcept;
     // Device memory now: free and total bytes (hipMemGetInfo).
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> device_memory() const;
     // World 2: `out` to the peer and the peer's message into `in` (same size on both ranks, <= 64 KiB) through the
-    // communicator, on this forward's stream (the serving control channel between steps).
+    // communicator, on this forward's stream (the serving control channel between steps). World 1 (one rank is the
+    // whole group, the serve's --transport single): `in` receives `out` after the stream is drained.
     void exchange_host(std::span<const std::byte> out, std::span<std::byte> in);
     // GPU-direct: no receive left posted early for a guessed next exchange (Communicator::quiesce on this forward's
     // stream, waited). Both ranks at the same point between exchanges, e.g. a server going idle; nothing on the host path.

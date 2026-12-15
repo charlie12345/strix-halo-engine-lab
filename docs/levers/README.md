@@ -676,6 +676,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_TRELLIS_MIX` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_TRELLIS_OA_GROUP` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_TRELLIS_OA_GROUP_LIB` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_TRELLIS_PREFILL` | text | site | unclassified | `docs/models/deepseek-v4.1/trellis-k5-v1.md` |
 | `STRIX_DS41_TRELLIS_QAKV_PAIR` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_TRELLIS_SITES` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_VRAM_TOTAL_GIB` | text | site | unclassified | `docs/models/deepseek-v4.1/rtx-standalone.md` |
@@ -1563,6 +1564,7 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_ROUTES_IN` | text | site | unclassified | `docs/engine/lowbit-calibration.md` |
 | `STRIX_MOE_ROUTES_OUT` | text | site | unclassified | `docs/engine/lowbit-calibration.md` |
 | `STRIX_MOE_ROUTE_CENSUS` | text | site | unclassified | `docs/engine/kernels/moe-route-prune.md` |
+| `STRIX_MOE_ROUTE_HIST` | text | site | unclassified | `docs/engine/lowbit-calibration.md` |
 | `STRIX_MOE_ROUTE_INLINE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_ROUTE_NULL` | text | site | unclassified | `docs/optimizations.json` |
 | `STRIX_MOE_ROUTE_STATS` | flag | off | diagnostic | `docs/optimizations.json` |

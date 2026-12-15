@@ -36,6 +36,8 @@
 
 struct ss_budget_ledger;
 
+namespace strix::weight::hybrid_rot_lut { class Overlay; }
+
 namespace strix::ds41::cuda {
 
 class GgufExpertReader;
@@ -58,7 +60,8 @@ struct TierSiteOptions {
     // rot-lut pair pack resident on the device, walked by cuda::core::rot_lut_routed; routed_format must stay gguf_iq2_q2k).
     enum class RoutedStorage { tiered, resident_pairs };
     RoutedStorage routed_storage = RoutedStorage::tiered;
-    std::string routed_pack, checkpoint_sha256;
+    std::shared_ptr<const weight::hybrid_rot_lut::Overlay> routed_overlay;
+    bool stream_selected = false;
     WeightReadOptions weight_read;
     std::shared_ptr<const weight::Source> source;  // held, authenticated primary for a full model
     bool verify_hash = false;  // verify every unit at load and on deferred FILE reads
@@ -107,11 +110,28 @@ struct TierSiteOptions {
     // Optional per-layer [gate, up, down] byte offsets into `model` when rot-lut slots live in a binary slot
     // container rather than GGUF tensors (empty: use GgufExpertReader offsets).
     std::vector<std::array<std::uint64_t, 3>> rot_lut_layer_offsets;
+    std::vector<std::array<std::uint64_t, 3>> source_strides;
+    std::vector<std::uint32_t> physical_ids;
+};
+
+// Device-gated arenas have one fixed part shape each. Split the admitted pack by
+// format while preserving model layer order and logical expert numbering.
+struct TierPackPlan {
+    struct Group {
+        RoutedFormat format;
+        std::uint64_t unit_bytes;
+        std::vector<std::uint32_t> layers;
+    };
+    std::vector<Group> groups;
+    std::uint64_t mean_bytes = 0, bank_bytes = 0;
+    TierPackPlan(const weight::hybrid_rot_lut::Overlay&, MoeShape, std::uint32_t layers);
 };
 
 class TierSite {
 public:
     TierSite(const GgufExpertReader& reader, const TierSiteOptions& options);
+    TierSite(const MoeShape& shape, const TierSiteOptions& options);
+    TierSite(const MoeShape&, const TierSiteOptions&, const TierPackPlan&);
     ~TierSite();
     TierSite(const TierSite&) = delete;
     TierSite& operator=(const TierSite&) = delete;

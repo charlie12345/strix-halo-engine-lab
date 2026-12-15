@@ -529,6 +529,13 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
     require(e4b_turbo.levers == Name::turbo, "E4B TURBO reaches the native TURBO resolver");
 
     const auto dense = strix::model_description::load((data / "models/qwen3.8-27b.toml").string());
+    for (const std::string backend : {"hip", "cuda"}) {
+        probes.host = backend == "hip" ? Platform::linux_host : Platform::windows_host;
+        const auto server = resolve(parse({"serve", "qwen3.8-27b", "--backend", backend, "--asset", "model.gguf"}),
+                                    entries, matrix, probes, "bin", exists, &dense);
+        require(server.executable.stem() == "strix-" + backend + "-qwen35-serve" &&
+                server.args == std::vector<std::string>{"--model", "model.gguf"}, "dense server native defaults");
+    }
     probes.host = Platform::windows_host;
     auto req = parse({"run", "--model", "qwen3.8-27b", "--backend", "cuda", "--profile=turbo",
                       "--asset", "model.gguf", "--print-effective-config", "--", "--n-gen", "32"});
@@ -661,9 +668,28 @@ void model_presets(const fs::path& data, const ExecutableExists& exists) {
     req.args = {"--profile", "exact"};
     refuses([&] { (void)resolve(req, entries, matrix, probes, "bin", exists, &dense); }, "before engine arguments");
     refuses([] { (void)parse({"run", "qwen3.8-27b", "--profile", "best"}); }, "requires exact, fast, quality or turbo");
-    // quality parses (a base tier + the loop depth) but a model without [presets.quality] refuses it.
+    // The dense HIP quality preset uses exact arithmetic and the declared depth.
     require(parse({"run", "qwen3.8-27b", "--profile", "quality"}).profile == profile::Name::quality, "quality tier parses");
-    refuses([&] { (void)profile::resolve_model_preset(dense, profile::Name::quality, "hip"); }, "declares no quality profile");
+    require(profile::resolve_model_preset(dense, Name::quality, "hip").levers == Name::standard, "quality base");
+    probes.host = Platform::linux_host;
+    for (const std::string verb : {"run", "serve"}) {
+        const auto quality = parse({verb, "qwen3.8-27b", "--backend", "hip", "--asset", "model.gguf",
+                                    "--profile", "quality", "--dry-run"});
+        std::ostringstream line;
+        Command expected;
+        expected.executable = "--loop";
+        expected.args = {"4", "--loop-spec"};
+        require(strix::cli::launch(quality, entries, &dense, "bin", data, probes, exists, line) == 0 &&
+                line.str().find(command_line(expected)) != std::string::npos &&
+                line.str().find("qwen3.8-27b.toml") != std::string::npos, "quality forwards the declared depth");
+    }
+    probes.host = Platform::windows_host;
+    refuses([&] {
+        const auto unsupported = parse({"serve", "qwen3.8-27b", "--backend", "cuda", "--asset", "model.gguf",
+                                        "--loop", "2", "--dry-run"});
+        std::ostringstream line;
+        (void)strix::cli::launch(unsupported, entries, &dense, "bin", data, probes, exists, line);
+    }, "cannot change depth");
     refuses([] { (void)parse({"run", "qwen3.8-27b", "--loop", "fast"}); }, "--loop=fast: expected off|auto|1..64");
 
     const auto invalid = strix::model_description::parse(

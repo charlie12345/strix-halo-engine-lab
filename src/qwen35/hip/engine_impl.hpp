@@ -106,7 +106,7 @@ const core::NullSite* dense_null_site(unsigned layers, unsigned width);
 strix::attn::KvBf16Window kv_shadow_window();
 void linear(const Tensor& w, const float* x, float* out, unsigned rows, hipStream_t s, const WideScratch& wide, const Iu4Scratch& iu4);
 void linear_add(const Tensor& w, const float* x, float* out, unsigned rows, hipStream_t s);
-bool loop_lora_group();
+bool loop_lora_group(unsigned rows = 1U);
 void linear_ready(const Tensor& w, const float* x, bool ready, float* out, unsigned rows, hipStream_t s,
                   const WideScratch& wide, const Iu4Scratch& iu4);
 void group_ready(std::initializer_list<std::pair<const Tensor*, float*>> members, const float* x, bool ready, unsigned rows,
@@ -246,6 +246,7 @@ struct HipEngine::Impl {
     float* split_ws = nullptr;
     unsigned* kv8_fail = nullptr;
     unsigned kv8_valid = 0, win_kv8_from = 0;
+    void finish_kv(Layer& y, unsigned n, unsigned pos, float scale, bool split);
     bool split_on() const { return opt.decode_kv != DecodeKv::exact && split_ws != nullptr && !tp.on; }
     // Full-attention decode on the shared prepared BF16 core (HipEngineOptions::decode_attn_core; adapter
     // decode_attn_core_hip.hpp). core_group 0 = dense_decode everywhere (every run without the option, EXACT included).
@@ -730,10 +731,10 @@ struct HipEngine::Impl {
                           const std::array<float*, core::kLoraInputSites>& outs, unsigned n);
     void loop_add(float* acc, const float* rhs, std::size_t count);
 
-    void loop_layer(core::LayerVisit visit, unsigned n, unsigned pos, const LoopLayer* ad, LoopWindow& window);
+    void loop_layer(core::LayerVisit visit, unsigned n, unsigned pos, const LoopLayer* ad, LoopWindow& window, bool cache_only);
 
     HipRowsOut run_looped(unsigned first, unsigned last, const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer,
-                          bool packed);
+                          bool packed, bool last_kv_only = false);
 
     struct ResidentDecodeRow {
         const std::uint32_t* input = nullptr;

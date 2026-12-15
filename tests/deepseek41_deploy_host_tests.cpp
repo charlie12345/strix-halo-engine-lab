@@ -27,6 +27,7 @@ std::uint64_t DevicePrefill::owned_weight_bytes(const std::filesystem::path&, co
 }
 namespace {
 struct Args {
+    std::uint64_t (*vision_peak)(std::uint32_t, std::uint32_t) = nullptr;
     std::string model = "fixture.gguf", model_id = "deepseek-v4.1-flash", deploy = "auto", transport = "usb4auto";
     std::string dspark, hetero_listen;
     std::uint32_t context = 4096, slots = 4, layers = 40, prefill_rows = 4096;
@@ -44,7 +45,8 @@ struct BatchForward {
     static Footprint footprint(const std::string&, const NativeOptions& o) {
         return {40ULL << 30, std::uint64_t{o.context} * 1024, 1ULL << 30, 0, 0};
     }
-    static std::map<std::string, std::uint64_t> file_form_weight_sizes(const std::string&, const NativeOptions&) { return {}; }
+    static std::map<std::string, std::uint64_t> file_form_weight_sizes(const std::string&, const NativeOptions&,
+                                                                       std::vector<bool>* = nullptr) { return {}; }
 };
 // Host stand-in for the serve binary's slot ceiling (the fixture has no cohort route: the row limit).
 std::uint32_t max_serve_slots(const Args&) { return BatchForward::configured_row_limit(); }
@@ -88,6 +90,18 @@ int main() try {
     auto plan = strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a));
     require(!plan.refused && plan.ranks.size() == 2 && plan.chosen.topology == "tp2", "DS41 target admission");
     require(plan.ranks[0].footprint.weights == 40ULL << 30 && plan.ranks[0].kv_bytes == 16ULL << 20, "native describe accounting");
+    a.vision_peak = [](std::uint32_t rank, std::uint32_t rows) -> std::uint64_t { return rows + rank; };
+    a.prefill_rows_auto = true;
+    plan = strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a));
+    require(!plan.refused, "vision with automatic rows");
+    for (unsigned rank = 0; rank < 2; ++rank) {
+        const auto& extra = plan.ranks[rank].footprint.extra;
+        require(std::any_of(extra.begin(), extra.end(), [&](const auto& entry) {
+            return entry.first == "vision" && entry.second == a.context + rank;
+        }), "rank-specific vision budget");
+    }
+    a.vision_peak = nullptr;
+    a.prefill_rows_auto = false;
     a.prefix_cache_mb = 512;
     plan = strix::deploy::resolve(*a.deploy_spec, {d, d}, Ds41FootprintProvider(a));
     require(plan.refused && plan.reasons[0].find("prefix/session cache") != std::string::npos, "unknown peak refuses");

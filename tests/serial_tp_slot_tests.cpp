@@ -1,3 +1,4 @@
+#include "strix/serve/packed_slot_cohort.hpp"
 #include "strix/serve/serial_slot.hpp"
 #include "strix/serve/serial_tp.hpp"
 
@@ -57,7 +58,7 @@ struct Native {
             logits[2U * i] = static_cast<float>(ids[i]);
             logits[2U * i + 1U] = -logits[2U * i];
         }
-        return {logits.data()};
+        return {read_scores ? logits.data() : nullptr};
     }
 
     void read_top(Rows, std::uint32_t n, std::uint32_t* out) const { std::copy_n(picks.begin(), n, out); }
@@ -68,7 +69,7 @@ struct Native {
         pending.clear();
     }
 
-    bool split = false;
+    bool split = false, read_scores = true;
     std::vector<std::uint32_t> seen, pending;
     std::array<std::uint32_t, 4> picks{};
     std::array<float, 8> logits{};
@@ -80,6 +81,11 @@ struct Events {
 
 struct Phases {
     Events& events;
+    void score_demand(Native& engine, bool read) const { engine.read_scores = read; }
+    void recover_scores(Native& engine, Native::Rows& rows, unsigned count) const {
+        check(count == engine.pending.size(), "recover the complete live window");
+        rows.logits = engine.logits.data();
+    }
     void begin_prompt(Native& engine) const {
         engine.split = false;
         engine.seen.clear();
@@ -117,6 +123,22 @@ struct FakeGather {
         return value;
     }
 };
+
+void demand_windows() {
+    Native native;
+    Events events;
+    serve::SerialSlot lane(native, Phases{events});
+    serve::PackedSlotCohort backend(lane, 1U, 4U, 32U);
+    backend.prefill(0U, std::array{1U, 2U}, true);
+    for (bool read : {false, true, false}) {
+        std::array<std::uint32_t, 2> picks{};
+        backend.verify(std::array{serve::CohortGroup{0U, 2U, read}}, std::array{4U, 7U}, picks);
+        check((lane.slot_rows().logits != nullptr) == read && picks == std::array{0U, 1U},
+              "replicated score hint controls this window only");
+        check(backend.read_row_logits(0U, 1U)[1] == -7.0F, "late read recovers pick-only logits");
+        backend.commit(std::array{1U});
+    }
+}
 
 void serial_lane() {
     Native native;
@@ -291,6 +313,7 @@ void policy() {
 }  // namespace
 
 int main() {
+    demand_windows();
     serial_lane();
     committed_lane();
     policy();

@@ -6,6 +6,7 @@
 //   strix-cuda-ds41-replica MODEL.gguf --import-state STATE --ref PAIR_LOG [--steps N] --arena-gib G [--spares N]
 //       [--arena-gib auto|G (default 80)] [--arena-headroom-gib G (auto: default 1.5)] [--positions N (alias --max-positions)]
 //       [--host-spares N] [--predict K] [--prefetch-layer N] [--prefetch-token N] [--pressure-spares N]
+//       [--vision TOWER [--vision-tensor] --image IMAGE] [--rot-lut-pack PACK]
 //       [--phases exact0,pressure,exact8,chats8,chats0] [--routes ROUTES [--seqmod M:K]] [--chats I,J,..
 //       --chat-prompt P --chat-steps N --seqs-file SEQS] [--timing] [--json OUT] [--timeline OUT] [--verify N]
 //       [--engram MODE] [--host-margin-gib G] [--fuse-hc] [--fuse-shared] [--no-lean-state]
@@ -106,6 +107,7 @@
 #include "strix/weight/file_receipt.hpp"
 
 #include "cuda_ds41_replica_serve.hpp"
+#include "cuda_ds41_replica_vision.hpp"
 #include "cuda_ds41_replica_rows.hpp"
 #include "cuda_ds41_session_draft.hpp"
 #include "cuda_ds41_replica_budget.hpp"
@@ -147,7 +149,7 @@ using namespace strix::ds41::cuda;
 
 // --serve: the options a request may change (rs::runtime_options), restored to their launch values before each request
 #define PERSIST_RUNTIME_VARS \
-    qual_dump, state_file, ref_file, phases_arg, chats_arg, seqs_file, json_out, timeline_out, steps, chat_prompt, chat_steps, verify_n, warm, \
+    qual_dump, state_file, ref_file, phases_arg, chats_arg, seqs_file, image_file, json_out, timeline_out, steps, chat_prompt, chat_steps, verify_n, warm, \
         chat_logits, pressure_free, pressure_recent, pf_layer, pf_token, window_arg, controller_scope, controller_prior, \
         controller_save, controller_prior_alt, controller_costs, controller_explore, controller_learn, probe_phase, draft_vocab, \
         draft_trace, winpf_knobs, wb_alt, reset_cache, req_env, qual, wb_defer, flush_ready, controller_costs_given, evict, census
@@ -351,6 +353,8 @@ int main(int argc, char** argv) {
     catch (const std::exception& e) { usage(e.what()); }
     if (argc < 2) usage("MODEL.gguf [options]");
     const std::string model = argv[1];
+    std::string vision_path, image_file, routed_pack;
+    bool vision_tensor = false;
     std::string state_file, ref_file, routes, seqmod = "5:0", chats_arg, seqs_file, json_out, timeline_out, phases_arg = "exact0,pressure,exact8,chats8,chats0";
     std::uint32_t steps = 64, chat_prompt = 96, chat_steps = 128, spares = 96, host_spares = 48, predict = 8, verify_n = 0, warm = 4, pressure_spares = 8;
     std::uint32_t pf_layer = 4, pf_token = 48, layers_arg = 40, pressure_free = 2, pressure_recent = 12;
@@ -585,6 +589,10 @@ int main(int argc, char** argv) {
         else if (a == "--chat-prompt") chat_prompt = u32();
         else if (a == "--chat-steps") chat_steps = u32();
         else if (a == "--seqs-file") seqs_file = next();
+        else if (a == "--rot-lut-pack") routed_pack = next();
+        else if (a == "--vision") vision_path = next();
+        else if (a == "--vision-tensor") vision_tensor = true;
+        else if (a == "--image") image_file = next();
         else if (a == "--no-lean-state") o.lean_state = false;
         else if (a == "--lean-state") o.lean_state = true;
         else if (a == "--timing") timing = true;
@@ -811,6 +819,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "profile %s: %s (benchmarks only)\n", rprof::name(prof.name), prof.qualification().c_str());
     }
     parse_args(launch_args);
+    const bool pairs = !routed_pack.empty();
+    if (baseline_arena && (pairs || vision_tensor)) usage("baseline excludes arithmetic candidates");
+    if (pairs) {
+        if (prof.name != rprof::Name::standard)
+            usage("resident pair pack is an explicit unqualified candidate on the default RTX configuration");
+        session_config.off("resident pair pack requires a distinct state identity");
+        residency_seed = residency_save = warmup_graphs = "none";
+    }
+    if (vision_tensor && vision_path.empty()) usage("--vision-tensor needs --vision");
+    if (!vision_path.empty()) session_config.off("image spans have no session snapshot identity");
     const bool auto_spec = !baseline_arena &&
         !strix::session::speculation_environment_off(strix::envcfg::text(strix::session::speculation_environment)) &&
         drafter_mode != strix::ds41::rtx::DrafterMode::off;
@@ -1021,7 +1039,8 @@ int main(int argc, char** argv) {
     if (!hits_first_explicit && !baseline_arena && max_rows >= 2U) hits_first = true;
     // The prompt tile is separate from TierSite's verify limit. The layer sweep
     // uses the same attention/Engram state and a bounded pair of expert groups.
-    const bool wide_prefill = prof.on("prompt_layer_major");
+    const bool wide_prefill = !pairs && prof.on("prompt_layer_major");
+    if (pairs && prompt_rows_override && *prompt_rows_override > 0U) usage("the resident pair pack excludes the wide prompt tile");
     if ((wide_prefill || (prompt_rows_override && *prompt_rows_override > 0U)) && layers_arg != 40U)
         usage("wide prefill needs the full target");
     o.prompt_rows = prompt_rows_override ? *prompt_rows_override : (wide_prefill ? 128U : 0U);
@@ -1143,6 +1162,9 @@ int main(int argc, char** argv) {
         field("load_serial", serial && std::string(serial) == "1");
         field("layers", layers_arg); field("warm", warm); field("draft_device", draft_device);
         field("attn_warps", attn_warps ? attn_warps : dsrtxk_on ? 4 : 0);
+        str("routed_format", pairs ? "resident-pair-a8g64-v1-unqualified" : "gguf");
+        field("vision", !vision_path.empty());
+        field("vision_tensor", vision_tensor);
         field("max_positions", max_positions_arg); str("cache", cache_kind); str("reset_cache", reset_cache);
         field("decode_fuse_hc", fuse_on || o.decode_fuse_hc);
         field("decode_fuse_shared", fuse_on || o.decode_fuse_shared);
@@ -1266,6 +1288,12 @@ int main(int argc, char** argv) {
     std::optional<strix::TokenSampler> request_sampler;
     const auto prepare_request = [&]() {
     phases = split(phase_list(), ',');
+    if (!image_file.empty()) {
+        if (vision_path.empty()) usage("--image needs a worker loaded with --vision");
+        if (phases.size() != 1 || chats_arg.find(',') != std::string::npos ||
+            (phases.front().rfind("chats", 0) != 0 && phases.front().rfind("schats", 0) != 0))
+            usage("--image needs a single chat phase and sequence");
+    }
     drafter_plain.clear();
     if (request_sampler) {
         // The speculative chat verifier has only greedy acceptance. Keep the phase's plain prefetch policy.
@@ -1312,6 +1340,8 @@ int main(int argc, char** argv) {
     if (any_window && max_rows < 2U) usage("window phases need --max-rows >= 2");
     if (any_draft && draft_file.empty()) usage("spec / schats phases need --draft");
     if (any_draft && max_rows > dspark_rows()) usage("--max-rows above the drafter's window (6)");
+    if (pairs && (verify_n || any_exact || !any_chats || layers_arg != 40U || census))
+        usage("--rot-lut-pack requires full chat phases without GGUF arena verification or census");
     if (any_exact && ref_file.empty()) usage("exact phases need --ref");
     if (layers_arg < 40 && (any_exact || any_chats)) usage("--layers < 40 runs smoke phases only");
     if (layers_arg < 40 && ref_file.empty()) usage("smoke phases need --ref (its fed tokens)");
@@ -1463,6 +1493,14 @@ int main(int argc, char** argv) {
             }
         }
         CudaPrefill p(model, o);
+        std::unique_ptr<rs::VisionTower> vision;
+        if (!vision_path.empty()) {
+            const auto target = strix::deepseek41::validate_target(strix::gguf::read_file(model));
+            vision = std::make_unique<rs::VisionTower>(vision_path, target.config, vision_tensor);
+            emit("{\"event\":\"vision\",\"identity\":" + rs::json_str(vision->adapter.identity()) +
+                 ",\"arithmetic\":" + rs::json_str(vision->encoder.arithmetic()) +
+                 ",\"weight_bytes\":" + std::to_string(vision->encoder.device_bytes()) + "}");
+        }
         const double dense_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count();
         if (meter) {  // dense / trunk weights + attention state for --max-positions + the prefill object's buffers
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
@@ -1557,16 +1595,17 @@ int main(int argc, char** argv) {
         std::unique_ptr<SessionResources> session_resources;
         // --arena-gib = the experts kept on the device; the free-slot target comes on top of it
         std::uint32_t slots = static_cast<std::uint32_t>(arena_gib * 1073741824.0 / static_cast<double>(shape.expert_bytes())) + spares;
-        const std::uint32_t spare_reserve = std::max(spares, pressure_spares);
+        const std::uint32_t spare_reserve = pairs ? 0U : std::max(spares, pressure_spares);
+        if (pairs) slots = L * E;
         if (!arena_auto && slots <= spare_reserve)
             throw std::runtime_error("fixed arena: no resident slots after spare reserve");
         const std::uint64_t headroom_bytes = static_cast<std::uint64_t>(arena_headroom_gib * 1073741824.0);
         const std::uint64_t graph_reserve = 256ULL << 20U;
-        const std::uint64_t bank_reserve = TierSite::bank_slots(max_rows, shape.top_k) * shape.expert_bytes();
+        const std::uint64_t bank_reserve = pairs ? 0 : TierSite::bank_slots(max_rows, shape.top_k) * shape.expert_bytes();
         // Predictor runs concurrently. Route scratch already landed in the step owner.
-        const std::uint64_t site_reserve = 4ULL * (L * 64U + max_rows * E + 64U);
+        const std::uint64_t site_reserve = pairs ? 0 : 4ULL * (L * 64U + max_rows * E + 64U);
         std::uint64_t fixed_bytes = 0, free_at_arena = 0;
-        if (arena_auto) {
+        if (arena_auto && !pairs) {
             std::size_t free_b = 0, total_b = 0;
             STRIX_CUDA_CHECK(cudaDeviceSynchronize());
             STRIX_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -1591,7 +1630,9 @@ int main(int argc, char** argv) {
               << ",\"host_cap_bytes\":" << (caps.host_capped() ? strix::ds41::rtx::budget_bytes(caps.ram_total_gib) : 0U);
             return c.str();
         };
-        {
+        if (pairs) {
+            tplan.resident = slots;
+        } else {
             std::size_t free_b = 0, total_b = 0;
             STRIX_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
             const double have_host = host_available_gib();
@@ -1675,6 +1716,11 @@ int main(int argc, char** argv) {
             TierSiteOptions to;
             to.ledger = tier_ledger.get();
             to.model = model;
+            if (pairs) {
+                to.routed_storage = TierSiteOptions::RoutedStorage::resident_pairs;
+                to.routed_pack = routed_pack;
+                to.checkpoint_sha256 = target_sha256;
+            }
             to.weight_read = o.weight_read;
             to.source = admitted;
             to.verify_hash = o.weight_read.weight_verify == "always";
@@ -1733,7 +1779,20 @@ int main(int argc, char** argv) {
             if (free_b <= reserve) throw std::runtime_error("no memory after arena reserves");
             to.device_bytes = static_cast<std::uint64_t>(free_b) - reserve;
             to.host_bytes = static_cast<std::uint64_t>(max_pinned_gib * 1073741824.0) - p.pinned_bytes() - capture_reserve;
+            if (pairs) {
+                namespace dsel = strix::ds41::rtx;
+                if (!arena_auto) to.device_bytes = std::min<std::uint64_t>(to.device_bytes, dsel::budget_bytes(arena_gib));
+                if (caps.device_capped()) {
+                    auto fixed = dsel::budget_bytes(caps.vram_margin_gib) + graph_reserve;
+                    for (const auto& stage : meter->stages()) fixed += stage.second;
+                    const auto cap = dsel::budget_bytes(caps.vram_total_gib);
+                    if (cap <= fixed) throw std::runtime_error("no room for routed pack after fixed device commitments");
+                    to.device_bytes = std::min<std::uint64_t>(to.device_bytes, cap - fixed);
+                }
+            }
             tier = std::make_unique<TierSite>(*reader, to);
+            if (pairs) emit("{\"event\":\"routed_pack\",\"qualified\":false,\"identity\":" +
+                            rs::json_str(tier->routed_identity()) + ",\"bytes\":" + std::to_string(tier->device_bytes()) + "}");
         }
         DecodeGraphReset graph_destinations{p};
         reader.reset();  // no buffered handle on the model file while decoding (Engram reads share the disk)
@@ -1750,21 +1809,22 @@ int main(int argc, char** argv) {
         ss_budget_stats charges{};
         charges.struct_size = sizeof(charges);
         strix::ds41::rtx::budget_check(ss_budget_ledger_stats(tier_ledger.get(), &charges));
-        const auto library = charges.kind[SS_BUDGET_DEVICE].current;
+        const auto library = pairs ? tier->device_bytes() : charges.kind[SS_BUDGET_DEVICE].current;
         const auto inv = p.step_inventory();
         const auto hidden_bytes = (hidden_dev.size() + hidden_raw.size()) * sizeof(float);
         const auto draft_bytes = drafter ? drafter->device_bytes() : 0U;
-        const auto persistent = std::uint64_t{slots} * shape.expert_bytes();
+        const auto persistent = pairs ? tier->device_bytes() : std::uint64_t{slots} * shape.expert_bytes();
         if (library < tier->device_bytes() || tier->device_bytes() != persistent + bank_reserve ||
             tier->predictor_bytes() != site_reserve)
             throw std::runtime_error("replica device inventory differs from the admitted arena or predictor");
-        const auto target_bytes = inv.total() + hidden_bytes + library + tier->predictor_bytes() +
+        const auto vision_bytes = vision ? vision->encoder.device_bytes() : 0U;
+        const auto target_bytes = inv.total() + hidden_bytes + vision_bytes + library + tier->predictor_bytes() +
             (ddev == target_device ? draft_bytes : 0U);
         std::ostringstream inventory;
         inventory << "{\"weights\":" << inv.weights << ",\"layer_scratch\":" << inv.core
                   << ",\"attention\":" << inv.attention << ",\"driver\":" << inv.driver
                   << ",\"sweep\":" << inv.sweep << ",\"batch\":" << inv.batch << ",\"provider\":" << inv.experts
-                  << ",\"hidden\":" << hidden_bytes << ",\"predictor\":" << tier->predictor_bytes()
+                  << ",\"vision_weights\":" << vision_bytes << ",\"hidden\":" << hidden_bytes << ",\"predictor\":" << tier->predictor_bytes()
                   << ",\"resident\":" << persistent - spare_reserve * shape.expert_bytes()
                   << ",\"spares\":" << spare_reserve * shape.expert_bytes()
                   << ",\"banks_and_guard\":" << bank_reserve << ",\"tier_controls\":" << library - tier->device_bytes()
@@ -1785,7 +1845,7 @@ int main(int argc, char** argv) {
                 os << (i ? "," : "") << rs::json_str(meter->stages()[i].first) << ":" << meter->stages()[i].second;
             os << "},\"declared_device\":{\"dense\":" << (inv.weights + inv.core) << ",\"attention_state\":" << inv.attention << ",\"prefill_buffers\":" << (inv.driver + inv.sweep)
                << ",\"batch\":" << inv.batch << ",\"drafter\":" << (drafter ? drafter->device_bytes() : 0U)
-               << ",\"arena_library\":" << tier->device_bytes() << ",\"arena_slots\":" << std::uint64_t{slots} * shape.expert_bytes()
+               << ",\"arena_library\":" << tier->device_bytes() << ",\"arena_slots\":" << persistent
                << ",\"bank_reserve\":" << bank_reserve << ",\"site_reserve\":" << site_reserve << ",\"graph_reserve\":" << graph_reserve << "}"
                << ",\"max_positions\":" << o.max_positions << ",\"draft_device\":" << ddev << ",\"target_device\":" << target_device
                << ",\"measured_host\":{\"commit_before_tiers\":" << commit_before_tiers << ",\"commit_after_tiers\":" << (hm.commit == replica_budget::kNone ? 0U : hm.commit)
@@ -1847,7 +1907,7 @@ int main(int argc, char** argv) {
             os << "{\"event\":\"loaded\",\"cache\":\"" << cache_kind << "\",\"describe\":" << p.describe() << ",\"live_device_bytes\":" << inventory.str()
                << ",\"wide_prefill_rows\":" << o.prompt_rows << ",\"arena_slots\":" << slots << ",\"device_experts\":" << tier->device_experts()
                << ",\"arena_auto\":" << (arena_auto ? "true" : "false")
-               << ",\"arena_requested_slots\":" << requested_slots << ",\"arena_effective_slots\":" << tier->device_bytes() / shape.expert_bytes()
+               << ",\"arena_requested_slots\":" << requested_slots << ",\"arena_effective_slots\":" << (pairs ? slots : tier->device_bytes() / shape.expert_bytes())
                << ",\"arena_fixed_bytes\":" << fixed_bytes << ",\"arena_free_bytes\":" << free_at_arena
                << ",\"arena_headroom_bytes\":" << (arena_auto ? headroom_bytes : (std::uint64_t{3} << 29))
                << ",\"arena_graph_reserve_bytes\":" << (arena_auto ? graph_reserve : 0U)
@@ -2174,7 +2234,7 @@ int main(int argc, char** argv) {
             tier->hint_window(t, n);
             hinted_rows += n;
         };
-        const auto run_window = [&](const std::vector<std::uint32_t>& rows, WindowTimes& wt) {
+        const auto run_window = [&](const std::vector<std::uint32_t>& rows, WindowTimes& wt, const strix::session::EmbedSplice* splice = nullptr) {
             const auto t0 = std::chrono::steady_clock::now();
             const auto window_pos = static_cast<std::uint32_t>(p.position());
             if (census && census_used && census_phases[census_used - 1] == census_phase && census_last_t0 != std::chrono::steady_clock::time_point{})
@@ -2184,7 +2244,13 @@ int main(int argc, char** argv) {
             if (rows.size() > hinted_rows) hint_rows(rows.data() + hinted_rows, static_cast<std::uint32_t>(rows.size()) - hinted_rows);
             hinted_rows = 0;
             TokenGuard transaction{*tier, p};
-            auto s = p.step(rows, io);
+            const auto step = [&]() {
+                if (!splice || splice->empty()) return p.step(rows, io);
+                auto window_io = io;
+                window_io.embeds = *splice;
+                return p.step(rows, window_io);
+            };
+            auto s = step();
             const auto t1 = std::chrono::steady_clock::now();
             const auto t2 = ordinary_rows.accept(transaction, rows, s, engram_gate);
             const std::vector<TierLayer> layers = tier->collect();  // the window's stats, outside the timed boundary (as do_step)
@@ -2249,6 +2315,14 @@ int main(int argc, char** argv) {
         const auto ingest_prompt = [&](const std::vector<std::uint32_t>& tokens, std::uint32_t count,
                                        bool draft, const std::string& phase, auto&& progress, strix::TokenSampler* sampler = nullptr) {
             std::uint32_t next = 0, windows = 0;
+            strix::session::EmbedSplice splice;
+            if (!image_file.empty()) {
+                try {
+                    splice = vision->project(image_file, std::span(tokens).first(count));
+                } catch (const std::invalid_argument& e) {
+                    throw rs::RequestReject(e.what());
+                }
+            }
             progress(0U, count, windows);
             const auto ingest = [&](const TierSite::PromptLayerAcquire& acquire_layer) {
                 const bool wide = static_cast<bool>(acquire_layer);
@@ -2274,7 +2348,8 @@ int main(int argc, char** argv) {
                         prompt.logits_last_row = io.logits_last_row = !chat_logits && sample;
                     }
                     WindowTimes wt;
-                    const auto result = wide ? p.step(rows, prompt) : run_window(rows, wt);
+                    if (!splice.empty()) prompt.embeds = splice.slice(at, at + n);
+                    const auto result = wide ? p.step(rows, prompt) : run_window(rows, wt, &prompt.embeds);
                     if (wide) (void)ordinary_rows.accept(no_tier_token, rows, result, engram_gate);
                     qual_prompt(phase, pos, rows, result);
                     next = sample ? rs::sample_final_row(*sampler, result.logits, result.logits_rows, std::uint64_t{pos} + n) : result.tokens.back();
@@ -3261,7 +3336,7 @@ int main(int argc, char** argv) {
                     census_phase = name;
                     const std::uint32_t P = std::min<std::uint32_t>(chat_prompt, static_cast<std::uint32_t>(sq.second.size()));
                     std::uint32_t next = 0;
-                    if (max_rows > 1U || (wide_prefill && !census && P > max_rows)) {
+                    if (!image_file.empty() || max_rows > 1U || (wide_prefill && !census && P > max_rows)) {
                         next = ingest_prompt(sq.second, P, false, name, no_progress, sampler);
                     } else {
                         for (std::uint32_t at = 0; at < P; ++at) {

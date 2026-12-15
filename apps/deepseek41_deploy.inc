@@ -60,6 +60,7 @@ public:
             po.expert_tp = world == 2 && strix::ds41::expert_tp::enabled_from_env();
             po.max_rows = a_.prefill_rows_auto ? std::min(sc::kAutoPrefillRows[0], context) : std::min(a_.prefill_rows, context);
             if (po.max_rows > sc::kAutoPrefillRows[0]) throw std::invalid_argument("prefill rows exceed measured workspace estimate range");
+            if (a_.vision_peak) out.extra.emplace_back("vision", a_.vision_peak(rank, po.max_rows));
             const auto scratch = sc::prefill_piece_bytes(po.max_rows, context);
             out.workspace = strix::deploy::checked_add(out.workspace, scratch);
             // The live serve passes BatchForward::file_form_weights() as shared_weights: the
@@ -69,7 +70,7 @@ public:
             auto options = forward_options(selected, nullptr, rank);
             options.world = world;
             if (world == 1) options.tp_attention = false;
-            for (const auto& [name, bytes] : BatchForward::file_form_weight_sizes(a_.model, options))
+            for (const auto& [name, bytes] : BatchForward::file_form_weight_sizes(a_.model, options, &po.hybrid_layers))
                 po.shared_weights.emplace(name, strix::weight::BorrowedShard{nullptr, bytes,
                     strix::ds41::expert_tp::shard_layout(name, world, rank, po.expert_tp, false)});
             out.extra.emplace_back("prefill_own_weights", strix::deepseek41::DevicePrefill::owned_weight_bytes(a_.model, po));

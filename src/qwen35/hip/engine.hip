@@ -177,9 +177,13 @@ void linear_add(const Tensor& w, const float* x, float* out, unsigned rows, hipS
 // STRIX_LOOP_LORA_GROUP (default on; 0 = one A launch per site): a one-row looped window runs the A projections of the
 // adapter sites that read the layer's input norm as ONE stacked launch (strix/core/loop_lora_group.hpp). Same weights,
 // same per-output sums, same bits; two launches fewer per adapter layer visit.
-bool loop_lora_group() {
+bool loop_lora_group(unsigned rows) {
+    // Record the default-on one-row policy in the lever inventory. Wider
+    // windows require a user-supplied 1 even when that policy defaults on.
     static const bool on = strix::envcfg::flag("STRIX_LOOP_LORA_GROUP", true);
-    return on;
+    // The same value parsed default-off: only an explicit 1 widens grouping past one row.
+    static const bool multi = strix::envcfg::parse_flag(strix::envcfg::lookup_unrecorded("STRIX_LOOP_LORA_GROUP"), false);
+    return rows == 1U ? on : multi;  // multi-row is explicit until device identity is established
 }
 // STRIX_DECODE_FUSE (default on; 0 = the separate launches): decode launch fusion, see run_range.
 bool decode_fuse() {
@@ -736,7 +740,7 @@ void HipEngine::Impl::load(const std::string& path) {
             load_a4(RS, unsigned(maxin), std::nullopt);
         }
         // flash attention of the wide windows: geometry the shared adapter is instantiated for (Dim 256, GQA group 6)
-        if (D == 256U && cfg.heads == 6U * cfg.kv_heads) {
+        if (!opt.loop_adapter && D == 256U && cfg.heads == 6U * cfg.kv_heads) {
             vt_stride = (opt.max_positions + 15U) / 16U * 16U;
             for (unsigned l = own_begin; l < own_end; ++l)
                 if (gdn_index[l] == ~0U) alloc0(&L[l].v_t, std::size_t(KW) * vt_stride * 2U);
@@ -775,8 +779,9 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
     core::require_loop_start(!slots.empty(), committed, pending);
     if (tp.slots || mtp.ok) throw std::logic_error("load_loop_adapter: bind before load_mtp / enable_tp");
     if (own_begin != 0U || own_end != cfg.layers) throw std::logic_error("load_loop_adapter: needs the whole model on this rank");
-    if (opt.decode_kv != DecodeKv::exact)
-        throw std::invalid_argument("looped depth: decode KV must be exact (the split / kv8 shadows are per physical layer)");
+    if (opt.decode_kv != DecodeKv::exact && opt.decode_kv != DecodeKv::split &&
+        opt.decode_kv != DecodeKv::kv8 && opt.decode_kv != DecodeKv::kv4)
+        throw std::invalid_argument("looped depth: unsupported KV shadow");
     if (!plan.valid() || !plan.looped() || plan.layers != cfg.layers || plan.first == 0U)
         throw std::invalid_argument("looped depth: the plan must loop a range after layer 0 of this trunk");
     core::require_fixed_loop_exit(plan);
@@ -853,8 +858,11 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
 
     // Stage all uploads and state locally. A failed allocation or copy leaves the engine retryable.
     LoopData next;
+    namespace cs = strix::attn::cache_shadow;
+    const auto form = attn_core::split_decode::shadow_form(decode_read(opt.decode_kv));
+    const auto shadow_row = decode_kv_shadow(opt.decode_kv) ? cs::shadow_bytes(form, 1U, KW) : 0U;
     next.bytes = core::loop_bytes::measure(plan, layer_bytes, core::loop_bytes::add(onorm.bytes, head.bytes),
-                                         opt.max_positions, mul(KW, sizeof(std::uint16_t)), sb, cb);
+                                         opt.max_positions, mul(KW, sizeof(std::uint16_t)), sb, cb, shadow_row);
     next.plan = plan;
     next.omega = pack.omega;
     next.think = think;
@@ -876,6 +884,8 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
         // resident / visited accounting as one upload per site (every member is read on the same visits). Off keeps
         // one allocation per site.
         if (loop_lora_group()) dst.group = core::plan_lora_input_group(lpk, gdn_index[lpk.layer] != ~0U);
+        if (dst.group.grouped() && loop_lora_group(RS))
+            rank_max = std::max(rank_max, dst.group.rows);
         if (dst.group.grouped())
             dst.a_in = next.loop_rows(core::stack_lora_input_a(lpk, dst.group), lpk.core ? T - 1U : 1U);
         for (const auto& lo : lpk.lora) {
@@ -921,6 +931,14 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
             indices.push_back(~0U);
             y.k_cache = next.loop_alloc<std::uint16_t>(next.bytes.kv_plane);
             y.v_cache = next.loop_alloc<std::uint16_t>(next.bytes.kv_plane);
+            if (shadow_row) {
+                const auto codes = mul(opt.max_positions, cs::code_bytes(form, KW));
+                const auto scales = mul(opt.max_positions, mul(KW / cs::group, sizeof(std::uint16_t)));
+                y.k8 = next.loop_alloc<std::int8_t>(codes);
+                y.v8 = next.loop_alloc<std::int8_t>(codes);
+                y.k8_scale = next.loop_alloc<std::uint16_t>(scales);
+                y.v8_scale = next.loop_alloc<std::uint16_t>(scales);
+            }
         }
         next.pass_layers.push_back(y);
     }
@@ -933,8 +951,9 @@ std::string HipEngine::Impl::load_loop_adapter(const core::LoopPlan& plan, const
     next.ta = rows(rank_max);
     next.t = rows(rank_max);
     next.t_floats = mul(rank_max, RS);
-    next.g = rows(I);
-    next.u = rows(I);
+    // Adapter and ordinary FFNs are mutually exclusive within a visit on the same stream.
+    next.g = wide.g ? wide.g : rows(I);
+    next.u = wide.u ? wide.u : rows(I);
     if (RS > core::ThinkingRows::mask_rows) {
         next.think_dev = next.loop_alloc<std::uint8_t>(RS);
         void* host = nullptr;
@@ -968,6 +987,8 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
     namespace ptp = strix::pair::tp;
     const unsigned R = unsigned(rates.size());
     if (tp.slots) throw std::logic_error("enable_tp: already configured");
+    if (lp.on && opt.decode_kv != DecodeKv::exact)
+        throw std::invalid_argument("looped TP requires exact attention");
     if (lp.on && R != 2U) throw std::invalid_argument("enable_tp: looped depth requires a tensor pair");
     if (R < 1U || rank >= R || !gather.fn) throw std::invalid_argument("enable_tp: rank must be < ranks and the gather set");
     if (pending || own_begin != 0U || own_end != cfg.layers) throw std::invalid_argument("enable_tp: whole model on this rank, no pending window");
@@ -1026,7 +1047,7 @@ void HipEngine::Impl::enable_tp(unsigned rank, const std::vector<double>& rates,
     tp.ctx = tp_make_join(ctx_s, QW);
     tp.hid = tp_make_join(hid_s, H);
     tp.mlp = tp_make_join(mlp_s, I);
-    if (tp.full_logits) {  // split head only (full_logits requires it): one segment per rank
+    if (tp.head_split) {  // keep the join map available across changes of score demand
         std::vector<std::vector<ptp::Segment>> head_s;
         for (const auto& c : hc.cols) head_s.push_back({c});
         tp.head = tp_make_join(head_s, V);
@@ -1495,6 +1516,19 @@ pair::tp::LoopTraffic HipEngine::loop_tp_traffic(bool full_logits) const {
 }
 void HipEngine::enable_tp(std::uint32_t rank, const std::vector<double>& rates, TpGather gather, bool full_logits) {
     p_->enable_tp(rank, rates, gather, full_logits);
+}
+void HipEngine::set_tp_score_demand(bool read) {
+    p_->tp.full_logits = read && p_->tp.head_split;
+}
+void HipEngine::recover_tp_scores(Rows& window, std::uint32_t count) {
+    auto& p = *p_;
+    if (!p.tp.on || !p.tp.head_split || !count || count > kMaxRows)
+        throw std::logic_error("no split head window to recover");
+    // A score hint may be conservative in either direction. Replay all columns locally
+    // from the still-live trunk rows, without a collective the follower cannot expect.
+    const auto* input = p.head_input(window, 0U, count);
+    p.tp_cols(p.head, input, 0U, p.V, p.logits, p.V, count);
+    window.logits = p.logits;
 }
 void HipEngine::begin_tp_prompt() {
     if (!p_->tp.slots || (p_->mtp.ok && !p_->lp.on) || p_->opt.decode_kv != DecodeKv::exact)

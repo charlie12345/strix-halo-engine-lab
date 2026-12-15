@@ -587,9 +587,10 @@ void HipEngine::Impl::loop_lora(const LoopLayer* ad, core::AdapterSite s, unsign
     linear_add(b, lp.t, out, n, stream);
 }
 
-// Whether this window runs the grouped form of the input-norm sites of `ad` (one row, a grouped layer, the switch on).
+// Multi-row B inputs are packed into the dead mixer delta, one member at a time.
 bool HipEngine::Impl::loop_lora_grouped(const LoopLayer* ad, unsigned n) const {
-    return ad != nullptr && core::lora_input_group_runs(ad->group, n, lp.t_floats, loop_lora_group());
+    return ad != nullptr && (n == 1U || ad->group.rows <= H) &&
+           core::lora_input_group_runs(ad->group, n, lp.t_floats, loop_lora_group(n));
 }
 
 // The LoRA terms of the sites that read the layer's input norm `in` (strix/core/loop_lora_group.hpp); outs[p] is the
@@ -603,13 +604,20 @@ void HipEngine::Impl::loop_lora_inputs(const LoopLayer* ad, bool gdn, unsigned s
         for (unsigned i = 0; i < core::kLoraInputSites; ++i) loop_lora(ad, sites[i], slot, in, outs[i], n);
         return;
     }
-    linear(ad->a_in, in, lp.t, 1U, stream, wide, iu4);
+    linear(ad->a_in, in, lp.t, n, stream, wide, iu4);
     for (unsigned i = 0; i < ad->group.count; ++i) {
         const auto& member = ad->group.members[i];
         const LoopLora* q = ad->find(member.site);
         const auto& folds = tp.on ? q->tp_b : q->b;
         const Tensor& b = folds[std::min<std::size_t>(slot, folds.size() - 1U)];
-        linear_add(b, lp.t + member.first, outs[member.position], 1U, stream);
+        const float* input = lp.t + member.first;
+        if (n > 1U) {
+            const auto pitch = sizeof(float) * member.rank;
+            HK(hipMemcpy2DAsync(lp.delta, pitch, input, sizeof(float) * ad->group.rows,
+                                pitch, n, hipMemcpyDeviceToDevice, stream));
+            input = lp.delta;
+        }
+        linear_add(b, input, outs[member.position], n, stream);
     }
 }
 
@@ -618,9 +626,48 @@ void HipEngine::Impl::loop_add(float* acc, const float* rhs, std::size_t count) 
     STRIX_HIP_LAUNCH(Rdna3Layout, core::pointwise::elements_kernel<true><<<blocks, 256, 0, stream>>>(count, core::pointwise::Add{acc, rhs, acc}));
 }
 
+void HipEngine::Impl::finish_kv(Layer& y, unsigned n, unsigned pos, float scale, bool split) {
+    // The shadow follows every cache write of the window, prefill and decode alike (one writer).
+    if (y.k8 != nullptr && !tp.on) {
+        namespace acs = attn_core::cache_shadow;
+        using strix::attn::cache_shadow::Form;
+        const unsigned from = win_kv8_from, rows = pos + n - win_kv8_from;
+        auto* k4 = reinterpret_cast<std::uint8_t*>(y.k8);
+        auto* v4 = reinterpret_cast<std::uint8_t*>(y.v8);
+        if (opt.decode_kv == DecodeKv::kv4)
+            acs::mirror_q4_bf16<Form::i4, 256>(y.k_cache, y.v_cache, from, rows, KW, k4, v4, y.k8_scale,
+                                               y.v8_scale, kv8_fail, stream);
+        else if (opt.decode_kv == DecodeKv::k8v4)
+            acs::mirror_q4_bf16<Form::k8v4, 256>(y.k_cache, y.v_cache, from, rows, KW, k4, v4, y.k8_scale,
+                                                  y.v8_scale, kv8_fail, stream);
+        else if (opt.decode_kv == DecodeKv::fp4)
+            acs::mirror_q4_bf16<Form::fp4, 256>(y.k_cache, y.v_cache, from, rows, KW, k4, v4, y.k8_scale,
+                                                y.v8_scale, kv8_fail, stream);
+        else if (opt.decode_kv == DecodeKv::fp4_rne)
+            acs::mirror_q4_bf16<Form::fp4_rne, 256>(y.k_cache, y.v_cache, from, rows, KW, k4, v4, y.k8_scale,
+                                                y.v8_scale, kv8_fail, stream);
+        else
+            acs::mirror_i8g16_bf16(y.k_cache, y.v_cache, from, rows, KW, y.k8, y.v8, y.k8_scale, y.v8_scale,
+                                   kv8_fail, stream);
+    }
+    if (split) {
+        namespace sd = attn_core::split_decode;
+        sd::Kv kv;
+        kv.k = y.k_cache;
+        kv.v = y.v_cache;
+        const auto read = decode_read(opt.decode_kv);
+        kv.shadow = {y.k8, y.v8, y.k8_scale, y.v8_scale, pos + n, KW, std::uint32_t(sd::shadow_form(read))};
+        sd::Args a{n, cfg.heads, cfg.kv_heads, pos, scale, q_in + D, 2U * D};
+        const auto window = kv_shadow_window();
+        a.bf16_head = window.head;
+        a.bf16_tail = opt.kv_bf16_tail.value_or(window.tail);
+        sd::attend<256, 6, kSplitTile>(a, qn, kv, read, split_ws, ctx, stream);
+    }
+}
+
 // A visit has its own recurrent state and folded adapter slot. Only its position-independent FFN can replay.
 void HipEngine::Impl::loop_layer(core::LayerVisit visit, unsigned n, unsigned pos, const LoopLayer* ad,
-                                 LoopWindow& window) {
+                                 LoopWindow& window, bool cache_only) {
     using S = core::AdapterSite;
     const unsigned l = visit.physical_layer, slot = visit.pass ? visit.pass - 1U : 0U;
     // Materialize x in the producing FFN before the anchor, every pass boundary (m_prev or loopcd),
@@ -659,8 +706,18 @@ void HipEngine::Impl::loop_layer(core::LayerVisit visit, unsigned n, unsigned po
         loop_lora_inputs(ad, false, slot, xn, {q_in, kk, vv}, n);
         attn_core::dense_decode::Params p{n, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim, pos, cfg.rms_eps,
                                           1.0F / std::sqrt(float(D)), cfg.rope_theta, true};
-        attn_core::dense_decode::launch<256>(p, q_in, kk, vv, reinterpret_cast<const float*>(y.qnorm.data),
-                                             reinterpret_cast<const float*>(y.knorm.data), qn, y.k_cache, y.v_cache, ctx, stream);
+        const auto* qg = reinterpret_cast<const float*>(y.qnorm.data);
+        const auto* kg = reinterpret_cast<const float*>(y.knorm.data);
+        // Wide prompt windows populate all mirrors but exceed the decode scratch capacity.
+        const bool split = !cache_only && n <= kMaxRows && split_on();
+        if (cache_only)
+            attn_core::dense_decode::launch_kv<256>(p, kk, vv, kg, y.k_cache, y.v_cache, stream);
+        else if (split)
+            attn_core::dense_decode::prep<256>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache, stream);
+        else
+            attn_core::dense_decode::launch<256>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache, ctx, stream);
+        finish_kv(y, n, pos, p.scale, split);
+        if (cache_only) return;
         linear(y.o, ctx, proj, n, stream, wide, iu4);
         loop_lora(ad, S::attn_o, slot, ctx, proj, n);
     }
@@ -706,7 +763,7 @@ void HipEngine::Impl::loop_layer(core::LayerVisit visit, unsigned n, unsigned po
 // before each core layer the mixer over rmsnorm(m), then the layer on its own state with the LoRA scale of the pass.
 // After the last pass the extrapolation from m of the previous pass (thinking rows), then the coda and the head.
 HipRowsOut HipEngine::Impl::run_looped(unsigned first, unsigned last, const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer,
-                      bool packed) {
+                      bool packed, bool last_kv_only) {
     if (packed || first != 0U || last != cfg.layers)
         throw std::invalid_argument("looped depth: one lane over the whole model only");
     static_assert(kMaxRows <= core::ThinkingRows::mask_rows);
@@ -717,11 +774,12 @@ HipRowsOut HipEngine::Impl::run_looped(unsigned first, unsigned last, const std:
     core::validate_token_ids(tokens, n, cfg.vocab);
     const unsigned pos = committed;
     if (defer) begin_gdn_row_span(n);
-    // No flash V^T copy and no kv8 shadow is written by a looped window: their valid prefixes stop here.
+    // Every visit writes the same interval into its own bank. Clamp to the committed
+    // frontier after partial speculative acceptance, including a complete rollback.
     win_vt_from = std::min(vt_valid, pos);
     vt_valid = win_vt_from;
     win_kv8_from = std::min(kv8_valid, pos);
-    kv8_valid = win_kv8_from;
+    kv8_valid = decode_kv_shadow(opt.decode_kv) && !tp.on ? pos + n : win_kv8_from;
     std::uint64_t think_mask = 0;
     const std::uint8_t* think_rows = nullptr;
     bool inside_after;
@@ -768,7 +826,12 @@ HipRowsOut HipEngine::Impl::run_looped(unsigned first, unsigned last, const std:
         } else if (P.is_core(l)) {
             ad = nullptr;  // pass 0 of the core range is stock
         }
-        loop_layer(visit, n, pos, ad, window);
+        const bool cache_only = last_kv_only && v + 1U == P.visits() && l >= P.end;
+        loop_layer(visit, n, pos, ad, window, cache_only);
+        if (cache_only) {
+            ++prefill_kv_windows;
+            break;
+        }
         if (l + 1U == P.first && pass == 0U) {  // anchor a and the anchor half of the entry projection (once per window)
             HK(hipMemcpyAsync(lp.anchor, x, row_bytes, hipMemcpyDeviceToDevice, stream));
             rmsnorm(lp.anchor, lp.norm_a, H, core::kAdapterNormEps, lp.na, n, stream);
@@ -812,7 +875,7 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
                      const ResidentDecodeRow* resident, bool last_kv_only) {
     if (decode_failed) throw std::logic_error("Qwen decode state requires reset");
     if (tp.on) throw std::logic_error("tensor-parallel windows run the whole model (forward_rows / forward_commit)");
-    if (lp.on) return run_looped(first, last, tokens, n, want, defer, !packed.empty());
+    if (lp.on) return run_looped(first, last, tokens, n, want, defer, !packed.empty(), last_kv_only);
     if (first >= last || first < own_begin || last > own_end)
         throw std::invalid_argument("layer range must be non-empty and inside the owned range");
     if (defer && (own_begin != 0U || own_end != cfg.layers || first != 0U || last != cfg.layers))
@@ -924,43 +987,8 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
                 attend_core_linear(n, pos, q_in, qn, ctx, y.k_cache, y.v_cache, opt.max_positions, 1U);
             } else
                 attn_core::dense_decode::launch<256>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache, ctx, stream);
-            // The shadow follows every cache write of the window, prefill and decode alike (one writer).
-            if (y.k8 != nullptr && !tp.on && !packed_slots) {
-                namespace acs = attn_core::cache_shadow;
-                using strix::attn::cache_shadow::Form;
-                const unsigned from = win_kv8_from, rows = pos + n - win_kv8_from;
-                auto* k4 = reinterpret_cast<std::uint8_t*>(y.k8);
-                auto* v4 = reinterpret_cast<std::uint8_t*>(y.v8);
-                if (opt.decode_kv == DecodeKv::kv4)
-                    acs::mirror_q4_bf16<Form::i4, 256>(y.k_cache, y.v_cache, from, rows, KW, k4, v4, y.k8_scale,
-                                                       y.v8_scale, kv8_fail, stream);
-                else if (opt.decode_kv == DecodeKv::k8v4)
-                    acs::mirror_q4_bf16<Form::k8v4, 256>(y.k_cache, y.v_cache, from, rows, KW, k4, v4, y.k8_scale,
-                                                          y.v8_scale, kv8_fail, stream);
-                else if (opt.decode_kv == DecodeKv::fp4)
-                    acs::mirror_q4_bf16<Form::fp4, 256>(y.k_cache, y.v_cache, from, rows, KW, k4, v4, y.k8_scale,
-                                                        y.v8_scale, kv8_fail, stream);
-                else if (opt.decode_kv == DecodeKv::fp4_rne)
-                    acs::mirror_q4_bf16<Form::fp4_rne, 256>(y.k_cache, y.v_cache, from, rows, KW, k4, v4, y.k8_scale,
-                                                        y.v8_scale, kv8_fail, stream);
-                else
-                    acs::mirror_i8g16_bf16(y.k_cache, y.v_cache, from, rows, KW, y.k8, y.v8, y.k8_scale, y.v8_scale,
-                                           kv8_fail, stream);
-            }
-            if (cache_only) break;  // cache and any shadow are current through pos + n
-            if (split) {
-                namespace sd = attn_core::split_decode;
-                sd::Kv kv;
-                kv.k = y.k_cache;
-                kv.v = y.v_cache;
-                const auto read = decode_read(opt.decode_kv);
-                kv.shadow = {y.k8, y.v8, y.k8_scale, y.v8_scale, pos + n, KW, std::uint32_t(sd::shadow_form(read))};
-                sd::Args a{n, cfg.heads, cfg.kv_heads, pos, p.scale, q_in + D, 2U * D};
-                const auto window = kv_shadow_window();
-                a.bf16_head = window.head;
-                a.bf16_tail = opt.kv_bf16_tail.value_or(window.tail);
-                sd::attend<256, 6, kSplitTile>(a, qn, kv, read, split_ws, ctx, stream);
-            }
+            if (!packed_slots) finish_kv(y, n, pos, p.scale, split && !cache_only);
+            if (cache_only) break;
             linear(y.o, ctx, proj, n, stream, wide, iu4);
         }
         const auto enqueue_ffn = [&] {

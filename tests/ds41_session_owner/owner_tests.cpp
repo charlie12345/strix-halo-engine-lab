@@ -20,6 +20,8 @@
 #include "strix/pair/embed_frame.hpp"
 #include "strix/pair/state_commit.hpp"
 #include "strix/ds41_attention.hpp"
+#include "strix/ds41_engram.hpp"
+#include "strix/vision/image_prompt.hpp"
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/batch_sampling.hpp"
@@ -282,6 +284,8 @@ public:
     public:
         Task(unsigned s,std::vector<unsigned> p):slot(s),prompt(std::move(p)),ends{static_cast<unsigned>(prompt.size())}{}
         const std::vector<unsigned>& vocab_prompt()const{return prompt;}
+        const std::vector<unsigned>& cache_prompt()const{return prompt;}  // text prompts: the vocabulary ids
+        bool skip_history()const noexcept{return false;}
         bool image()const noexcept{return false;}
         bool mid_piece()const{return false;} unsigned piece_end()const{return 0;}
         unsigned rows()const{return at;}const std::vector<unsigned>& default_ends()const{return ends;}
@@ -300,10 +304,10 @@ public:
     void forget(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup&){}
     strix::deepseek41::PrefixLookup settle(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup& hit,std::uint32_t,std::uint32_t){return hit;}
     bool admit(unsigned,bool=true){return retention.active;}
-    std::unique_ptr<Task> begin(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr,bool=true){
+    std::unique_ptr<Task> begin(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr,bool=true,const std::vector<unsigned>& =std::vector<unsigned>{}){
         retention.capture(s,p,insert);
         witness::check(!embeds,"text fixture prefill begin received image");witness::record("prefill begin "+std::to_string(s));return std::make_unique<Task>(s,p);}
-    PrefillOutcome run(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr){
+    PrefillOutcome run(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,RetentionProbe::Capture insert,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr,std::vector<float>* =nullptr,const std::vector<unsigned>& =std::vector<unsigned>{}){
         retention.capture(s,p,insert);
         witness::check(!embeds,"text fixture prefill run received image");Task t(s,p);return t.finish();}
     std::vector<PrefillOutcome> run_group(const std::vector<GroupMember>& members,const std::vector<bool>& insert){

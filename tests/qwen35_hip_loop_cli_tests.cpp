@@ -208,13 +208,20 @@ void arithmetic_parity() {
     check(decode_entry(true, Name::fast, fast_flags).refused.empty(), "emulation is inactive on exact prompt windows");
     fast_flags.prefill.exact = false;
     set_env("STRIX_DENSE_FAST4_EMU", nullptr);
-    q::hip_profile::kvp::set(fast_flags.kv.kv, "int8");
-    check(decode_entry(true, Name::fast, fast_flags).refused.find("--kv int8") != std::string::npos,
-          "FAST cannot enable the physical KV shadow on a loop");
+    for (const auto* precision : {"int8", "int4"}) {
+        fast_flags.kv = {};
+        q::hip_profile::kvp::set(fast_flags.kv.kv, precision);
+        fast_flags.kv.bf16_tail = 64U;
+        const auto mirrored = decode_entry(true, Name::fast, fast_flags);
+        check(mirrored.refused.empty() && mirrored.split && mirrored.shadow && mirrored.tail,
+              "explicit FAST integer shadow with per-pass split walk");
+        fast_flags.kv.walk = q::hip_profile::DecodeWalk::exact;
+        check(!decode_entry(true, Name::fast, fast_flags).refused.empty(), "exact walk rejects mirrors");
+    }
     fast_flags.kv = {};
     fast_flags.kv.walk = q::hip_profile::DecodeWalk::split;
-    check(decode_entry(true, Name::fast, fast_flags).refused.find("split") != std::string::npos,
-          "FAST cannot enable the split walk on a loop");
+    const auto split = decode_entry(true, Name::fast, fast_flags);
+    check(split.refused.empty() && split.split && !split.shadow, "explicit FAST split keeps BF16 by default");
 
     // The native depth keeps the incumbent resolution of the command line: every tier, its own KV defaults.
     set_env("STRIX_PROFILE", nullptr);
@@ -248,6 +255,13 @@ void serve_admission(const std::string& root) {
     // The native depth keeps the packed cohort route: nothing is refused there.
     const auto native = sv::resolve_loop_cli(sv::LoopCliArgs{}, std::nullopt, lookup);
     check(!native.looped(), "no --loop must be the native depth");
+    q::admit_hip_loop_serve(native, {.tier = Name::fast});
+    check(refusal([&] { q::admit_hip_loop_serve(native, {.tier = Name::quality}); }).find("--loop-spec") !=
+              std::string::npos, "quality without a spec must not fall through to FAST");
+    const auto off = sv::resolve_loop_cli(fixture(root, "off"), Name::quality, lookup);
+    check(!refusal([&] { q::admit_hip_loop_serve(off, {.tier = Name::quality}); }).empty(),
+          "quality serving cannot silently run at native depth");
+    q::admit_hip_loop_serve(looped, {.tier = Name::quality});
     q::admit_hip_loop_serve(native, {.layer_pair = true, .slots = 2U, .packed_rows = true, .group_rows = true,
                                      .prefix_cache = true, .sessions = true});
 }

@@ -2,6 +2,8 @@
 
 #include "strix/spec/verify/speculation_rng.hpp"
 
+#include <algorithm>
+#include <memory>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -189,6 +191,63 @@ struct TokenSamplerStats {
 // Uniforms are keyed by (policy RNG, absolute position, draw class), so one
 // position draws the same values however it is reached (window row, serial
 // step or a replay after a restored window).
+struct LogitPatch {
+    struct Entry { std::uint32_t token; float delta; };
+    Entry entries[17]{};
+    unsigned size = 0;
+    std::uint32_t force = UINT32_MAX;
+};
+
+// Bounded two-token hash chains. Positions are one-based, so zero terminates a chain.
+// Check collisions against the ring and never follow a link outside the live window.
+class DryPenalty {
+public:
+    void push(std::uint32_t token, bool breaker = false) noexcept {
+        if (breaker) { start_ = count_; return; }
+        ++count_;
+        tokens_[count_ % window] = token;
+        if (count_ - start_ >= 2) {
+            auto& head = heads_[bucket()];
+            previous_[count_ % window] = head;
+            head = count_;
+        }
+    }
+    void append(LogitPatch& patch) const noexcept {
+        if (count_ - start_ < 3) return;
+        const auto floor = count_ > window ? std::max(start_, count_ - window) : start_;
+        auto end = previous_[count_ % window];
+        for (unsigned probe = 0; probe < 16 && end > floor; ++probe, end = previous_[end % window]) {
+            unsigned length = 0;
+            while (length < 24 && end - length > floor &&
+                   tokens_[(end - length) % window] == tokens_[(count_ - length) % window]) ++length;
+            if (length < 3) continue;
+            const auto next = tokens_[(end + 1) % window];
+            float delta = -0.8F;
+            for (unsigned j = 3; j < length; ++j) delta *= 1.75F;
+            unsigned i = 0;
+            while (i < patch.size && patch.entries[i].token != next) ++i;
+            if (i < patch.size) patch.entries[i].delta = std::min(patch.entries[i].delta, delta);
+            else if (i < 17) patch.entries[patch.size++] = {next, delta};
+        }
+    }
+private:
+    static constexpr unsigned window = 2048;
+    std::uint32_t tokens_[window]{}, previous_[window]{}, heads_[window]{};
+    std::uint32_t count_ = 0, start_ = 0;
+    unsigned bucket() const noexcept {
+        return (tokens_[(count_ - 1) % window] * 2654435761U + tokens_[count_ % window]) % window;
+    }
+};
+
+// Only committed target decisions mutate the request state. A speculative window
+// may project its draft prefix on an isolated copy before the coupled decision.
+struct SamplingHistory {
+    virtual ~SamplingHistory() = default;
+    virtual void commit(std::uint32_t token) noexcept = 0;
+    virtual LogitPatch patch() const noexcept = 0;
+    virtual std::unique_ptr<SamplingHistory> preview() const = 0;
+};
+
 class TokenSampler {
 public:
     // Options from the environment. keyed_race_v3 defaults to coupled acceptance.
@@ -207,6 +266,9 @@ public:
     // Deterministic proposal from committed history. The rejection verifier uses q(token) = 1.
     [[nodiscard]] TokenDraft draft_point(std::uint32_t token,std::uint64_t position);
     [[nodiscard]] TokenDecision decide(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft);
+    // Exact decision over a certified subset of the row with original token ids (e.g. merged per-rank top-K union).
+    [[nodiscard]] TokenDecision decide_candidates(std::span<const float> logits,std::span<const std::uint32_t> ids,
+        std::uint64_t position,const TokenDraft* draft);
     // Evaluate a row before the caller decides which part of the window it will commit.
     [[nodiscard]] TokenDecision decide_uncounted(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) const;
     // A certified subset of the full row, with its original token ids. The caller must retain the row maximum and
@@ -227,6 +289,7 @@ public:
     [[nodiscard]] Uniforms uniforms(std::uint64_t position,bool drafted) const;
     // Ordered digest of issued target uniforms (position and each double's bits), when receipt tracing is on.
     [[nodiscard]] std::optional<std::uint64_t> rng_digest() const noexcept {return rng_digest_;}
+    std::shared_ptr<SamplingHistory> history{};
     void count(const TokenDecision& decision) noexcept;
     // Window rows decided elsewhere (the device path) follow decide_rows: begin_window() once per window, then
     // force_rejection(decision, row) on each decided row before count(). Both are no-ops unless a forced rejection
@@ -238,6 +301,8 @@ public:
     [[nodiscard]] double draft_uniform(std::uint64_t position) const;
     void count_draft() noexcept {++stats_.drafts;}
 private:
+    [[nodiscard]] TokenDecision decide_candidates_uncounted(std::span<const float> logits,
+        std::span<const std::uint32_t> ids,std::uint64_t position,const TokenDraft* draft) const;
     [[nodiscard]] TokenDecision decide_keyed_uncounted(std::span<const float> logits,
         std::span<const std::uint32_t> ids,std::uint64_t position,const TokenDraft* draft) const;
     TokenSamplingPolicy policy_,draft_policy_;

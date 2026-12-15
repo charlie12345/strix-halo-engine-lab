@@ -1,6 +1,7 @@
 #include "strix/cli/cli.hpp"
 #include "strix/core/parse_number.hpp"
 #include "strix/build_info.hpp"
+#include "strix/serve/replica_router.hpp"
 #include "strix/pair/link_flags.hpp"
 #include "strix/pair/mode.hpp"
 #include "strix/profile/all_on.hpp"
@@ -8,6 +9,7 @@
 #include "strix/serve/router_options.hpp"
 #include "strix/profile/loop.hpp"
 #include "strix/profile/pair_mode.hpp"
+#include "strix/profile/rot_lut.hpp"
 #include "detail.hpp"
 
 #include <algorithm>
@@ -37,10 +39,11 @@ namespace strix::cli {
 namespace {
 constexpr std::string_view usage =
     "Usage: strix --version | version | doctor [--json] | devices [--json]\n"
+    "       strix devices init [--output PATH]\n"
     "       strix support [--family F] [--backend B] [--state S] [--json]\n"
     "       strix models list [--json] | inspect MODEL [--json]\n"
     "       strix plan MODEL --context N [--devices FILE] --json\n"
-    "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
+    "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--rot-lut auto|off|PATH] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
     "             [--moe-topk off|N] [--moe-norm-scale none|eq4] (default native, none)\n"
     "             Qwen4 HIP can use 10, 12 or 16 routed experts with native MTP or -- --no-mtp\n"
     "             [--asset PATH] [--device-count N] [--concurrency N] [--placement FORM]\n"
@@ -53,7 +56,7 @@ constexpr std::string_view usage =
     "             [--vision FILE] (image input: the model's projector file, passed to the engine as --vision FILE)\n"
     "             [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
     "             (serve also takes --host H, --port P and --prefix-cache-intermediate-limit N)\n"
-    "       strix serve MODEL --pair --replica URL --replica URL [--profile exact|fast|turbo] [--bind ADDRESS] [--port N]\n"
+    "       strix serve MODEL (--pair|--cluster|--replicas) --replica URL ... (2..64) [--profile exact|fast|turbo] [--bind ADDRESS] [--port N]\n"
     "       strix update | rollback\n";
 
 using Route = model::LaunchRoute;
@@ -170,6 +173,10 @@ Request parse(const std::vector<std::string>& args) {
     else invalid("unknown command; see strix --help");
 
     const bool launch = r.verb == Verb::run || r.verb == Verb::serve;
+    if (r.verb == Verb::devices && i < args.size() && args[i] == "init") {
+        r.devices_init = true;
+        ++i;
+    }
     const bool allows_json = r.verb == Verb::doctor || r.verb == Verb::devices ||
         r.verb == Verb::models || r.verb == Verb::inspect || r.verb == Verb::plan || r.verb == Verb::support;
     if (launch || r.verb == Verb::inspect || r.verb == Verb::plan) {
@@ -187,7 +194,8 @@ Request parse(const std::vector<std::string>& args) {
             r.args.assign(args.begin() + static_cast<std::ptrdiff_t>(i), args.end());
             break;
         }
-        if (allows_json && arg == "--json" && !r.json) r.json = true;
+        if (r.devices_init && arg == "--output" && r.devices.empty()) r.devices = value();
+        else if (allows_json && !r.devices_init && arg == "--json" && !r.json) r.json = true;
         else if (r.verb == Verb::support && arg == "--family" && r.support_filter.family.empty())
             r.support_filter.family = value();
         else if (r.verb == Verb::support && arg == "--backend" && r.support_filter.backend.empty())
@@ -216,6 +224,7 @@ Request parse(const std::vector<std::string>& args) {
         else if (launch && session::kv_precision::take(arg, value, r.kv)) {}
         else if (launch && arg == "--asset" && r.asset.empty()) r.asset = value();
         else if (launch && arg == "--vision" && r.vision.empty()) r.vision = value();
+        else if (launch && profile::rot_lut::option(arg)) profile::rot_lut::take(r.rot_lut, arg, value);
         else if (launch && pair::is_mode_option(arg)) {
             std::optional<pair::StartupMode> mode;
             if (!r.pair_mode.empty()) invalid("duplicate --pair-mode");
@@ -231,7 +240,7 @@ Request parse(const std::vector<std::string>& args) {
             r.backend = value();
             if (r.backend != "hip" && r.backend != "cuda") invalid("--backend requires hip or cuda");
         }
-        else if (r.verb == Verb::serve && arg == "--pair" && !r.pair) r.pair = true;
+        else if (r.verb == Verb::serve && (arg == "--pair" || arg == "--cluster" || arg == "--replicas") && !r.pair) r.pair = true;
         else if (r.verb == Verb::serve && arg == "--replica") r.pair_replicas.push_back(value());
         else if (r.verb == Verb::serve && (arg == "--host" || arg == "--bind") && r.host.empty()) r.host = value();
         else if (r.verb == Verb::serve && arg == serve::kPrefixIntermediateOption && !r.prefix_intermediate_limit)
@@ -415,6 +424,7 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
             // effective configuration, so the shell receives the request unchanged.
             if (!req.loop.empty()) cmd.args.insert(cmd.args.end(), {"--loop", req.loop});
             if (!req.loop_exit.empty()) cmd.args.insert(cmd.args.end(), {"--loop-exit", req.loop_exit});
+            if (!req.rot_lut.empty()) cmd.args.insert(cmd.args.end(), {"--rot-lut", req.rot_lut});
             if (!req.vision.empty()) cmd.args.insert(cmd.args.end(), {"--vision", req.vision});
             if (req.print_effective_config) cmd.args.emplace_back("--print-effective-config");
             cmd.args.emplace_back("--");
@@ -457,8 +467,9 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     const auto& entry = model(entries, req.model);
     if (req.pair || !req.pair_replicas.empty()) {
         if (!req.pair || req.verb != Verb::serve) invalid("--replica requires serve --pair");
-        if (req.pair_replicas.size() != 2U) invalid("--pair requires two --replica endpoints");
-        if (!req.asset.empty() || !req.backend.empty() || !req.topology.empty() || !req.pair_mode.empty() ||
+        if (req.pair_replicas.size() < 2U || req.pair_replicas.size() > serve::ReplicaRouter::kMaxReplicas)
+            invalid("--pair requires 2..64 --replica endpoints");
+        if (!req.rot_lut.empty() || !req.asset.empty() || !req.backend.empty() || !req.topology.empty() || !req.pair_mode.empty() ||
             !req.rank.empty() || req.native_profile || req.kv.given() || req.all_on ||
             !req.all_on_band.empty() || !req.loop.empty() || !req.loop_exit.empty() || req.moe_expansion.given() ||
             req.device_count > 1U || req.concurrency > 1U || req.placement_prompt_rows ||
@@ -526,6 +537,15 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     const auto loop = profile::loop::launch(description, req.profile, req.loop, req.loop_exit);
     if (!req.print_effective_config && !req.dry_run) profile::loop::admit(loop);
     auto command = resolve(req, entries, support::load(data / "support/matrix.toml"), probes, bin, exists, description);
+    profile::rot_lut::Scope rot_lut;
+    if (!req.rot_lut.empty() && command.launch_kind != model::LaunchKind::service_shell) {
+        if (req.dry_run) out << "# --rot-lut " << req.rot_lut << '\n';
+        else {
+            const auto& asset = !req.asset.empty() ? req.asset :
+                alias(entry, req.model) && !req.args.empty() ? req.args.front() : req.model;
+            rot_lut.apply(req.rot_lut, entry.family, asset, req.profile, description, req.args, out);
+        }
+    }
     if (command.preset) loop.report(command.preset->config);
     // A pair mode the launcher resolved leaves its receipt on every path, as strix-serve does: a member of the
     // effective configuration this launcher prints, else a `pair-mode {...}` line in front of what follows.
@@ -584,6 +604,10 @@ int dispatch(const Request& req, const std::filesystem::path& bin, const std::fi
     case Verb::update:
     case Verb::rollback: out << "not available in this release\n"; return 2;
     case Verb::devices: {
+        if (req.devices_init) {
+            out << init_devices(req.devices) << '\n';
+            return 0;
+        }
         const auto result = devices();
         out << (req.json ? result.dump() : result.dump_spaced()) << '\n';
         return 0;

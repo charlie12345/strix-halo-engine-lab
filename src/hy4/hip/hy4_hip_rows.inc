@@ -80,19 +80,8 @@ struct VerifyRows {
 };
 VerifyRows vr;
 
-struct VrowsGraphKey {
-    strix::exec::WidthGraphShape shape;
-    const float* input;
-    bool expert_union;
-    bool operator==(const VrowsGraphKey&) const = default;
-};
-
-using VrowsGraphs = strix::serve::ForwardGraphs<VrowsGraphKey, strix::exec::kWidthGraphCacheEntries>;
-// One FFN stage per local layer and one output stage, using the same verify arena.
-std::optional<VrowsGraphs> vrows_graphs;
-
 void allocate_verify() {
-    if (strix::serve::resolve_forward_graph_opt_in("STRIX_HY4_WIDTH_GRAPHS"))
+    if (!vrows_graphs && strix::serve::resolve_forward_graph_opt_in("STRIX_HY4_WIDTH_GRAPHS"))
         vrows_graphs.emplace(std::size_t{last - first} + 1U);
     const std::size_t R = vr.max, h = c.hidden, hmax = 64U * c.v_head, row = c.kv_lora + c.qk_rope, K = c.top_k, L = c.latent;
     const std::size_t qmax = 64U * std::size_t{c.qk_head()};
@@ -135,9 +124,9 @@ void allocate_verify() {
     vr.engram_row_bytes = std::max<std::size_t>(1U, c.engram_layers.size()) * c.engram_heads() * c.engram_dim;
     vr.engram_host = static_cast<std::uint8_t*>(vr.engram_pin.get(R * vr.engram_row_bytes, hipHostMallocDefault));
     if (verify_window && vr.max > 1U && !c.engram_layers.empty() &&
-        strix::envcfg::flag("STRIX_ENGRAM_WINDOW_READ", false))
+        strix::envcfg::flag("STRIX_ENGRAM_WINDOW_READ", true))
         vr.engram_window_host = static_cast<std::uint8_t*>(vr.engram_window_pin.get(R * vr.engram_row_bytes, hipHostMallocDefault));
-    if (verify_window && vr.max > kIdxRatio && strix::envcfg::flag("STRIX_INDEX_GROUP_WINDOW", false)) {
+    if (verify_window && vr.max > kIdxRatio && strix::envcfg::flag("STRIX_INDEX_GROUP_WINDOW", true)) {
         std::vector<std::uint32_t> starts(context / kIdxRatio);
         for (std::size_t group = 0; group < starts.size(); ++group) starts[group] = static_cast<std::uint32_t>(group * kIdxRatio);
         if (!starts.empty()) {
@@ -193,7 +182,7 @@ void linear_vrows(const std::string& name, const float* x, std::uint32_t width, 
         linear(name, x, width, outputs, y, round, bias);
         return;
     }
-    if (rot_head_rows(name, x, width, outputs, R, y, round, bias)) return;  // the step's rot-lut head, R rows
+    if (rot_linear_rows(name, x, width, outputs, R, y, round, bias)) return;  // the step's rot-lut head/dense, R rows
     const auto& tw = t(name);
     // The FAST head copy (head_q8) is the step's decode head (linear("output.weight")): the verify rows read the same Q8_0
     // rows through the shared q8 rows form, so a row stays bitwise the step at that position with the copy on too.
@@ -628,9 +617,10 @@ void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* ro
 // epilogue before SwiGLU. TP changes the output slice only.
 bool q8_vrows_glu(std::uint32_t l, const char* gate_name, const char* up_name, std::uint32_t ff,
                   std::size_t first_out, std::size_t count, std::uint32_t R, float* act_out) {
-    static const bool enabled = strix::envcfg::flag("STRIX_HY4_VERIFY_Q8_GLU", false, strix::EnvFlagMatch::exact);
+    static const bool enabled = strix::envcfg::flag("STRIX_HY4_VERIFY_Q8_GLU", true, strix::EnvFlagMatch::exact);
     if (!enabled || R < 2U || R > strix::decode::kQ8WindowRows || count == 0U || first_out > ff || count > ff - first_out ||
         c.hidden % 32U != 0U) return false;
+    if (rot_dense.count(blk(l, gate_name)) != 0U || rot_dense.count(blk(l, up_name)) != 0U) return false;
     const auto& wg = t(blk(l, gate_name));
     const auto& wu = t(blk(l, up_name));
     const auto pitch = row_bytes(8U, c.hidden);
@@ -673,7 +663,9 @@ void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
         linear_vrows(blk(l, "ffn_routed_down.weight"), vr.xn, h, c.latent, R, vr.z);
         const bool kquant_down = t(blk(l, "ffn_down_exps.weight")).type == 12U || t(blk(l, "ffn_down_exps.weight")).type == 14U;
         const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
-        if (wg.type == kTypeBf16)  // the next-token block: each row's BF16 slices by the grouped dense rows (the step's form)
+        if (rot_moe_active(l))
+            experts_rot_lut(l, R, vr.z, vr.ids, vr.rawdots);
+        else if (wg.type == kTypeBf16 || wg.type == 8U || wg.type == 2U)  // next-token block (BF16 or compact Q8_0/Q4_0)
             for (std::uint32_t r = 0; r < R; ++r)
                 experts_dense(wg, t(blk(l, "ffn_up_exps.weight")), t(blk(l, "ffn_down_exps.weight")), vr.z + r * L, vr.ids + r * K,
                               vr.rawdots + r * K * L);
@@ -852,6 +844,7 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
         const std::size_t K = c.top_k, L = c.latent;
         linear_vrows(blk(l, "ffn_gate_inp.weight"), vr.xn, h, c.experts, R, vr.rlog, false);
         strix::moe_core::enqueue_route_wave<preset::route, glu::DeclaredExp>(vr.rlog, t(blk(l, "exp_probs_b.bias")).f(), vr.ids, vr.rw, R, s);
+        strix::moe_core::route_tap(l, R, c.top_k, c.experts, vr.ids, vr.rw, s);
         linear_vrows(blk(l, "ffn_routed_down.weight"), vr.xn, h, c.latent, R, vr.z);
         const auto& wg = t(blk(l, "ffn_gate_exps.weight"));
         const auto& wdt = t(blk(l, "ffn_down_exps.weight"));
@@ -864,7 +857,7 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
         const std::size_t raw_n = std::size_t{R} * Ks * L, sa = raw_n + std::size_t{R} * sr.count;
         float* const mine = tp_rows_mine(sa);
         check(hipMemcpy2DAsync(tp.tids, Ks * 4U, vr.ids + m.slot_first, K * 4U, Ks * 4U, R, hipMemcpyDeviceToDevice, s), "tp slot ids");
-        if (wg.type == kTypeBf16)  // the next-token block (drafter under TP): each row's 8 BF16 slots, the step's form
+        if (wg.type == kTypeBf16 || wg.type == 8U || wg.type == 2U)  // next-token block (BF16 or compact Q8_0/Q4_0)
             for (std::uint32_t r = 0; r < R; ++r)
                 experts_dense(wg, t(blk(l, "ffn_up_exps.weight")), wdt, vr.z + r * L, tp.tids + r * Ks, mine + std::size_t{r} * Ks * L, Ks);
         else if (vr.expert_union && R > 1U && wg.type == 12U && kquant_down) {
@@ -877,7 +870,9 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
         }
         else
             for (std::uint32_t r = 0; r < R; ++r) expert_row(l, vr.z + r * L, tp.tids + r * Ks, mine + std::size_t{r} * Ks * L, Ks);
-        glu::launch_epilogue<glu::Round::bf16>(mine, nullptr, L, raw_n, mine, s);  // each expert's down output
+        const bool fuse_tp_combine = !tp.bf16 && verify_combine_fuse;
+        if (!fuse_tp_combine)
+            glu::launch_epilogue<glu::Round::bf16>(mine, nullptr, L, raw_n, mine, s);  // each expert's down output
         if (!q8_vrows_glu(l, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", c.shared_ff, sr.first, sr.count, R, mine + raw_n)) {
             linear_vrows_range(blk(l, "ffn_gate_shexp.weight"), vr.xn, h, c.shared_ff, sr, R, vr.g);
             linear_vrows_range(blk(l, "ffn_up_shexp.weight"), vr.xn, h, c.shared_ff, sr, R, vr.up);
@@ -887,7 +882,11 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
         tp_rows_place(vr.rawdots, K * L, R, std::size_t{Ks} * L, sa, 0U, std::size_t{Ks} * L);  // 16 slot rows per row, slot order
         tp_rows_place(vr.act, c.shared_ff, R, sr.count, sa, raw_n, sr.count);
         tp_rows_next();
-        strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(vr.rw, vr.rawdots, nullptr, vr.acc, R, s);
+        if (fuse_tp_combine)
+            strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
+                vr.rw, vr.rawdots, nullptr, vr.acc, R, s);
+        else
+            strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(vr.rw, vr.rawdots, nullptr, vr.acc, R, s);
         linear_vrows(blk(l, "ffn_routed_up.weight"), vr.acc, c.latent, h, R, vr.routed);
         linear_vrows(blk(l, "ffn_down_shexp.weight"), vr.act, c.shared_ff, h, R, vr.shared);
         strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 1U, 3072U>(nullptr, vr.routed, vr.shared, vr.f, R, s);
@@ -906,12 +905,6 @@ void enqueue_vrows_site(std::uint32_t l, const char* prefix, const char* norm_na
     norm_rows(vr.u, t(blk(l, norm_name)).f(), c.hidden, R, vr.xn);
     sub();
     check(hcc::enqueue_expand<kSub>(hcc::SubSum{vr.f, nullptr, nullptr}, vr.x0, vr.mix, R, c.hidden, vr.x1, s), "hc expand verify rows");
-}
-
-template <class Work>
-void run_vrows_stage(VrowsGraphs::Programs* programs, std::size_t stage_index, Work&& work) {
-    if (!programs) work();
-    else vrows_graphs->run(programs, stage_index, s, work);
 }
 
 // One verify pass: rows r = 0 .. R-1 = tokens[r] at positions pos + r; greedy id per row (vr.greedy), logits rows on the
@@ -974,10 +967,9 @@ void vrows_run(const std::uint32_t* toks, std::uint32_t R, bool want_logits, std
     VrowsGraphs::Programs* programs = nullptr;
     if (vrows_graphs && tp.world == 1U && !strix::moe_core::route_tap_active()) {
         using strix::exec::WidthGraphKind;
-        const auto kind = vr.ng > 1U ? WidthGraphKind::cohort : WidthGraphKind::verify;
-        // FFN and output use flat rows. Tile geometry follows the row count
-        // and expert form, independently of the current group partition.
-        programs = vrows_graphs->programs({{kind, R, vr.ng}, vr.x0, vr.expert_union});
+        // FFN and output use flat rows independent of vr.ng (group partition). Keying without vr.ng avoids
+        // multi-slot LRU thrashing across varying active lane counts with the same physical row width R.
+        programs = vrows_graphs->programs({{WidthGraphKind::verify, R, 1U}, vr.x0, vr.expert_union});
     }
     for (std::uint32_t l = first; l < last; ++l) {
         const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
@@ -1090,7 +1082,8 @@ const float* slot_prompt(const std::uint32_t* toks, std::uint32_t n) {
     const std::uint32_t p_start = pos;
     const std::size_t h = c.hidden;
     if (keep && n > slot_prefill_cap) throw std::invalid_argument("hy4 hip forward: prompt piece above the slot prefill cap");
-    if (rmax != 0U) {
+    const bool use_windows = rmax != 0U && (prompt_window_band == 0U || n <= prompt_window_band);
+    if (use_windows) {
         auto saved = std::move(nx.sink);
         struct Restore {
             Nextn& block;
@@ -1133,7 +1126,6 @@ void configure_slots(std::uint32_t n, std::uint32_t prefill_cap) {
     if (n == 0U) throw std::invalid_argument("hy4 hip forward: slots must be >= 1");
     if (vr.max == 0U) throw std::logic_error("hy4 hip forward: slots need verify rows");
     if (tp.world != 1U) throw std::logic_error("hy4 hip forward: slots under tensor parallelism");
-    if (pf_mha) throw std::logic_error("hy4 hip forward: STRIX_HY4_PF_MHA requires a single sequence");
     if (vr.rows != 0U) throw std::logic_error("hy4 hip forward: slots configured inside a verify window");
     book.configure(n, context, vr.max);
     book.set_committed(0U, pos);
@@ -1257,8 +1249,35 @@ void forward_slot_prompt(const strix::session::SlotRows& piece, const std::uint3
     const std::uint32_t p_start = pos;
     if (p_start != plan.front().pos0) throw std::logic_error("hy4 hip forward: slot position out of step with the slot book");
     try {
-        const auto& last_logits = prefill_range(std::vector<std::uint32_t>(toks, toks + R), &hand);
-        if (last == c.layers) slot_last = last_logits;
+        if (prompt_window_band == 0U || R <= prompt_window_band) {
+            const auto& last_logits = prefill_range(std::vector<std::uint32_t>(toks, toks + R), &hand);
+            if (last == c.layers) slot_last = last_logits;
+        } else {
+            const auto width = std::min(vr.max, rows::kMaxVerifyRows);
+            std::vector<float> seam_buf;
+            for (std::uint32_t off = 0; off < R; off += width) {
+                const std::uint32_t k = std::min(width, R - off);
+                if (first != 0U) {
+                    seam_buf.resize(std::size_t{k} * 4U * c.hidden);
+                    hand.receive(std::as_writable_bytes(std::span(seam_buf)));
+                    check(hipMemcpyAsync(vr.x0, seam_buf.data(), seam_buf.size() * sizeof(float), hipMemcpyHostToDevice, s),
+                          "Hy4 slot prompt seam import");
+                }
+                forward_rows({toks + off, k}, false);
+                if (last != c.layers) {
+                    seam_buf.resize(std::size_t{k} * 4U * c.hidden);
+                    check(hipMemcpy(seam_buf.data(), vr.x0, seam_buf.size() * sizeof(float), hipMemcpyDeviceToHost),
+                          "Hy4 slot prompt seam export");
+                    hand.send(std::as_bytes(std::span(seam_buf)));
+                } else if (off + k == R) {
+                    slot_last.resize(c.vocab);
+                    check(hipMemcpyAsync(slot_last.data(), vr.logits + std::size_t{k - 1U} * c.vocab,
+                                         std::size_t{c.vocab} * 4U, hipMemcpyDeviceToHost, s), "slot prompt logits read");
+                    check(hipStreamSynchronize(s), "slot prompt logits sync");
+                }
+                commit_rows(k);
+            }
+        }
     } catch (...) {  // the slot keeps its committed rows; the cohort resets it before reuse
         pos = p_start;
         tokens.resize(pos);

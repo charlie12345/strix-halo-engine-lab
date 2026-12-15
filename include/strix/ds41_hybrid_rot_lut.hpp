@@ -16,6 +16,7 @@
 // project_a8) in place of its routed step yet, so a pack that codes a routed bank is refused by the serving paths as
 // before and every default path keeps its bits. A forward that binds the launch opens kRoutedFamily instead and skips
 // the incumbent bank of a replaced layer at plan time.
+#include "strix/core/rot_lut225.hpp"
 #include "strix/core/rot_lut275.hpp"
 #include "strix/core/rot_lut325.hpp"
 #include "strix/moe/declared_exp.hpp"
@@ -48,8 +49,27 @@ inline constexpr hy::Family kFamily{"deepseek41", "ds41 trellis / FP8 / Q4_K rou
 // combine unchanged, the shared expert on its incumbent arithmetic. Not EXACT: its first gate is TURBO.
 inline constexpr std::string_view kRoutedIdentity325 = "ds41-routed-rot-lut325-a8g64-v1";
 inline constexpr std::string_view kRoutedIdentity275 = "ds41-routed-rot-lut275-a8g64-v1";
+inline constexpr std::string_view kRoutedIdentity225 = "ds41-routed-rot-lut225-a8g64-v1";
+inline constexpr std::string_view kRoutedIdentity275_325 = "ds41-routed-rot-lut275-325-a8g64-v1";
+inline constexpr std::string_view kRoutedIdentity325_275 = "ds41-routed-rot-lut325-275-a8g64-v1";
+inline constexpr std::string_view kRoutedIdentity225_275 = "ds41-routed-rot-lut225-275-a8g64-v1";
+inline constexpr std::string_view kRoutedIdentity275_225 = "ds41-routed-rot-lut275-225-a8g64-v1";
+inline constexpr std::string_view kRoutedIdentity225_325 = "ds41-routed-rot-lut225-325-a8g64-v1";
+inline constexpr std::string_view kRoutedIdentity325_225 = "ds41-routed-rot-lut325-225-a8g64-v1";
 [[nodiscard]] constexpr std::string_view routed_identity(unsigned bits) noexcept {
-    return bits == hy::kRouted275Bits ? kRoutedIdentity275 : bits == hy::kRoutedBits ? kRoutedIdentity325 : std::string_view{};
+    return bits == hy::kRouted225Bits ? kRoutedIdentity225
+         : bits == hy::kRouted275Bits ? kRoutedIdentity275
+         : bits == hy::kRoutedBits    ? kRoutedIdentity325 : std::string_view{};
+}
+[[nodiscard]] constexpr std::string_view routed_identity(hy::LayerPairWidths w) noexcept {
+    if (w.uniform()) return routed_identity(w.gate_up);
+    if (w.gate_up == hy::kRouted275Bits && w.down == hy::kRoutedBits) return kRoutedIdentity275_325;
+    if (w.gate_up == hy::kRoutedBits && w.down == hy::kRouted275Bits) return kRoutedIdentity325_275;
+    if (w.gate_up == hy::kRouted225Bits && w.down == hy::kRouted275Bits) return kRoutedIdentity225_275;
+    if (w.gate_up == hy::kRouted275Bits && w.down == hy::kRouted225Bits) return kRoutedIdentity275_225;
+    if (w.gate_up == hy::kRouted225Bits && w.down == hy::kRoutedBits) return kRoutedIdentity225_325;
+    if (w.gate_up == hy::kRoutedBits && w.down == hy::kRouted225Bits) return kRoutedIdentity325_225;
+    return {};
 }
 
 using hy::kRoutedMatrices;
@@ -108,24 +128,27 @@ namespace detail {
 
 // Both namings: a routed matrix by parse_routed; then the GGUF map, and for the released safetensors names the head
 // (lm_head.weight, head.weight), shared expert (layers.L.ffn.shared_experts.wN.weight), attention projections
-// (layers.L.attn.w*.weight) and sparse-attention indexer projections (layers.L.*indexer.*.weight, norms/sinks/ape excluded).
+// (layers.L.attn.w*.weight) and Engram KV projections (layers.L.engram_kv.weight). Sparse-attention indexer
+// projections (.indexer.) and KV compressor projections (attn_compressor_* / compressor) are excluded so they remain
+// in BF16 (protecting long-context block selection and KV compression).
 [[nodiscard]] inline hy::Site classify(std::string_view tensor) noexcept {
     if (parse_routed(tensor)) return {hy::Role::routed_expert, 0U, 0U};
     if (tensor.find('#') != std::string_view::npos) return {};
     if (const hy::Site site = hy::classify_gguf_names(tensor); site.role != hy::Role::unknown) return site;
     if (tensor == "lm_head.weight" || tensor == "head.weight") return {hy::Role::head, 0U, 0U};
     if (!tensor.starts_with("layers.") || !tensor.ends_with(".weight") || tensor.find("norm") != std::string_view::npos ||
-        tensor.find("sinks") != std::string_view::npos || tensor.find("_ape.") != std::string_view::npos)
+        tensor.find("sinks") != std::string_view::npos || tensor.find("_ape.") != std::string_view::npos ||
+        tensor.find(".indexer.") != std::string_view::npos || tensor.find("compressor") != std::string_view::npos)
         return {};
     if (tensor.find(".ffn.shared_experts.w") != std::string_view::npos) return {hy::Role::shared_expert, 0U, 0U};
-    if (tensor.find(".attn.w") != std::string_view::npos || tensor.find(".indexer.") != std::string_view::npos)
+    if (tensor.find(".attn.w") != std::string_view::npos || tensor.find(".engram_kv.") != std::string_view::npos)
         return {hy::Role::dense, 0U, 0U};
     return {};
 }
 
-// The family of a forward that has bound the routed launch on both pair widths (see the note at the top).
+// The family of a forward that has bound the routed launch on all three pair widths (325, 275, 225).
 inline constexpr hy::Family kRoutedFamily{"deepseek41", "ds41 trellis / FP8 / Q4_K routed banks", classify,
-                                          hy::mask(hy::Role::head), 0, true, true};
+                                          hy::mask(hy::Role::head), 0, true, true, true};
 
 // Partition of a replaced layer's routed banks across ranks:
 // - expert_parallel (EP): each rank owns whole experts [expert_first, expert_end) at full expert_width.
@@ -149,6 +172,7 @@ struct BasicRoutedGeometry {
 };
 using RoutedGeometry325 = BasicRoutedGeometry<core::rot_lut325::Shape>;
 using RoutedGeometry275 = BasicRoutedGeometry<core::rot_lut275::Shape>;
+using RoutedGeometry225 = BasicRoutedGeometry<core::rot_lut225::Shape>;
 
 // EP rank bank geometry: whole experts [expert_first, expert_end) at full expert_width.
 template <class Shape>
@@ -198,15 +222,155 @@ inline void slice_routed_matrix(View matrix, const BasicRoutedGeometry<Shape>& g
     if constexpr (std::is_same_v<Shape, core::rot_lut325::Shape>) {
         if (wide) core::rot_lut325::window(matrix, 0U, geometry.inter_first, geometry.inter_width, 0U, bank.groups(), bank, out);
         else core::rot_lut325::window(matrix, 0U, 0U, bank.rows, geometry.inter_first_group(), geometry.inter_groups(), bank, out);
-    } else {
+    } else if constexpr (std::is_same_v<Shape, core::rot_lut275::Shape>) {
         if (wide) core::rot_lut275::window(matrix, 0U, geometry.inter_first, geometry.inter_width, 0U, bank.groups(), bank, out);
         else core::rot_lut275::window(matrix, 0U, 0U, bank.rows, geometry.inter_first_group(), geometry.inter_groups(), bank, out);
+    } else {
+        if (wide) core::rot_lut225::window(matrix, 0U, geometry.inter_first, geometry.inter_width, 0U, bank.groups(), bank, out);
+        else core::rot_lut225::window(matrix, 0U, 0U, bank.rows, geometry.inter_first_group(), geometry.inter_groups(), bank, out);
     }
+}
+
+// Byte sizes of one replaced layer's resident rank banks for a given LayerPairWidths (gate/up may differ from down).
+struct RoutedLayerBytes {
+    std::uint64_t gate = 0, up = 0, down = 0;
+    [[nodiscard]] constexpr std::uint64_t total() const noexcept { return gate + up + down; }
+    [[nodiscard]] constexpr std::uint64_t max_bank() const noexcept { return gate >= down ? gate : down; }
+    [[nodiscard]] constexpr bool valid() const noexcept { return gate != 0U && up != 0U && down != 0U; }
+};
+[[nodiscard]] constexpr RoutedLayerBytes routed_layer_bytes(hy::LayerPairWidths w, unsigned hidden, unsigned expert_width,
+                                                            unsigned experts, unsigned expert_first, unsigned expert_end,
+                                                            unsigned world, unsigned rank, bool expert_tp) noexcept {
+    const auto wide_of = [&](unsigned bits) -> std::uint64_t {
+        if (bits == hy::kRoutedBits)
+            return routed_geometry<core::rot_lut325::Shape>(hidden, expert_width, experts, expert_first, expert_end, world, rank, expert_tp)
+                .wide.bytes();
+        if (bits == hy::kRouted275Bits)
+            return routed_geometry<core::rot_lut275::Shape>(hidden, expert_width, experts, expert_first, expert_end, world, rank, expert_tp)
+                .wide.bytes();
+        if (bits == hy::kRouted225Bits)
+            return routed_geometry<core::rot_lut225::Shape>(hidden, expert_width, experts, expert_first, expert_end, world, rank, expert_tp)
+                .wide.bytes();
+        return 0U;
+    };
+    const auto down_of = [&](unsigned bits) -> std::uint64_t {
+        if (bits == hy::kRoutedBits)
+            return routed_geometry<core::rot_lut325::Shape>(hidden, expert_width, experts, expert_first, expert_end, world, rank, expert_tp)
+                .down.bytes();
+        if (bits == hy::kRouted275Bits)
+            return routed_geometry<core::rot_lut275::Shape>(hidden, expert_width, experts, expert_first, expert_end, world, rank, expert_tp)
+                .down.bytes();
+        if (bits == hy::kRouted225Bits)
+            return routed_geometry<core::rot_lut225::Shape>(hidden, expert_width, experts, expert_first, expert_end, world, rank, expert_tp)
+                .down.bytes();
+        return 0U;
+    };
+    const std::uint64_t wb = wide_of(w.gate_up), db = down_of(w.down);
+    if (wb == 0U || db == 0U) return {};
+    return {wb, wb, db};
+}
+
+// Layer index of a rank-3 GGUF routed expert bank tensor ("blk.L.ffn_{gate,up,down}_exps.weight"), or nullopt.
+[[nodiscard]] constexpr std::optional<unsigned> parse_gguf_routed_bank_layer(std::string_view tensor) noexcept {
+    if (!tensor.starts_with("blk.")) return std::nullopt;
+    std::string_view rest = tensor.substr(4U);
+    const auto dot1 = rest.find('.');
+    if (dot1 == std::string_view::npos) return std::nullopt;
+    unsigned layer = 0U;
+    if (!detail::number(rest.substr(0U, dot1), layer)) return std::nullopt;
+    rest.remove_prefix(dot1 + 1U);
+    const auto dot2 = rest.find('.');
+    if (dot2 == std::string_view::npos) return std::nullopt;
+    unsigned matrix = 0U;
+    if (!detail::matrix_of(rest.substr(0U, dot2), kRoutedBankNames, matrix)) return std::nullopt;
+    if (rest.substr(dot2 + 1U) != "weight") return std::nullopt;
+    return layer;
+}
+
+[[nodiscard]] inline bool routed_plan_skips_gguf_bank(const hy::RoutedPlan& plan, std::string_view tensor) noexcept {
+    if (plan.replaced == 0U) return false;
+    const auto layer = parse_gguf_routed_bank_layer(tensor);
+    return layer.has_value() && plan.replaces(*layer);
+}
+
+[[nodiscard]] constexpr std::size_t routed_max_plan_groups(unsigned max_rows, unsigned top_k, unsigned bank_experts) noexcept {
+    const std::size_t max_pairs = std::size_t{max_rows} * top_k;
+    if (max_pairs == 0U || bank_experts == 0U) return 0U;
+    const std::size_t tiled = std::size_t{bank_experts} + max_pairs / 32U;
+    return (max_pairs < tiled ? max_pairs : tiled) + 1U;
+}
+
+[[nodiscard]] constexpr std::uint64_t routed_workspace_bytes(unsigned max_rows, unsigned top_k, unsigned hidden,
+                                                             unsigned inter, unsigned bank_experts) noexcept {
+    if (max_rows == 0U || top_k == 0U || hidden == 0U || inter == 0U || bank_experts == 0U ||
+        hidden % core::rot_lut_pair::kGroup != 0U || inter % core::rot_lut_pair::kGroup != 0U)
+        return 0U;
+    const std::uint64_t pairs = std::uint64_t{max_rows} * top_k;
+    const std::uint64_t groups_cap = routed_max_plan_groups(max_rows, top_k, bank_experts);
+    std::uint64_t bytes = 0U;
+    bytes += std::uint64_t{max_rows} * hidden * sizeof(std::int8_t);                               // x_codes
+    bytes += std::uint64_t{max_rows} * (hidden / core::rot_lut_pair::kGroup) * sizeof(float);      // x_steps
+    bytes += pairs * inter * sizeof(float);                                                        // act
+    bytes += pairs * inter * sizeof(std::int8_t);                                                  // a_codes
+    bytes += pairs * (inter / core::rot_lut_pair::kGroup) * sizeof(float);                         // a_steps
+    bytes += pairs * hidden * sizeof(float);                                                       // pair_out
+    bytes += (1U + groups_cap + (groups_cap + 1U) + 2U * pairs) * sizeof(std::uint32_t);           // compact plan
+    return bytes;
+}
+
+[[nodiscard]] inline std::uint64_t routed_planned_device_bytes(const hy::RoutedPlan& plan, unsigned first_layer, unsigned layers,
+                                                               unsigned hidden, unsigned expert_width, unsigned experts,
+                                                               unsigned expert_first, unsigned expert_end, unsigned world,
+                                                               unsigned rank, bool expert_tp, unsigned max_rows,
+                                                               unsigned top_k) noexcept {
+    if (plan.replaced == 0U || first_layer >= layers) return 0U;
+    std::uint64_t banks = 0U;
+    unsigned active = 0U;
+    for (unsigned l = first_layer; l < layers; ++l) {
+        if (!plan.replaces(l)) continue;
+        const auto rb = routed_layer_bytes(plan.layer_widths(l), hidden, expert_width, experts, expert_first, expert_end,
+                                           world, rank, expert_tp);
+        if (!rb.valid()) return 0U;
+        banks += rb.total();
+        ++active;
+    }
+    if (active == 0U) return 0U;
+    const unsigned inter = expert_tp ? (expert_width / world) : expert_width;
+    const unsigned bank_experts = expert_tp ? experts : (expert_end > expert_first ? expert_end - expert_first : 0U);
+    return banks + routed_workspace_bytes(max_rows, top_k, hidden, inter, bank_experts);
+}
+
+// Deterministic identity suffix for pair agreement and prefix-cache separation; empty when no active layer is replaced.
+[[nodiscard]] inline std::string routed_identity_suffix(const hy::RoutedPlan& plan, unsigned first_layer, unsigned layers,
+                                                        std::string_view pack_content_hex, bool expert_tp) {
+    if (plan.replaced == 0U || first_layer >= layers) return {};
+    std::uint64_t mask = 0U;
+    std::uint32_t h = 0x52343131U;
+    unsigned active = 0U;
+    for (unsigned l = first_layer; l < layers; ++l) {
+        if (!plan.replaces(l)) continue;
+        ++active;
+        if (l < 64U) mask |= (std::uint64_t{1U} << l);
+        const auto lw = plan.layer_widths(l);
+        h = (h ^ l) * 16777619U;
+        h = (h ^ lw.gate_up) * 16777619U;
+        h = (h ^ lw.down) * 16777619U;
+    }
+    if (active == 0U) return {};
+    h = (h ^ (expert_tp ? 1U : 0U)) * 16777619U;
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out = ";routed=" + std::string(pack_content_hex) + ":n" + std::to_string(active) + ":m";
+    for (int shift = 60; shift >= 0; shift -= 4) out.push_back(hex[(mask >> static_cast<unsigned>(shift)) & 15U]);
+    out += ":w";
+    for (int shift = 28; shift >= 0; shift -= 4) out.push_back(hex[(h >> static_cast<unsigned>(shift)) & 15U]);
+    out += expert_tp ? ":tp" : ":ep";
+    return out;
 }
 
 // Which layers the pack replaces (the shared rule, this family's names). Every layer [0, layers) of the target is a
 // MoE layer; a layer is replaced when every expert x 3 routed matrices of the model is a bound pair site of the
-// checkpoint shape and one width. A rank reads its own experts of a replaced layer and no incumbent bank of it.
+// checkpoint shape, with gate/up sharing one pair width and down using either admitted pair width. A rank reads its own
+// experts (or TP slice) of a replaced layer and no incumbent bank of it.
 using hy::RoutedPlan;
 [[nodiscard]] inline RoutedPlan plan_routed(std::span<const hy::AdmittedSite> sites, unsigned layers, unsigned experts, unsigned hidden,
                                             unsigned expert_width) {
@@ -215,6 +379,7 @@ using hy::RoutedPlan;
     rule.hidden = hidden;
     rule.expert_width = expert_width;
     rule.lut275 = true;
+    rule.lut225 = true;
     rule.incumbent = "their incumbent storage";
     return hy::plan_routed(sites, rule, parse_routed, [&](unsigned layer) -> std::string {
         return layer < layers ? std::string{} : std::string("the layer is not a layer of the target");
@@ -229,8 +394,8 @@ using hy::RoutedPlan;
 // with every other routed storage. This is what the device sequence stage_a8, swiglu_clamped_a8, stage_a8, project_a8
 // computes, bit for bit.
 namespace detail {
-template <class Format, class View>
-void routed_reference(View gate, View up, View down, std::span<const float> x, unsigned rows, std::span<const std::uint32_t> ids,
+template <class WideFormat, class DownFormat, class WideView, class DownView>
+void routed_reference(WideView gate, WideView up, DownView down, std::span<const float> x, unsigned rows, std::span<const std::uint32_t> ids,
                       unsigned top_k, float limit, std::span<float> raw) {
     const auto wide = gate.shape();
     const auto narrow = down.shape();
@@ -249,11 +414,11 @@ void routed_reference(View gate, View up, View down, std::span<const float> x, u
         const std::size_t r = slot / top_k;
         const auto row_codes = std::span<const std::int8_t>(codes).subspan(r * hidden, hidden);
         const auto row_steps = std::span<const float>(steps).subspan(r * in_groups, in_groups);
-        Format::gemv_a8(gate, row_codes, row_steps, g, ids[slot]);
-        Format::gemv_a8(up, row_codes, row_steps, u, ids[slot]);
+        WideFormat::gemv_a8(gate, row_codes, row_steps, g, ids[slot]);
+        WideFormat::gemv_a8(up, row_codes, row_steps, u, ids[slot]);
         for (unsigned n = 0; n < width; ++n) g[n] = moe::declared_math::swiglu_clamped(g[n], u[n], limit);
         core::rot_lut_pair::stage_a8(g, width, act_codes, act_steps);
-        Format::gemv_a8(down, act_codes, act_steps, raw.subspan(slot * hidden, hidden), ids[slot]);
+        DownFormat::gemv_a8(down, act_codes, act_steps, raw.subspan(slot * hidden, hidden), ids[slot]);
     }
 }
 struct Walk325 {
@@ -268,15 +433,49 @@ struct Walk275 {
         core::rot_lut275::gemv_a8(m, codes, steps, 1U, out, expert);
     }
 };
+struct Walk225 {
+    static void gemv_a8(core::rot_lut225::View m, std::span<const std::int8_t> codes, std::span<const float> steps, std::span<float> out,
+                        unsigned expert) {
+        core::rot_lut225::gemv_a8(m, codes, steps, 1U, out, expert);
+    }
+};
 }  // namespace detail
 
 inline void routed_reference(core::rot_lut325::View gate, core::rot_lut325::View up, core::rot_lut325::View down, std::span<const float> x,
                              unsigned rows, std::span<const std::uint32_t> ids, unsigned top_k, float limit, std::span<float> raw) {
-    detail::routed_reference<detail::Walk325>(gate, up, down, x, rows, ids, top_k, limit, raw);
+    detail::routed_reference<detail::Walk325, detail::Walk325>(gate, up, down, x, rows, ids, top_k, limit, raw);
 }
 inline void routed_reference(core::rot_lut275::View gate, core::rot_lut275::View up, core::rot_lut275::View down, std::span<const float> x,
                              unsigned rows, std::span<const std::uint32_t> ids, unsigned top_k, float limit, std::span<float> raw) {
-    detail::routed_reference<detail::Walk275>(gate, up, down, x, rows, ids, top_k, limit, raw);
+    detail::routed_reference<detail::Walk275, detail::Walk275>(gate, up, down, x, rows, ids, top_k, limit, raw);
+}
+inline void routed_reference(core::rot_lut225::View gate, core::rot_lut225::View up, core::rot_lut225::View down, std::span<const float> x,
+                             unsigned rows, std::span<const std::uint32_t> ids, unsigned top_k, float limit, std::span<float> raw) {
+    detail::routed_reference<detail::Walk225, detail::Walk225>(gate, up, down, x, rows, ids, top_k, limit, raw);
+}
+inline void routed_reference(core::rot_lut275::View gate, core::rot_lut275::View up, core::rot_lut325::View down, std::span<const float> x,
+                             unsigned rows, std::span<const std::uint32_t> ids, unsigned top_k, float limit, std::span<float> raw) {
+    detail::routed_reference<detail::Walk275, detail::Walk325>(gate, up, down, x, rows, ids, top_k, limit, raw);
+}
+inline void routed_reference(core::rot_lut325::View gate, core::rot_lut325::View up, core::rot_lut275::View down, std::span<const float> x,
+                             unsigned rows, std::span<const std::uint32_t> ids, unsigned top_k, float limit, std::span<float> raw) {
+    detail::routed_reference<detail::Walk325, detail::Walk275>(gate, up, down, x, rows, ids, top_k, limit, raw);
+}
+inline void routed_reference(core::rot_lut225::View gate, core::rot_lut225::View up, core::rot_lut275::View down, std::span<const float> x,
+                             unsigned rows, std::span<const std::uint32_t> ids, unsigned top_k, float limit, std::span<float> raw) {
+    detail::routed_reference<detail::Walk225, detail::Walk275>(gate, up, down, x, rows, ids, top_k, limit, raw);
+}
+inline void routed_reference(core::rot_lut275::View gate, core::rot_lut275::View up, core::rot_lut225::View down, std::span<const float> x,
+                             unsigned rows, std::span<const std::uint32_t> ids, unsigned top_k, float limit, std::span<float> raw) {
+    detail::routed_reference<detail::Walk275, detail::Walk225>(gate, up, down, x, rows, ids, top_k, limit, raw);
+}
+inline void routed_reference(core::rot_lut225::View gate, core::rot_lut225::View up, core::rot_lut325::View down, std::span<const float> x,
+                             unsigned rows, std::span<const std::uint32_t> ids, unsigned top_k, float limit, std::span<float> raw) {
+    detail::routed_reference<detail::Walk225, detail::Walk325>(gate, up, down, x, rows, ids, top_k, limit, raw);
+}
+inline void routed_reference(core::rot_lut325::View gate, core::rot_lut325::View up, core::rot_lut225::View down, std::span<const float> x,
+                             unsigned rows, std::span<const std::uint32_t> ids, unsigned top_k, float limit, std::span<float> raw) {
+    detail::routed_reference<detail::Walk325, detail::Walk225>(gate, up, down, x, rows, ids, top_k, limit, raw);
 }
 
 }  // namespace strix::ds41::hybrid_rot_lut

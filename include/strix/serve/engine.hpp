@@ -33,6 +33,7 @@ namespace strix::levers {
 struct LeverSet;
 }
 
+namespace strix { struct SamplingHistory; }
 namespace strix::serve {
 
 class ConstraintProgram;
@@ -126,6 +127,7 @@ struct SamplingParameters {
     double min_p = 0.0;
     std::uint64_t seed = 0;
     bool seeded = false;
+    std::shared_ptr<SamplingHistory> history{};
 };
 
 // A coalesced host snapshot: computed prefill and restored cache counts are separate.
@@ -281,6 +283,8 @@ struct GenerationJob {
     // Keep rank ownership through queued, running and cancelled work, even
     // when the HTTP client disconnects before the backend releases the lane.
     ClusterLease cluster_lease{};
+    // Unique per validated parallel job. Only siblings may fork this frontier.
+    std::shared_ptr<const std::size_t> fork_frontier = {};
 };
 
 struct TokenEmission {
@@ -339,7 +343,10 @@ public:
     // The sampling modes this engine executes; others are rejected or downgraded by the API.
     [[nodiscard]] virtual bool supports_sampling() const { return false; }
     [[nodiscard]] virtual bool supports_constraints() const { return false; }
+    [[nodiscard]] virtual bool supports_logit_transforms() const { return false; }
+    [[nodiscard]] virtual bool supports_sampled_transforms() const { return false; }
     [[nodiscard]] virtual bool supports_thinking_budget() const { return false; }
+    [[nodiscard]] virtual bool supports_sampled_thinking_budget() const { return false; }
     // GenerationJob::embeds (prompts with provided rows, e.g. images): the serial owner admits them only when true.
     [[nodiscard]] virtual bool supports_embed_rows() const { return false; }
     [[nodiscard]] virtual std::vector<std::string> constraint_execution_routes() const { return {}; }
@@ -391,6 +398,8 @@ public:
     // The job was submitted after the instrumentation armed (GenerationJob::observed; fixed before the job is queued) and
     // its armed period did not expire before it finished (the queue clears it then, before finishing the ticket).
     [[nodiscard]] bool observed() const noexcept { return observed_; }
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> first_token_at() const;
+    [[nodiscard]] std::optional<double> measured_first_token_ms() const;
     std::atomic<std::uint64_t> queue_position_{0};
 private:
     void notify();
@@ -419,6 +428,8 @@ private:
     std::atomic<bool> visibility_requested_{false};
     std::atomic<bool> cancelled_{false};
     bool observed_ = false;
+    std::optional<std::chrono::steady_clock::time_point> first_token_at_;
+    std::optional<double> measured_first_token_ms_;
     std::uint64_t submitted_queue_position_ = 0;
     std::uint64_t period_ = 0;  // observe_period() at submit
     friend class GenerationQueue;
@@ -522,6 +533,9 @@ public:
     }
     // nullptr when the queue is full or shut down.
     std::shared_ptr<GenerationTicket> submit(GenerationJob job);
+    // Atomic queue admission, without waiting for any execution slot.
+    // Empty result means no child was admitted.
+    std::vector<std::shared_ptr<GenerationTicket>> submit_group(std::vector<GenerationJob> jobs);
     // Runs jobs until shutdown(); `observe` (optional) sees every finished job's stats.
     void run(GenerationEngine& engine, const std::function<void(const GenerationStats&)>& observe = {});
     // One FIFO entry, including cancelled work, with run()'s idle-control wake
@@ -583,7 +597,9 @@ public:
     void shutdown();
     [[nodiscard]] QueueSnapshot snapshot() const;
     [[nodiscard]] ObserveSnapshot observed() const;
+    [[nodiscard]] ObserveSnapshot latency() const;
 private:
+    void enqueue_locked(GenerationJob job, const std::shared_ptr<GenerationTicket>& ticket);
     std::optional<TakenJob> take_selected(bool wait, QueueSelection selection, bool cancel_first, bool finite,
         const std::function<bool(const GenerationJob&)>& eligible = {},
         const std::function<bool(std::chrono::steady_clock::time_point)>& reorder = {},
@@ -591,7 +607,9 @@ private:
         const std::function<void()>& overtake_blocked = {},
         bool* blocked = nullptr);
     static bool still_observed(GenerationTicket& ticket) noexcept;
-    static ObserveDelta observe_delta(const GenerationStats& stats, const std::string& error) noexcept;
+    static ObserveDelta observe_delta(const GenerationStats& stats, const std::string& error,
+        std::optional<double> fallback_first_token_ms = std::nullopt) noexcept;
+    static void add_observed(ObserveSnapshot& target, const ObserveDelta& d) noexcept;
     void observe_locked(const ObserveDelta& d) noexcept;
     struct Entry { GenerationJob job; std::shared_ptr<GenerationTicket> ticket; std::chrono::steady_clock::time_point submitted; std::uint32_t overtakes = 0; };
     mutable std::mutex mutex_;
@@ -607,6 +625,7 @@ private:
     std::function<void()> idle_control_;
     QueueSnapshot totals_;
     ObserveSnapshot observed_;
+    ObserveSnapshot latency_;
 };
 
 }  // namespace strix::serve

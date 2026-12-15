@@ -1,6 +1,5 @@
 #include "hy4/serve/session_service.hpp"
 
-#include "core/staged_tp_gather_hip.hpp"
 #include "hy4/hip/cohort_backend.hpp"
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
@@ -9,6 +8,7 @@
 #include "hy4/serve/lane_request.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/serve/co_forward_policy.hpp"
+#include "strix/serve/hip_tp_gather.hpp"
 #include "strix/hy4/profile_options.hpp"
 #include "strix/pair/handshake_hip.hpp"
 #include "strix/pair/link.hpp"
@@ -17,6 +17,8 @@
 #include "strix/serve/pair_cohort_service.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_session.hpp"
+#include "strix/serve/job_sampling.hpp"
+#include "strix/serve/logit_transform_selection.hpp"
 #include "strix/serve/tokenizer.hpp"
 #include "strix/weight_pack.hpp"
 
@@ -55,8 +57,9 @@ public:
     // window_band: the longest prompt that takes the prompt windows (hy4 profile prompt_window_band); a longer one
     // runs the verify rows. Unbounded for every route that resolved its cells at its longest prompt.
     Lane(hb::Forward& forward, const hb::ForwardOptions& options, bool speculative, Role role = Role::solo,
-         std::uint64_t window_band = ::strix::hy4::profile::kNoPromptBound)
-        : forward_(forward), options_(options), speculative_(speculative), role_(role), window_band_(window_band) {}
+         std::uint64_t window_band = ::strix::hy4::profile::kNoPromptBound, double* cached_solo_step_ms = nullptr)
+        : forward_(forward), options_(options), speculative_(speculative), role_(role), window_band_(window_band),
+          cached_solo_step_ms_(cached_solo_step_ms) {}
 
     std::uint32_t lanes() const override { return 1U; }
     std::uint32_t rows_per_forward() const override { return speculative_ ? rows::kMaxVerifyRows : 1U; }
@@ -210,9 +213,16 @@ private:
         if (mtp_ && dfly_) feed_.emplace(forward_, *mtp_, *dfly_);
         target_.emplace(forward_, mtp_ ? &mtp_->chain() : nullptr);
     }
-    // One node: the Arbiter's verify seeds from the plain step at the lane's speculation start.
+    // One node: the Arbiter's verify seeds from the plain step measured once per service (cached across HTTP requests).
     void price_step(std::uint32_t anchor) {
-        rows::seed_spec_options(prices_, spec::probe_verify_step(forward_, anchor).value(), 1U);
+        double step_ms = 0.0;
+        if (cached_solo_step_ms_ != nullptr && *cached_solo_step_ms_ > 0.0) {
+            step_ms = *cached_solo_step_ms_;
+        } else {
+            step_ms = spec::probe_verify_step(forward_, anchor).value();
+            if (cached_solo_step_ms_ != nullptr) *cached_solo_step_ms_ = step_ms;
+        }
+        rows::seed_spec_options(prices_, step_ms, 1U);
     }
 
     hb::Forward& forward_;
@@ -231,6 +241,7 @@ private:
     std::uint64_t prompt_tokens_ = 0;
     std::uint32_t anchor_ = 0;
     std::uint64_t window_band_ = ::strix::hy4::profile::kNoPromptBound;
+    double* cached_solo_step_ms_ = nullptr;
 };
 
 class Engine final : public sv::GenerationEngine {
@@ -239,6 +250,7 @@ class Engine final : public sv::GenerationEngine {
     bool speculation_;
     std::string block_source_;
     std::uint64_t window_band_;
+    double cached_solo_step_ms_ = 0.0;
 
 public:
     Engine(hb::ForwardOptions options, bool speculation, std::string block_source,
@@ -248,6 +260,11 @@ public:
 
     std::uint64_t context_tokens() const override { return options_.context; }
     bool supports_sampling() const override { return kSerialSamples; }
+    bool supports_logit_transforms() const override { return true; }
+    bool supports_sampled_transforms() const override { return kSerialSamples; }
+    bool supports_thinking_budget() const override { return true; }
+    bool supports_sampled_thinking_budget() const override { return kSerialSamples; }
+    std::vector<std::string> constraint_execution_routes() const override { return {"serial-host"}; }
 
     sv::GenerationStats generate(sv::GenerationJob& job) override {
         sv::GenerationStats stats;
@@ -259,7 +276,7 @@ public:
         const auto available = options_.context - static_cast<std::uint32_t>(job.prompt.size());
         const auto length = std::min(available, job.max_tokens);
         const bool speculative = speculation_ && length > 1U && available - length >= rows::kMaxVerifyRows;
-        Lane lane(forward_, options_, speculative, Lane::Role::solo, window_band_);
+        Lane lane(forward_, options_, speculative, Lane::Role::solo, window_band_, &cached_solo_step_ms_);
         sv::CohortConfig config;
         config.context_draft = false;  // the LaneSpeculator owns lookup alongside the model arms
         config.max_draft = 0;
@@ -271,6 +288,18 @@ public:
         sv::CohortRequest request;
         sv::bind_cohort_generation(job, request);
         request.sampler_options.acceptance = SampledAcceptance::coupled;
+        std::shared_ptr<sv::LogitTransformSelection> transform_selection;
+        if (const auto* spec = job.constraint.get(); spec != nullptr) {
+            if (spec->program || spec->logprobs)
+                throw std::invalid_argument("hy4_flash does not execute JSON grammar constraints or logprobs");
+            if (spec->thinking || spec->transform.active()) {
+                transform_selection = std::make_shared<sv::LogitTransformSelection>(
+                    job.constraint, request.prompt.size(), sv::make_job_sampler(job.sampling, request.sampler_options));
+                request.selection = transform_selection;
+                request.selection_reads_logits = true;
+                request.sampling = {};  // LogitTransformSelection owns every draw (penalties / logit_bias / thinking-budget-v1)
+            }
+        }
         if (available < job.max_tokens) request.context_tokens = available;
         request.cancelled = job.client_gone;
         request.publish = job.on_tokens;
@@ -281,6 +310,8 @@ public:
         if (!result.error.empty()) throw std::runtime_error(result.error);
         stats.finish = result.finish;
         stats.generated_tokens = result.ids.size();
+        if (transform_selection)
+            stats.constraint = transform_selection->verdict(result.finish, false, result.drafted > 0U);
         stats.prefill_ms = decoder.prompt_ms();
         stats.decode_ms = decoder.decode_ms();
         stats.cycles = result.steps;
@@ -412,6 +443,7 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     hello.contract[0] = layers;
     hello.contract[1] = local->forward.seam_row_bytes();
     hello.contract[2] = prompt_rows;  // both stages run the same prompt plan
+    hello.contract[3] = native.prompt_window_band;
     (void)sv::agree_pair_cohort(local->backend, *link, hello);
     const auto grouping = sv::PrefillGroupPolicy::from_process_env();
     const auto width = rows::kMaxVerifyRows;
@@ -432,6 +464,7 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     const auto schedule = layer_pair_schedule(group_policy, local->backend.prompt_group_capacity().burst_rows != 0U,
                                               windows ? native.context : width);
     sv::CohortSessionHooks hooks;
+    hooks.shared_thinking_budget = true;
     hooks.validate = [vocab = local->stage.vocab()](const sv::GenerationJob& job) {
         if (job.copy_rows || job.window_rows || job.prompt.size() < 2U ||
             std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
@@ -479,29 +512,32 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
 struct TensorAssets {
     hb::ForwardOptions options;
     hb::Forward forward;
-    std::optional<core::StagedTpGatherHip> gather;
+    std::optional<sv::HipTpGather> gather;
     Lane lane;
 
-    TensorAssets(hb::ForwardOptions native, bool speculative, std::uint32_t rank)
+    TensorAssets(hb::ForwardOptions native, bool speculative, std::uint32_t rank, std::uint64_t window_band)
         : options(std::move(native)), forward(options),
-          lane(forward, options, speculative, rank == 0U ? Lane::Role::tensor_lead : Lane::Role::tensor_follow) {}
+          lane(forward, options, speculative, rank == 0U ? Lane::Role::tensor_lead : Lane::Role::tensor_follow, window_band) {}
 };
 
 SessionAssets load_tensor_service(const Options& options, const PackFacts& pack, hb::ForwardOptions native,
-                                  std::uint64_t profile, const ServedDecode& decode) {
+                                  std::uint64_t profile, const ServedDecode& decode, std::uint64_t window_band) {
     const bool speculative = decode.speculation.enabled;
     const auto rank = options.pair_rank.value();
     std::vector<ModelContentFile> files;
     for (std::size_t i = 0; i < native.parts.size(); ++i)
         files.push_back({std::to_string(i), native.parts[i]});
     const auto model = build_model_content_identity(files);
-    auto local = std::make_shared<TensorAssets>(std::move(native), speculative, rank);
+    auto local = std::make_shared<TensorAssets>(std::move(native), speculative, rank, window_band);
     if (!options.peer.empty()) pair::set_env("HY4_SERVE_PEER", options.peer.c_str());
     if (!options.transport.empty()) pair::set_env("HY4_SERVE_TRANSPORT", options.transport.c_str());
-    auto link = pair::open_link(rank, "HY4_SERVE", options.pair_port);
+    const bool use_channel = envcfg::flag("STRIX_TP_CHANNEL", true);
+    auto opened = pair::open_device_link(rank, "HY4_SERVE", options.pair_port, false);
+    local->gather.emplace(std::move(opened), rank, std::size_t{2} << 20U, local->forward.stream_handle(), use_channel);
+    auto& transport = local->gather->host_transport();
+    const dist::PairAbortOnUnwind abort(&transport, rank);
     {
-        const dist::PairAbortOnUnwind abort(link.get(), rank);
-        if (!link->supports_peer_abort()) throw std::invalid_argument("TP2 serving requires peer cancellation");
+        if (!transport.supports_peer_abort()) throw std::invalid_argument("TP2 serving requires peer cancellation");
         auto hello = pair::native_hello(0x48345431U, rank);  // H4T1
         hello.model_sha256 = model.bytes;
         hello.profile = profile;
@@ -509,31 +545,28 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
         hello.context = local->lane.max_positions();
         hello.slots = local->lane.lanes();
         hello.max_rows = local->lane.rows_per_forward();
-        hello.transport_capabilities = link->verifies_delivery() ? 0x80000000U : 0U;
+        hello.transport_capabilities = transport.verifies_delivery() ? 0x80000000U : 0U;
         hello.contract = {local->options.prompt_rows, local->options.verify_rows,
                           envcfg::flag("STRIX_HY4_TP_JOIN_BF16", true), hb::rows::expert_union_enabled(),
-                          envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true), envcfg::flag("STRIX_ENGRAM_WINDOW_READ", false),
-                          envcfg::flag("STRIX_INDEX_GROUP_WINDOW", false),
+                          envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true), envcfg::flag("STRIX_ENGRAM_WINDOW_READ", true),
+                          envcfg::flag("STRIX_INDEX_GROUP_WINDOW", true),
                           // Agree on the pair's route. Only rank 0 needs the drafter weights.
-                          decode.tensor_contract()};
-        (void)pair::exchange_hello(hello, [&](auto out, auto in) { link->exchange(out, in); });
+                          decode.tensor_contract(), use_channel ? 1U : 0U};
+        (void)pair::exchange_hello(hello, [&](auto out, auto in) { transport.exchange(out, in); });
     }
-    local->gather.emplace(rank, std::move(link), std::size_t{2} << 20U);
-    auto& transport = local->gather->transport();
-    const dist::PairAbortOnUnwind abort(&transport, rank);
     std::string priced;
     if (speculative) {  // both ranks, the same collectives at the same point: link probe and agreement, then the step
-        const auto cost = local->gather->measure_link(static_cast<hipStream_t>(local->forward.stream_handle()));
-        local->forward.enable_tp(rank, {&local->gather->link(), &core::StagedTpGatherHip::Link::fn});
+        const auto cost = local->gather->measure_link();
+        local->forward.enable_tp(rank, local->gather->callback());
         const auto trip_ms = pair::tp::trip_cost(cost).latency_ms;
         const auto gathers = local->forward.tp_gathers_per_step();
         const double step_ms = local->lane.price_collective(trip_ms, gathers);
         priced = " priced step_ms=" + std::to_string(step_ms) + " trip_ms=" + std::to_string(trip_ms) +
                  " gathers=" + std::to_string(gathers) + " link=" + cost.describe();
     } else {
-        local->forward.enable_tp(rank, {&local->gather->link(), &core::StagedTpGatherHip::Link::fn});
+        local->forward.enable_tp(rank, local->gather->callback());
     }
-    std::cout << "hy4 serve tp2 rank=" << rank << " route=staged slots=1 speculation="
+    std::cout << "hy4 serve tp2 rank=" << rank << " route=" << local->gather->route_name() << " slots=1 speculation="
               << (speculative ? "on drafters=" + std::string(local->lane.drafters()) : std::string("off")) << priced
               << " prompt="
               << (local->options.prompt_rows != 0U ? "windows rows=" + std::to_string(local->options.prompt_rows)
@@ -554,6 +587,7 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     // replicated session does not carry yet.
     schedule.sampled_drafts = false;
     sv::CohortSessionHooks hooks;
+    hooks.shared_thinking_budget = true;
     hooks.validate = [vocab = local->forward.config().vocab](const sv::GenerationJob& job) {
         if (job.copy_rows || job.window_rows || job.prompt.empty() ||
             std::ranges::any_of(job.prompt, [vocab](auto id) { return id >= vocab; }))
@@ -603,14 +637,13 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     regime.tensor_split = options.tensor_pair;  // the same admission as the native rank's --tp-rank
     regime.slots = options.slots;  // expanded prompt attention is qualified for a single slot
     auto resolved = hp::resolve(regime, options.profile);
-    // One slot on one node: the lane picks the prompt route per request, so the prompt-window cells resolve at the
-    // longest prompt of their gate band instead of being declined for every request of a longer context (hy4 profile
-    // prompt_window_band). Adopted only when nothing but those cells changes; an explicit --prompt-rows, the layer
-    // pair, TP and several slots keep the resolution above. STRIX_HY4_SERVE_PROMPT_BAND=0 restores it here too.
+    // Persistent serving forward (--slots 1..N, --tp2, --pair-cut): each request picks its prompt route by its actual
+    // prompt length, so the prompt-window cells resolve at the longest prompt of their gate band instead of being
+    // declined for every request when --ctx exceeds 32,568 (or is omitted and defaults to the pack's 256K context).
+    // Adopted only when nothing but prompt-window cells changes; STRIX_HY4_SERVE_PROMPT_BAND=0 restores the full-ctx check.
     std::uint64_t window_band = hp::kNoPromptBound;
     if (const auto band = hp::prompt_window_band(regime.device, topology);
-        band != 0U && regime.prompt_tokens > band && options.pair_cut == 0U && !options.tensor_pair &&
-        options.slots <= 1U && !options.prompt_rows.has_value() &&
+        band != 0U && regime.prompt_tokens > band && !options.prompt_rows.has_value() &&
         ::strix::envcfg::flag("STRIX_HY4_SERVE_PROMPT_BAND", true)) {
         auto banded_regime = regime;
         banded_regime.prompt_tokens = band;
@@ -622,18 +655,16 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
                          "prompts of context " << context << " take the verify rows\n";
         }
     }
-    if (!hp::pf_mha_slot_decline(*resolved).empty())
-        ::strix::profile::record_decline({"STRIX_HY4_PF_MHA", "1", "0", ::strix::profile::DeclineOrigin::backend,
-            ::strix::profile::decline_regime("prefill", context, options.slots), "hy4-slots-share-one-forward"}, std::cerr);
     hb::ForwardOptions native;
     native.context = static_cast<std::uint32_t>(context);
+    native.prompt_window_band = window_band == hp::kNoPromptBound ? 0U : window_band;
     native.verify_rows = decode.verify_rows;
     for (const auto& part : weight_pack::gguf_parts(options.gguf)) native.parts.emplace_back(part);
     // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF; the forward consumes
     // the head class and the other stage classes are declined by name (hy4/hy4_rot_lut.hpp).
     native.rot_lut = ::strix::hy4::forward_rot_lut_pack(native.parts, resolved->resolution.profile, std::cerr);
-    if (options.tensor_pair && native.rot_lut && native.rot_lut->consumes(::strix::hy4::rot_lut_family::Stage::head))
-        throw std::invalid_argument("--tp2 does not bind the rot-lut head (STRIX_ROT_LUT_PACK): one node or --pair-cut");
+    if (options.tensor_pair && native.rot_lut && !::strix::hy4::rot_lut_route(native.rot_lut.get()).empty())
+        throw std::invalid_argument("--tp2 does not bind STRIX_ROT_LUT_PACK: one node or --pair-cut");
     // The other shared multipliers (paged KV, burst gear, paged lookup) have no binding here: refused or recorded.
     ::strix::hy4::require_unbound_levers(resolved->resolution.profile, std::cerr);
     const auto load_profile = forward_profile(resolved->resolution);
@@ -677,7 +708,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         (void)sv::bind_served_mixed_rounds(pair_schedule, options.mixed_rounds, options.slots, exact,
                                           "hy4-tensor-pair-one-slot");
         ::strix::profile::apply(resolved->resolution);
-        return load_tensor_service(options, pack, std::move(native), resolved->resolution.fingerprint(), decode);
+        return load_tensor_service(options, pack, std::move(native), resolved->resolution.fingerprint(), decode, window_band);
     }
     ::strix::profile::apply(resolved->resolution);
     std::string execution_identity;

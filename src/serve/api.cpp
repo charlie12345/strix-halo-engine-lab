@@ -1,4 +1,8 @@
+#include "thinking_loop_guard.hpp"
 #include "strix/serve/api.hpp"
+#include "strix/serve/dashboard_html.hpp"
+#include "strix/serve/skeleton_orchestrator.hpp"
+#include <thread>
 #include "strix/dist/transport.hpp"
 #include "strix/serve/secure_equal.hpp"
 #include "strix/levers.hpp"
@@ -343,6 +347,7 @@ struct RecentRequest {
     // when observed); the response body's id when an inbound X-Request-Id names the record
     bool armed = false;
     std::optional<double> first_token_ms;
+    std::optional<double> ttft_ms;
     std::uint64_t imported = 0;
     std::string response_id;
     std::string power;  // strix-power-receipt-v1 of the request (empty: no readable power source)
@@ -406,6 +411,7 @@ struct ApiRequestScope {
     const HttpRequest& request;
     std::shared_ptr<ApiConnection> connection;
     std::shared_ptr<GenerationTicket> ticket; // one external generation per request
+    std::jthread skeleton_worker;
     ClusterLease cluster_lease;
     ApiRequestScope* previous;
     ApiRequestObservation observation;
@@ -495,6 +501,7 @@ struct ApiService::Impl {
         return TokenMemo::enabled_by_default() ? token_memo.encode(*tokenizer, text, true) : tokenizer->encode(text, true);
     }
     GenerationQueue& queue;
+    std::shared_ptr<LoopMetrics> loop_metrics = std::make_shared<LoopMetrics>();
     std::uint64_t context_tokens;
     bool engine_samples;
     std::mutex mutex;
@@ -503,6 +510,7 @@ struct ApiService::Impl {
     std::condition_variable failed_health;
     bool failed_health_served = false;
     std::uint64_t requests_total = 0, requests_failed = 0;
+    std::uint64_t spec_cycles_total = 0, spec_proposed_total = 0, spec_accepted_total = 0;
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
     // The shared power sampler runs from server start (a device bind has usually started it already).
     const bool power_started = (power::start_process_sampler(), true);
@@ -724,8 +732,9 @@ struct ApiService::Impl {
         Json out = Json::object();
         // Admission also checks the tokenizer. Do not promise a budget whose closing control
         // is missing or would end the request before the reserved answer.
-        const bool budgets = config.engine_thinking_budget && thinking_closure_usable(*tokenizer, config.stop_tokens) &&
-                             tokenizer->find("</think>") != tokenizer->eos_token();
+        const bool budgets = config.engine_thinking_budget &&
+                             thinking_closure_usable(*tokenizer, config.stop_tokens, config.reasoning_end_marker) &&
+                             tokenizer->find(config.reasoning_end_marker) != tokenizer->eos_token();
         out.set("object", Json("strix.capabilities")); out.set("version", Json(1));
         out.set("model", Json(config.model_id)); out.set("context_tokens", Json(context_tokens));
         if (config.minimum_prompt_tokens) out.set("minimum_prompt_tokens", Json(std::uint64_t(config.minimum_prompt_tokens)));
@@ -933,6 +942,9 @@ struct ApiService::Impl {
         const std::lock_guard lock(mutex);
         ++requests_total;
         if (entry.status == "error") ++requests_failed;
+        spec_cycles_total += entry.cycles;
+        spec_proposed_total += entry.proposed;
+        spec_accepted_total += entry.accepted;
         recent.push_front(std::move(entry));
         while (recent.size() > config.recent_requests) recent.pop_back();
     }
@@ -1083,6 +1095,14 @@ struct ApiService::Impl {
         s.context_tokens = context_tokens;
         s.thinking = config.default_thinking;
         for (const auto& entry : media_kinds) if (entry.kind == "image") s.images = true;
+        if (config.device_memory_provider) {
+            if (const auto mem = config.device_memory_provider()) {
+                const auto used = mem->device_used_bytes.value_or(
+                    mem->weights_bytes + mem->kv_state_bytes + mem->workspace_bytes);
+                s.size_bytes = mem->weights_bytes ? mem->weights_bytes : used;
+                s.size_vram_bytes = used ? used : s.size_bytes;
+            }
+        }
         return s;
     }
     void ollama_api(const HttpRequest& request, HttpResponseWriter& response) {
@@ -1184,21 +1204,37 @@ struct ApiService::Impl {
         if (const auto* v = kwarg("enable_thinking"); v && v->is_bool()) input.enable_thinking = v->as_bool();
         else if (!config.default_thinking) input.enable_thinking = false;
         if (const auto* v = kwarg("preserve_thinking"); v && v->is_bool()) input.preserve_thinking = v->as_bool();
-        if (const auto* v = kwarg("reasoning_effort"); v && v->is_string()) {
-            auto effort = v->as_string();
+        if (const auto* v = kwarg("reasoning_effort"); v && !v->is_null()) {
+            const auto number = v->is_number() ? exact_integer(v->number_source()) : std::nullopt;
+            if (!v->is_string() && (!number || *number < 1 || *number > 100))
+                throw ApiError(400, "invalid_request_error", "expected an effort name or integer 1..100", "reasoning_effort");
+            auto effort = v->is_string() ? v->as_string() : std::to_string(*number);
             if (effort == "minimal") effort = "low";
             if (effort == "none") input.enable_thinking = false;
             else {
                 const auto& off = config.thinking_off_efforts;
                 if (std::find(off.begin(), off.end(), effort) != off.end()) input.enable_thinking = false;
+                else if (!kwarg("enable_thinking")) input.enable_thinking = true;
                 input.reasoning_effort = effort;
             }
         }
         std::string text;
+        std::vector<std::size_t> breaks;
+        input.literal_breaks = &breaks;
         try { text = config.chat_renderer ? config.chat_renderer(input) : render_chat_template(input); }
         catch (const ChatTemplateError& error) { throw ApiError(400, "invalid_request_error", error.what(), "messages"); }
         ChatPrompt out;
-        out.tokens = encode_prompt(text);
+        input.literal_breaks = nullptr;
+        if (breaks.empty()) out.tokens = encode_prompt(text);
+        else {
+            breaks.push_back(text.size());
+            std::size_t start = 0;
+            for (const auto end : breaks) {
+                const auto part = tokenizer->encode(std::string_view(text).substr(start, end - start), true);
+                out.tokens.insert(out.tokens.end(), part.begin(), part.end());
+                start = end;
+            }
+        }
         out.thinking = !input.enable_thinking || *input.enable_thinking;
         out.tools = input.tools;
         if (config.prefix_mark_block && config.prefix_intermediate_limit.value_or(0) &&
@@ -1414,27 +1450,33 @@ struct ApiService::Impl {
         const auto* policy = options && options->is_object() ? options->find("thinking_policy") : nullptr;
         const bool fields = options && options->is_object() &&
             (options->find("max_thinking_tokens") || options->find("answer_room_tokens"));
-        if (!policy && !fields) {
+        if (config.thinking_loop_guard && params.temperature > 0 && prompt.thinking && !policy && fields &&
+            !options->find("answer_room_tokens")) return base;
+        const auto* top_budget = body.find("thinking_budget");
+        const auto* top_max_thinking = body.find("max_thinking_tokens");
+        const bool top_budget_set = (top_budget && !top_budget->is_null()) || (top_max_thinking && !top_max_thinking->is_null());
+        if (!policy && !fields && !top_budget_set) {
             if (base && !base->program && !base->thinking) {
                 auto selection = std::make_shared<ConstraintSpec>(*base);
                 selection->starts_in_reasoning = prompt.thinking;
                 const auto end = tokenizer->find(config.reasoning_end_marker);
-                if (end < tokenizer->vocab_size()) selection->end_thinking_id = end;
+                if (end != UINT32_MAX && end < tokenizer->vocab_size()) selection->end_thinking_id = end;
                 return selection;
             }
             return base;
         }
         const auto bad = [](const std::string& field, const std::string& message) {
-            throw ApiError(400, "invalid_request_error", message, "strix." + field);
+            throw ApiError(400, "invalid_request_error", message, field);
         };
-        if (!policy || !policy->is_string() || policy->as_string() != "thinking-budget-v1")
-            bad("thinking_policy", "unknown thinking policy; expected thinking-budget-v1");
+        const bool from_top = !policy && !fields && top_budget_set;
+        const char* top_field = (top_budget && !top_budget->is_null()) ? "thinking_budget" : "max_thinking_tokens";
+        if (!from_top && (!policy || !policy->is_string() || policy->as_string() != "thinking-budget-v1"))
+            bad("strix.thinking_policy", "unknown thinking policy; expected thinking-budget-v1");
         if (params.requested_sample && !sampled_thinking_budget())
-            bad("thinking_policy", "positive temperature with thinking budgets requires sampled_thinking_budget (see /v1/capabilities)");
-        if (!config.engine_thinking_budget) bad("thinking_policy", "this engine does not execute thinking budgets");
-        if (!prompt.thinking) bad("thinking_policy", "thinking is disabled for this request");
-        const auto integer = [&](const char* field, std::uint32_t fallback, bool required) {
-            const auto* value = options->find(field);
+            bad(from_top ? top_field : "strix.thinking_policy", "positive temperature with thinking budgets requires sampled_thinking_budget (see /v1/capabilities)");
+        if (!config.engine_thinking_budget) bad(from_top ? top_field : "strix.thinking_policy", "this engine does not execute thinking budgets");
+        if (!prompt.thinking) bad(from_top ? top_field : "strix.thinking_policy", "thinking is disabled for this request");
+        const auto integer = [&](const Json* value, const std::string& field, std::uint32_t fallback, bool required) {
             if (!value && !required) return fallback;
             if (!value || !value->is_number() || value->as_double() < (required ? 1.0 : 0.0) ||
                 value->as_double() > UINT32_MAX || value->as_double() != static_cast<double>(value->as_int()))
@@ -1442,19 +1484,24 @@ struct ApiService::Impl {
             return static_cast<std::uint32_t>(value->as_int());
         };
         ThinkingPolicy thinking;
-        thinking.max_thinking_tokens = integer("max_thinking_tokens", 0, true);
+        if (from_top) {
+            const Json* budget_val = (top_budget && !top_budget->is_null()) ? top_budget : top_max_thinking;
+            thinking.max_thinking_tokens = integer(budget_val, top_field, 0, true);
+        } else {
+            thinking.max_thinking_tokens = integer(options->find("max_thinking_tokens"), "strix.max_thinking_tokens", 0, true);
+        }
         // An explicit answer room is kept as given; omitted, the answer gets what remains after the thinking budget and
         // its closure (resolved below, once the closure length is known).
-        const auto* explicit_room = options->find("answer_room_tokens");
+        const auto* explicit_room = !from_top && options && options->is_object() ? options->find("answer_room_tokens") : nullptr;
         const bool room_given = explicit_room && !explicit_room->is_null();
-        thinking.answer_room_tokens = room_given ? integer("answer_room_tokens", 0, false) : 0U;
+        thinking.answer_room_tokens = room_given ? integer(explicit_room, "strix.answer_room_tokens", 0, false) : 0U;
         auto spec = base ? std::make_shared<ConstraintSpec>(*base) : std::make_shared<ConstraintSpec>();
         spec->starts_in_reasoning = true;
         spec->eos_ids = config.stop_tokens;
         const auto eos = tokenizer->eos_token();
         if (eos < tokenizer->vocab_size() && std::find(spec->eos_ids.begin(), spec->eos_ids.end(), eos) == spec->eos_ids.end()) spec->eos_ids.push_back(eos);
         if (!thinking_closure_usable(*tokenizer, spec->eos_ids, config.reasoning_end_marker))
-            bad("thinking_policy", "missing usable end-thinking control token");
+            bad(from_top ? top_field : "strix.thinking_policy", "missing usable end-thinking control token");
         const auto end = tokenizer->find(config.reasoning_end_marker);
         spec->end_thinking_id = end;
         thinking.closure_ids.push_back(end);
@@ -1462,18 +1509,18 @@ struct ApiService::Impl {
         thinking.closure_ids.insert(thinking.closure_ids.end(), suffix.begin(), suffix.end());
         if (!room_given) {
             const auto used = static_cast<std::uint64_t>(thinking.max_thinking_tokens) + thinking.closure_ids.size();
-            if (used >= budget) bad("max_thinking_tokens", "the thinking budget and its closure leave no answer room within max_tokens");
+            if (used >= budget) bad(from_top ? top_field : "strix.max_thinking_tokens", "the thinking budget and its closure leave no answer room within max_tokens");
             thinking.answer_room_tokens = static_cast<std::uint32_t>(budget - used);
         }
         if (static_cast<std::uint64_t>(thinking.answer_room_tokens) + thinking.closure_ids.size() > budget)
-            bad("answer_room_tokens", "answer room plus thinking closure exceeds effective max_tokens");
+            bad(from_top ? top_field : "strix.answer_room_tokens", "answer room plus thinking closure exceeds effective max_tokens");
         thinking.reasoning_limit = std::min(thinking.max_thinking_tokens,
             budget - thinking.answer_room_tokens - static_cast<std::uint32_t>(thinking.closure_ids.size()));
-        if (std::any_of(stops.begin(), stops.end(), [](const auto& stop) { return !stop.empty(); })) bad("thinking_policy", "stop strings cannot be combined with thinking budgets");
+        if (std::any_of(stops.begin(), stops.end(), [](const auto& stop) { return !stop.empty(); })) bad(from_top ? top_field : "strix.thinking_policy", "stop strings cannot be combined with thinking budgets");
         const auto* choice = body.find("tool_choice");
         const bool tools_off = choice && choice->is_string() && choice->as_string() == "none";
         if (const auto* tools = body.find("tools"); tools && tools->is_array() && tools->size() && !tools_off)
-            bad("thinking_policy", "tools cannot be combined with thinking budgets");
+            bad(from_top ? top_field : "strix.thinking_policy", "tools cannot be combined with thinking budgets");
         spec->thinking = std::move(thinking);
         return spec;
     }
@@ -1532,6 +1579,7 @@ struct ApiService::Impl {
     // Drives one ticket: decodes tokens to text, applies stop strings, hands text to `on_text`.
     struct Outcome { std::string text; GenerationStats stats; std::string finish; std::string matched; std::string error; std::uint64_t output_tokens = 0;
         std::vector<std::uint32_t> token_ids; bool observed = false;
+        std::optional<double> measured_first_token_ms;
         std::optional<RepetitionReport> repetition;
         Json scores = Json::array(), answer_scores = Json::array();
         std::shared_ptr<const ConstraintSpec> constraint; std::string reasoning; std::shared_ptr<GenerationOutput> family; bool streamed_tools = false;
@@ -1670,6 +1718,7 @@ struct ApiService::Impl {
         }
         if (api_request_scope) api_request_scope->terminal();
         out.stats = ticket->stats();
+        out.measured_first_token_ms = ticket->measured_first_token_ms();
         if (out.family || config.timed_completion_envelope) out.output_tokens = out.stats.generated_tokens;
         out.observed = ticket->observed();
         out.error = ticket->error();
@@ -1697,7 +1746,7 @@ struct ApiService::Impl {
     std::shared_ptr<GenerationTicket> submit(std::vector<std::uint32_t> prompt, std::uint32_t max_tokens, const ResolvedSampling& sampling,
         const Json& body, std::uint32_t stable_prefix = 0, std::shared_ptr<const ConstraintSpec> spec = {},
         std::shared_ptr<GenerationContext> context = {}, std::vector<std::uint32_t> message_starts = {},
-        std::uint32_t session_anchor = 0) {
+        std::uint32_t session_anchor = 0, bool thinking = false) {
         const levers::RequestScope lever_scope(*queue.request_levers(), levers::RequestScope::Layer::startup);
         if (prompt.size() < config.minimum_prompt_tokens)
             throw ApiError(400, "invalid_request_error", "prompt requires at least " +
@@ -1748,6 +1797,39 @@ struct ApiService::Impl {
         job.max_tokens = max_tokens;
         job.stop_tokens = config.stop_tokens;
         job.sampling = sampling;
+        if (config.thinking_loop_guard && thinking && sampling.temperature > 0) {
+            const auto* options = body.find("strix");
+            const auto* mode = options ? options->find("think_loop_guard") : nullptr;
+            const auto* cap = options ? options->find("max_thinking_tokens") : nullptr;
+            if (const auto* t = body.find("thinking"); !cap && t && t->is_object()) cap = t->find("budget_tokens");
+            if (mode && (!mode->is_string() || (mode->as_string() != "off" && mode->as_string() != "on")))
+                throw ApiError(400, "invalid_request_error", "expected on or off", "strix.think_loop_guard");
+            const auto limit = cap && cap->is_number() ? exact_integer(cap->number_source()).value_or(0) : 0;
+            if (cap && (!limit || limit > UINT32_MAX || (mode && mode->as_string() == "off")))
+                throw ApiError(400, "invalid_request_error", "expected a positive budget with guard enabled", "strix.max_thinking_tokens");
+            const auto end = tokenizer->find(config.reasoning_end_marker);
+            if ((!mode || mode->as_string() != "off") &&
+                thinking_closure_usable(*tokenizer, job.stop_tokens, config.reasoning_end_marker)) {
+                const auto* kwargs = body.find("chat_template_kwargs");
+                const auto* effort = kwargs ? kwargs->find("reasoning_effort") : nullptr;
+                if (!effort) effort = body.find("reasoning_effort");
+                if (const auto* output = body.find("output_config"); !effort && output) effort = output->find("effort");
+                const auto word = effort && effort->is_string() ? effort->as_string() : std::string{};
+                const auto numeric = exact_integer(effort && effort->is_number() ? effort->number_source() : word);
+                const auto level = numeric ? static_cast<unsigned>(*numeric) :
+                    word == "max" ? 100U : word == "low" ? 50U : word == "minimal" ? 25U : 75U;
+                const auto budget = ThinkingLoopGuard::budget(max_tokens, level, static_cast<unsigned>(limit));
+                std::vector<unsigned> boundaries, breakers;
+                for (const auto* piece : {"\n", ".", "\n\n", ";", "{", "}"}) {
+                    const auto ids = tokenizer->encode(piece, false);
+                    if (ids.size() != 1) continue;
+                    breakers.push_back(ids.front());
+                    if (*piece == '\n' || *piece == '.') boundaries.push_back(ids.front());
+                }
+                job.sampling.history = std::make_shared<ThinkingLoopGuard>(end, budget, loop_metrics,
+                    std::move(boundaries), std::move(breakers), job.stop_tokens);
+            }
+        }
         if (config.session_error_envelope && config.sessions_enabled) {
             if (const auto* session = body.find("session")) {
                 if (!session->is_string()) throw SessionApiError(400,"invalid_request","session must be a string");
@@ -1814,7 +1896,40 @@ struct ApiService::Impl {
             job.cluster_lease = api_request_scope->cluster_lease;
         }
         if (api_request_scope) api_request_scope->attempted = true;
-        auto ticket = queue.submit(std::move(job));
+        std::shared_ptr<GenerationTicket> ticket;
+        SkeletonMode mode = SkeletonMode::off;
+        if (api_request_scope) {
+            auto value = api_request_scope->request.header("x-strix-skeleton");
+            const auto* options = body.find("strix");
+            const auto* field = options ? options->find("skeleton") : nullptr;
+            if (field) {
+                if (!field->is_string() || field->as_string().empty() ||
+                    (!value.empty() && value != field->as_string()))
+                    throw ApiError(400, "invalid_request_error", "expected one consistent skeleton mode", "strix.skeleton");
+                value = field->as_string();
+            }
+            if (value == "on") mode = SkeletonMode::on;
+            else if (value == "auto") mode = SkeletonMode::automatic;
+            else if (!value.empty() && value != "off") throw ApiError(400, "invalid_request_error", "expected auto, on or off", "strix.skeleton");
+        }
+        // A stateful session, structured decoder or family parser owns a
+        // single continuation. Preserve its original admission and output.
+        if (mode != SkeletonMode::off && config.http_slots >= 2 && !job.constraint && !job.output &&
+            !job.family_context && !job.embeds && !job.trace_emissions && !job.prompt_tail &&
+            job.session_id.empty() && job.cache_conversation.empty() && job.session.empty() &&
+            !body.find("tools") && !body.find("response_format") && !body.find("session") &&
+            SkeletonOrchestrator::should_parallelize(mode, tokenizer->decode(job.prompt, true), max_tokens)) {
+            ticket = std::make_shared<GenerationTicket>();
+            const auto ceiling = request_context_ceiling ? std::min(context_tokens, request_context_ceiling) : context_tokens;
+            SkeletonOrchestrator runner{queue, *tokenizer, ceiling, config.http_slots,
+                                        thinking ? config.reasoning_end_marker : std::string{}};
+            api_request_scope->skeleton_worker = std::jthread(
+                [runner, ticket, job = std::move(job), id = current_request_id] {
+                    runner.run(job, *ticket, id);
+                });
+        } else {
+            ticket = queue.submit(std::move(job));
+        }
         if (!ticket) {
             if (api_request_scope) {
                 api_request_scope->observation.refused = true;
@@ -2119,7 +2234,7 @@ struct ApiService::Impl {
         const auto spec = constraint(body, prompt, sampling_params, stops, limit);
         const auto initial_receipt = config.stream_receipts || spec ? receipt(nullptr, note, body, limit, sampling_params, spec) : Json();
         auto ticket = submit(prompt.tokens, limit, sampling_params, body, prompt.stable_prefix, spec, prompt.context,
-                             std::move(prompt.message_starts), prompt.session_anchor);
+                             std::move(prompt.message_starts), prompt.session_anchor, prompt.thinking);
         queue_headers(response, *ticket);
         const auto id = completion_id(config.chat_id_prefix);
         const auto created = unix_now();
@@ -2354,7 +2469,7 @@ struct ApiService::Impl {
                 if (const auto* v = reasoning->find(key); v && !v->is_null())
                     reject(std::string("reasoning.") + key, "reasoning summaries are not supported (the reply carries the reasoning text itself)");
             if (const auto* effort = reasoning->find("effort"); effort && !effort->is_null()) {
-                if (!effort->is_string()) reject("reasoning.effort", "reasoning.effort must be a string");
+                if (!effort->is_string() && !effort->is_number()) reject("reasoning.effort", "expected an effort name or integer 1..100");
                 chat.set("reasoning_effort", *effort);
             }
         }
@@ -2494,7 +2609,7 @@ struct ApiService::Impl {
         const auto limit = max_tokens(chat, prompt.tokens.size());
         const auto spec = constraint(body, prompt, params, stops, limit, true);
         auto ticket = submit(prompt.tokens, limit, params, chat, prompt.stable_prefix, spec, prompt.context,
-                             std::move(prompt.message_starts), prompt.session_anchor);
+                             std::move(prompt.message_starts), prompt.session_anchor, prompt.thinking);
         const auto id = config.timed_completion_envelope ? completion_id("resp_") : random_id("resp_");
         const auto created = unix_now();
         RecentRequest entry{id, "responses", "ok", created};
@@ -2821,9 +2936,11 @@ struct ApiService::Impl {
         if (choice_type && choice_type->is_string() && choice_type->as_string() == "none") chat.set("tool_choice", Json("none"));
         if (const auto* v = body.find("output_config"); v && !v->is_null()) {  // null members are absent
             if (!v->is_object()) throw ApiError(400, "invalid_request_error", "output_config must be an object", "output_config");
-            for (const auto& [key, value] : v->as_object())
-                if (!value.is_null())
-                    throw ApiError(400, "invalid_request_error", "output_config." + key + " is not supported by this server yet", "output_config." + key);
+            for (const auto& [key, value] : v->as_object()) {
+                if (value.is_null()) continue;
+                if (key == "effort" && config.thinking_loop_guard) chat.set("reasoning_effort", value);
+                else throw ApiError(400, "invalid_request_error", "output_config." + key + " is not supported by this server yet", "output_config." + key);
+            }
         }
         if (const auto* tools = body.find("tools"); tools && tools->is_array() && tools->size()) {
             Json converted = Json::array();
@@ -2837,7 +2954,7 @@ struct ApiService::Impl {
             }
             chat.set("tools", std::move(converted));
         }
-        thinking = config.default_thinking;
+        thinking = config.default_thinking || chat.find("reasoning_effort");
         if (const auto* t = body.find("thinking"); t && t->is_object())
             if (const auto* type = t->find("type"); type && type->is_string()) {
                 if (type->as_string() != "enabled" && type->as_string() != "disabled")
@@ -2863,12 +2980,13 @@ struct ApiService::Impl {
         std::string note;
         const auto sampling_params = sampling(body, note);
         if (const auto* t = body.find("thinking"); thinking && t && t->is_object() && t->find("budget_tokens")) {
-            if (sampling_params.requested_sample && !(config.enforce_anthropic_thinking_budget && sampled_thinking_budget()))
+            const bool guarded = config.thinking_loop_guard && sampling_params.requested_sample;
+            if (!guarded && sampling_params.requested_sample && !(config.enforce_anthropic_thinking_budget && sampled_thinking_budget()))
                 throw ApiError(400, "invalid_request_error", "positive temperature with thinking.budget_tokens requires enforced sampled_thinking_budget (see /v1/capabilities)", "thinking.budget_tokens");
             if (config.engine_thinking_budget && config.enforce_anthropic_thinking_budget) {
                 Json options = Json::object(); options.set("thinking_policy", Json("thinking-budget-v1"));
                 options.set("max_thinking_tokens", *t->find("budget_tokens")); chat.set("strix", std::move(options));
-            } else note += std::string(note.empty() ? "" : "; ") + "thinking.budget_tokens not enforced: thinking ends by itself or at max_tokens"
+            } else if (!guarded) note += std::string(note.empty() ? "" : "; ") + "thinking.budget_tokens not enforced: thinking ends by itself or at max_tokens"
                 + (config.engine_thinking_budget ? " (the server enforces it with --http-anthropic-thinking-budget enforce)" : "");
         }
         const auto stops = stop_strings(body.find("stop_sequences"));
@@ -2881,7 +2999,7 @@ struct ApiService::Impl {
         const auto spec = constraint(chat, prompt, sampling_params, stops, limit);
         const auto initial_receipt = config.stream_receipts || spec ? receipt(nullptr, note, body, limit, sampling_params, spec) : Json();
         auto ticket = submit(prompt.tokens, limit, sampling_params, body, prompt.stable_prefix, spec, prompt.context,
-                             std::move(prompt.message_starts), prompt.session_anchor);
+                             std::move(prompt.message_starts), prompt.session_anchor, prompt.thinking);
         queue_headers(response, *ticket);
         const auto id = config.timed_completion_envelope ? completion_id("msg_") : random_id("msg_");
         RecentRequest entry{id, "messages", "ok", unix_now()};
@@ -3040,7 +3158,9 @@ struct ApiService::Impl {
         entry.cycles = o.stats.cycles; entry.accepted = o.stats.accepted; entry.proposed = o.stats.proposed;
         entry.queue_ms = o.stats.queue_ms; entry.prefill_ms = o.stats.prefill_ms; entry.decode_ms = o.stats.decode_ms;
         entry.imported = o.stats.imported_tokens;  // every record (its prefill rate); reported as a field only when observed
-        if (o.observed) { entry.armed = true; entry.first_token_ms = o.stats.first_token_ms; }
+        entry.first_token_ms = o.stats.first_token_ms;
+        entry.ttft_ms = o.stats.first_token_ms ? o.stats.first_token_ms : o.measured_first_token_ms;
+        if (o.observed) entry.armed = true;
         entry.power = o.power;  // the receipt drive() built: the same text the response carried
         record(entry);
     }
@@ -3055,11 +3175,18 @@ struct ApiService::Impl {
         const auto q = queue.snapshot();
         const bool armed = observe_armed();
         const auto ob = armed ? queue.observed() : ObserveSnapshot{};
+        const auto lat = queue.latency();
         Json out = Json::object();
         out.set("schema", Json("strix-serve-status-v1"));
+        out.set("thinking_tokens", Json(loop_metrics->thinking.load()));
+        out.set("answer_tokens", Json(loop_metrics->answer.load()));
+        out.set("uniq4", Json(static_cast<double>(loop_metrics->uniq4.load())));
+        out.set("loop_interventions", Json(loop_metrics->interventions.load()));
         if (config.capabilities) out.set("capabilities_id", Json(capabilities_id));
         out.set("model", Json(config.model_id));
         out.set("engine", Json(config.engine_description));
+        if (!config.profile_name.empty()) out.set("profile", Json(config.profile_name));
+        if (!config.reference_class.empty()) out.set("reference_class", Json(config.reference_class));
         out.set("context_tokens", Json(context_tokens));
         out.set("uptime_seconds", Json(std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()));
         std::lock_guard lock(mutex);
@@ -3091,6 +3218,9 @@ struct ApiService::Impl {
                 e.set("computed_tokens", Json(r.output != 0U && r.prompt > restored ? r.prompt - restored : std::uint64_t{0}));
                 e.set("first_token_ms", r.first_token_ms ? Json(*r.first_token_ms) : Json());
                 if (!r.response_id.empty()) e.set("response_id", Json(r.response_id));
+            } else {
+                if (r.first_token_ms) e.set("first_token_ms", Json(*r.first_token_ms));
+                if (r.ttft_ms) e.set("ttft_ms", Json(*r.ttft_ms));
             }
             if (with_power && !r.power.empty()) e.set("power", parse_json(r.power));
             list.push(std::move(e));
@@ -3100,6 +3230,13 @@ struct ApiService::Impl {
             Json instance_json = Json::object();
             instance_json.set("id", Json(instance)); instance_json.set("start_time", Json(start_unix));
             out.set("instance", std::move(instance_json));
+        }
+        {  // lightweight always-on latency histograms (populated from process start without observe_arm)
+            Json l = Json::object();
+            l.set("requests", Json(lat.requests));
+            l.set("ttft_seconds", histogram_json(lat.ttft_seconds, ttft_seconds_bounds));
+            l.set("decode_tokens_per_second", histogram_json(lat.decode_tokens_per_second, decode_tok_s_bounds));
+            out.set("latency", std::move(l));
         }
         if (armed) {
             out.set("armed", Json(true));
@@ -3113,7 +3250,70 @@ struct ApiService::Impl {
             o.set("decode_tokens_per_second", histogram_json(ob.decode_tokens_per_second, decode_tok_s_bounds));
             out.set("observed", std::move(o));
         }
+        const auto sc = spec_cycles_total, sp = spec_proposed_total, sa = spec_accepted_total;
         if (config.status_extra) config.status_extra(out);
+        if (!out.find("memory") && config.device_memory_provider) {
+            if (const auto mem = config.device_memory_provider()) {
+                Json m = Json::object();
+                m.set("device_total_bytes", Json(mem->device_total_bytes));
+                m.set("device_free_bytes", mem->device_free_bytes ? Json(*mem->device_free_bytes) : Json());
+                const auto used = mem->device_used_bytes ? *mem->device_used_bytes
+                    : (mem->device_total_bytes && mem->device_free_bytes && mem->device_total_bytes >= *mem->device_free_bytes
+                        ? mem->device_total_bytes - *mem->device_free_bytes
+                        : mem->weights_bytes + mem->kv_state_bytes + mem->workspace_bytes);
+                m.set("device_used_bytes", Json(used));
+                m.set("weights_bytes", Json(mem->weights_bytes));
+                m.set("kv_state_bytes", Json(mem->kv_state_bytes));
+                m.set("workspace_bytes", Json(mem->workspace_bytes));
+                if (mem->unified_memory) m.set("unified_memory", Json(*mem->unified_memory));
+                out.set("memory", std::move(m));
+            }
+        }
+        if (!out.find("speculation")) {
+            if (config.speculation_provider) {
+                if (const auto spec = config.speculation_provider()) {
+                    Json s = Json::object();
+                    s.set("enabled", Json(spec->enabled));
+                    if (!spec->kind.empty()) s.set("kind", Json(spec->kind));
+                    if (!spec->profile.empty()) s.set("profile", Json(spec->profile));
+                    s.set("cycles", Json(spec->cycles));
+                    s.set("proposed", Json(spec->proposed));
+                    s.set("accepted", Json(spec->accepted));
+                    s.set("acceptance_rate", Json(spec->proposed ? static_cast<double>(spec->accepted) / static_cast<double>(spec->proposed) : 0.0));
+                    out.set("speculation", std::move(s));
+                }
+            } else if (sp != 0U || sc != 0U) {
+                Json s = Json::object();
+                s.set("enabled", Json(true));
+                s.set("cycles", Json(sc));
+                s.set("proposed", Json(sp));
+                s.set("accepted", Json(sa));
+                s.set("acceptance_rate", Json(sp ? static_cast<double>(sa) / static_cast<double>(sp) : 0.0));
+                out.set("speculation", std::move(s));
+            }
+        }
+        if (!out.find("transport")) {
+            if (config.transport_provider) {
+                if (const auto tr = config.transport_provider(); tr && tr->world > 1U) {
+                    Json t = Json::object();
+                    t.set("world", Json(static_cast<std::uint64_t>(tr->world)));
+                    t.set("rank", Json(static_cast<std::uint64_t>(tr->rank)));
+                    if (!tr->mode.empty()) t.set("mode", Json(tr->mode));
+                    if (!tr->link.empty()) t.set("link", Json(tr->link));
+                    if (tr->peer_responsive) t.set("peer_responsive", Json(*tr->peer_responsive));
+                    t.set("exchanges", Json(tr->exchanges));
+                    t.set("bytes_sent", Json(tr->bytes_sent));
+                    if (tr->mean_exchange_us) t.set("mean_exchange_us", Json(*tr->mean_exchange_us));
+                    out.set("transport", std::move(t));
+                }
+            } else if (const auto* pt = config.pair_transport) {
+                Json t = Json::object();
+                t.set("world", Json(std::uint64_t{2}));
+                t.set("rank", Json(std::uint64_t{0}));
+                t.set("peer_responsive", Json(pt->peer_recently_responsive()));
+                out.set("transport", std::move(t));
+            }
+        }
         // Same slot source as the status_data route below: status_slots is capacity metadata without slot headers.
         deployment_status(out, config.deployment, queue, config.status_slots.value_or(config.http_slots));
         return out;
@@ -3216,6 +3416,10 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         return out.dump();
     };
     try {
+        if (request.method == "GET" && (request.path == "/" || request.path == "/dashboard")) {
+            response.send(200, "text/html; charset=utf-8", dashboard_html(), {{"Cache-Control", "no-store"}});
+            return;
+        }
         if (request.method == "GET" && (request.path == "/health" || request.path == "/v1/health")) {
             std::string state;
             { const std::lock_guard lock(impl.mutex); state = impl.state; }
@@ -3269,7 +3473,7 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             return;
         }
         if (request.method == "GET" && request.path == "/metrics") { impl.arm(); response.send(200, "text/plain; version=0.0.4", (impl.config.metrics_data ? impl.config.metrics_data(impl.queue.snapshot()) : impl.metrics())); return; }
-        if (request.method == "GET" && request.path == "/api/status") {
+        if (request.method == "GET" && (request.path == "/api/status" || request.path == "/status")) {
             const bool detail = detail_requested(request.query, bool(impl.config.status_data));
             if (detail) impl.arm();
             // Host power telemetry (the process view below and the receipt of each recent request) is not part of the

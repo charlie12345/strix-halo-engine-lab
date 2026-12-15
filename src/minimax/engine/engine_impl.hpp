@@ -61,6 +61,7 @@
 #include "minimax/engine/mm_hybrid_rot_lut.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "core/resident_q8_rows.hpp"
+#include "core/hip_pair_topk.hpp"
 #include "strix/weight/lowbit_pack.hpp"
 #include "strix/deploy/device.hpp"
 #include "strix/env_flags.hpp"
@@ -605,6 +606,7 @@ struct Engine::Impl {
     float *h = nullptr, *hn = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *iq = nullptr, *ik = nullptr, *attn = nullptr,
           *big1 = nullptr, *big2 = nullptr, *xe = nullptr, *ye = nullptr, *part = nullptr, *remote = nullptr, *logits = nullptr,
           *scores = nullptr, *partial = nullptr, *wts4_d = nullptr;
+    mutable strix::core::HipPairTopkScratch pair_topk_scratch;
     std::uint32_t* route_tap_ids_d = nullptr;  // decode route tap scratch (lazy; only with a STRIX_MOE_ROUTES_* switch)
     float* route_tap_w_d = nullptr;
     // routes of the current call: [ids n x 4][weights n x 4] (post-exchange output), and the per-expert packing
@@ -782,6 +784,7 @@ struct Engine::Impl {
     std::uint16_t** pf_tab_d = nullptr;
     std::uint32_t pf_tab_slot = ~0U;  // immutable cache allocation/layout; decode has its own table
     bool linears_loaded = true;  // STRIX_MM_LINEARS (load time; default on; =off: no raw copies, =load: loaded but off)
+    bool dense_raw_only = false;  // true when raw q/k/v/o + dense MLP serve both decode and all prefill widths (no <strix_trellis.h> duplicate)
     bool linears_opt = true;     // decode linears on enqueue_linears (runtime switch once loaded)
     void* lin_ws = nullptr;
     bool moe_opt = true;  // STRIX_MM_MOE (load time; default opt, =off: G4 chain): MoE layers on the src/minimax/moe kernels
@@ -1202,10 +1205,11 @@ struct Engine::Impl {
     void f32_moe(const Layer& y, std::size_t n, float* out);
 
     void run_mlp(const Mlp& m, const float* xin, std::size_t n, unsigned inter_local, float* out) {
-        lib.mm(m.g, xin, big1, n, gemv);
-        lib.mm(m.u, xin, big2, n, gemv);
+        const bool use_gemv = gemv && n <= kMaxStepRows;
+        lib.mm(m.g, xin, big1, n, use_gemv);
+        lib.mm(m.u, xin, big2, n, use_gemv);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, swiglu_kernel, dim3(grid(n * inter_local)), dim3(256), 0, nullptr, big1, big2, big1, n * inter_local);
-        lib.mm(m.d, big1, out, n, gemv);
+        lib.mm(m.d, big1, out, n, use_gemv);
     }
 
     void prefill_table(std::uint32_t slot);
@@ -1277,20 +1281,21 @@ struct Engine::Impl {
         return available;
     }
     bool dense_qkv(std::size_t n, const mmoe::PrefillDenseJob (&jobs)[3]) const {
-        return dense_admit(n, jobs, pf_dense_qkv && n >= kDenseQkvMinRows);
+        return dense_admit(n, jobs, dense_raw_only || (pf_dense_qkv && n >= kDenseQkvMinRows));
     }
 
     // Prefill o_proj on the v4 core only for exactly 4096-row pieces (bench pfdv4 o: 0.96 at 4096 rows, 1.10 at 1024 rows;
-    // larger --max-rows pieces are not qualified).
+    // larger --max-rows pieces are not qualified). When dense_raw_only is active (no duplicate <strix_trellis.h> copy),
+    // the v4 core serves every prefill width n >= 1.
     static constexpr std::size_t kDenseORows = 4096;
     bool dense_o(std::size_t n, const mmoe::PrefillDenseJob (&job)[1]) const {
-        return dense_admit(n, job, pf_dense_o && n == kDenseORows);
+        return dense_admit(n, job, dense_raw_only || (pf_dense_o && n == kDenseORows));
     }
 
-    // With STRIX_MM_PF_DENSE_TAIL_FIXED=1 the three projections move together so an off-contract gate, up or down cannot
-    // send the chain to the library. Default: the 4096-row preference only; other tails keep the library chain.
+    // With STRIX_MM_PF_DENSE_TAIL_FIXED=1 or dense_raw_only the three projections move together so an off-contract gate,
+    // up or down cannot send the chain to the library.
     bool dense_mlp(std::size_t n, const mmoe::PrefillDenseJob (&gu)[2], const mmoe::PrefillDenseJob (&dn)[1]) const {
-        const bool forced = pf_dense_tail_fixed && (dense_forced(n, gu) || dense_forced(n, dn));
+        const bool forced = dense_raw_only || (pf_dense_tail_fixed && (dense_forced(n, gu) || dense_forced(n, dn)));
         if (!forced && !(pf_dense_mlp && n == kDenseORows)) return false;
         const bool available = dense_available(n, gu) && dense_available(n, dn);
         if (forced && !available)

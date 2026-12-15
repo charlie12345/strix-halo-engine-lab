@@ -112,6 +112,12 @@ public:
     // Binds the lane-prompt pieces (bind_prompt_pieces) too: call it after set_phase_program.
     [[nodiscard]] serve::CohortConfig cohort_config(bool drafts, bool lane_spec) {
         serve::CohortConfig config;
+        if (config.lagged_commit) {
+            const auto* reason = serve::lagged_commit_decline(drafts, lane_spec, lags_resident_greedy());
+            config.lagged_commit = reason == nullptr;
+            std::fprintf(stderr, "qwen HIP cohort lagged_commit requested=1 effective=%u reason=%s\n",
+                         config.lagged_commit ? 1U : 0U, reason ? reason : "admitted");
+        }
         config.context_draft = false;
         config.max_draft = drafts ? kOwnerRows - 1U : 0U;
         if (drafts)
@@ -405,7 +411,7 @@ public:
         regime_lanes_.assign(lanes.begin(), lanes.end());
         round_begin_ = std::chrono::steady_clock::now();
         const auto width = static_cast<unsigned>(lanes.size());
-        auto cap = std::min({offered, spare / width, serve::CohortRegimes::draft_cap(regime_, width, 1.0)});
+        auto cap = std::min({offered, spare / width, regimes_.admitted_cap(regime_, width)});
         for (const auto lane : lanes) cap = std::min(cap, max_window(lane) - 1U);
         round_acceptance_ = regime_ == serve::CohortRegime::wide ? acceptance(lanes) : 0.0;
         offered_depth_ = regime_prices_.depth(regime_, width, cap, round_acceptance_);
@@ -417,7 +423,7 @@ public:
                                                    std::uint32_t incumbent) const override {
         const auto regime = select_regime(lanes);
         return regime == serve::CohortRegime::incumbent ? incumbent
-            : serve::CohortRegimes::draft_cap(regime, static_cast<unsigned>(lanes.size()), 1.0);
+            : regimes_.admitted_cap(regime, static_cast<unsigned>(lanes.size()));
     }
 
     [[nodiscard]] std::uint32_t decode_round_rows(std::span<const std::uint32_t> lanes,
@@ -1024,7 +1030,7 @@ private:
             if (groups_[i].rows > 1U)
                 state_[groups_[i].lane].first_draft.observe(1U, keep[i] > 1U ? 1U : 0U);
         }
-        if (clean && committed != 0U && pass_regime_ != serve::CohortRegime::wide) {
+        if (clean && committed != 0U) {
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - round_begin_).count();
             regime_prices_.observe(pass_regime_, groups_.size(), offered_depth_, ms / committed);
         }

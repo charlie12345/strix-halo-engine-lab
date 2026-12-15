@@ -3030,6 +3030,45 @@ public:
     std::vector<std::size_t> widths;
 };
 
+void test_sibling_fork() {
+    struct ForkBackend final : FakeBackend {
+        using FakeBackend::FakeBackend;
+        unsigned forks = 0;
+        bool supports_lane_fork() const override { return true; }
+        bool fork_lane_from(std::uint32_t src, std::uint32_t dst, std::uint64_t rows) override {
+            check(ctx_[src].size() == rows, "fork at committed frontier");
+            ctx_[dst] = ctx_[src];
+            ++forks;
+            return true;
+        }
+    };
+    ForkBackend backend(4, 8, 23);
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.prompt_slice = 64;
+    CohortDecoder decoder(backend, cfg);
+    auto boundary = std::make_shared<const std::size_t>(4);
+    std::vector<std::vector<std::uint32_t>> reference;
+    for (unsigned i = 0; i < 4; ++i) {
+        CohortRequest request;
+        request.id = i + 1;
+        request.prompt = {1, 2, 3, 4, i, 9};
+        request.max_tokens = 8;
+        FakeBackend single(1, 8, 23);
+        CohortDecoder solo(single, cfg);
+        solo.submit(request);
+        solo.run();
+        reference.push_back(solo.take_finished().at(0).ids);
+        request.fork_frontier = boundary;
+        decoder.submit(request);
+    }
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(results.size() == 4 && backend.forks == 3, "one prefill and three sibling forks");
+    for (const auto& result : results)
+        check(result.ids == reference.at(result.id - 1), "fork preserves solo ids");
+}
+
 void test_burst_admission() {
     const std::uint32_t vocab = 23;
     std::vector<CohortRequest> burst;
@@ -4855,6 +4894,109 @@ void test_lookup_copy_first_skips_device_drafter() {
         check(copy_proposals == 0U && prose_proposals > 0U,
               "E03 mixed cohort skips device drafting on copying lane while drafting cold prose lane");
     }
+
+    // 3 & 4. Resident-capable 2-lane cohort (resident_drafts_with_lookup = true):
+    //   - Unanimous copy-first across all active lanes pre-empts reserve_resident_round completely.
+    //   - Partial copy-first (1 copying + 1 prose) rolls back cleanly and keeps resident rounds intact.
+    {
+        class ResidentCopyFirstFixture final : public FakeBackend {
+        public:
+            ResidentCopyFirstFixture(std::uint32_t lanes, std::uint32_t rows, std::uint32_t vocab)
+                : FakeBackend(lanes, rows, vocab) {}
+            [[nodiscard]] bool device_drafts() const override { return true; }
+            [[nodiscard]] bool proposes_in_round() const override { return true; }
+            [[nodiscard]] std::uint32_t max_batch_verify_rows() const override { return 16U; }
+            bool reserve_resident_round(std::span<CohortProposal>, std::size_t) override {
+                ++reserve_calls;
+                return true;
+            }
+            void verify_resident_greedy(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                                        std::span<std::uint32_t> top,
+                                        std::span<const std::span<const std::uint32_t>> stops,
+                                        std::span<std::uint32_t> keep, std::span<std::uint32_t> usable) override {
+                std::vector<std::uint32_t> device(tokens.begin(), tokens.end());
+                std::size_t offset = 0;
+                for (std::size_t i = 0; i < groups.size(); ++i) {
+                    const auto& group = groups[i];
+                    auto ctx = ctx_.at(group.lane);
+                    ctx.push_back(tokens[offset]);
+                    usable[i] = group.rows;
+                    for (std::uint32_t row = 1U; row < usable[i]; ++row) {
+                        device[offset + row] = next_id(ctx, vocab_);
+                        ctx.push_back(device[offset + row]);
+                    }
+                    offset += group.rows;
+                }
+                verify(groups, device, top);
+                offset = 0;
+                for (std::size_t i = 0; i < groups.size(); ++i) {
+                    keep[i] = greedy_window_keep(std::span(device).subspan(offset, usable[i]),
+                                                 top.subspan(offset, usable[i]), stops[i]);
+                    offset += groups[i].rows;
+                }
+            }
+            void propose_round(std::span<const CohortProposal>) override { ++round_calls; }
+            void propose(std::uint32_t, std::uint32_t room, std::vector<std::uint32_t>& tokens,
+                         std::vector<double>& probability) override {
+                ++propose_calls;
+                tokens.assign(room, 0U);
+                probability.assign(room, 0.5);
+            }
+            std::size_t reserve_calls = 0U, round_calls = 0U, propose_calls = 0U;
+        };
+
+        auto make_cfg = [] {
+            CohortConfig cfg;
+            cfg.context_draft = true;
+            cfg.resident_drafts_with_lookup = true;
+            cfg.device_greedy_prefix = true;
+            cfg.draft.copy_edit = true;
+            cfg.draft.copy_anchor = 4U;
+            cfg.draft.prior = 0.9;
+            cfg.accept_prior = 0.5;
+            cfg.learn_cost = false;
+            cfg.draft_premium = false;
+            cfg.round_arms.enabled = false;
+            cfg.prior = {10.0, 0.5, 0.0, 0.0};
+            return cfg;
+        };
+
+        // 3. Unanimous copy-first across 2 resident-capable lanes skips reserve_resident_round & device drafter.
+        {
+            ResidentCopyFirstFixture backend(2U, 16U, kVocab);
+            CohortDecoder decoder(backend, make_cfg());
+            CohortRequest copy_req2 = copy_req;
+            copy_req2.id = 1U;
+            decoder.submit(copy_req);
+            decoder.submit(copy_req2);
+            decoder.run();
+            const auto results = decoder.take_finished();
+            check(results.size() == 2U, "E03 unanimous resident copy-first completes both lanes");
+            for (const auto& r : results)
+                check(r.error.empty() && r.ids == solo(copy_req, kVocab),
+                      "E03 unanimous resident copy-first preserves exact target IDs");
+            check(backend.reserve_calls == 0U && backend.round_calls == 0U && backend.propose_calls == 0U,
+                  "E03 unanimous resident copy-first pre-empts reserve_resident_round completely");
+        }
+
+        // 4. Partial copy-first (1 copying + 1 cold prose) falls back cleanly to reserve_resident_round.
+        {
+            ResidentCopyFirstFixture backend(2U, 16U, kVocab);
+            CohortDecoder decoder(backend, make_cfg());
+            decoder.submit(copy_req);
+            decoder.submit(prose_req);
+            decoder.run();
+            const auto results = decoder.take_finished();
+            check(results.size() == 2U, "E03 partial resident copy-first completes both lanes");
+            for (const auto& r : results) {
+                const auto& req = r.id == 0U ? copy_req : prose_req;
+                check(r.error.empty() && r.ids == solo(req, kVocab),
+                      "E03 partial resident copy-first preserves exact target IDs");
+            }
+            check(backend.reserve_calls > 0U,
+                  "E03 partial resident copy-first still runs reserve_resident_round when a lane misses copy-first");
+        }
+    }
 }
 
 int main(int argc, char** argv) {
@@ -4915,6 +5057,7 @@ int main(int argc, char** argv) {
     test_bounded_slices_keep_forms();
     test_stepped_units_keep_bits();
     test_step_trace_changes_nothing();
+    test_sibling_fork();
     test_burst_admission();
     test_grouped_burst_before_decode();
     test_rolling_prefill();

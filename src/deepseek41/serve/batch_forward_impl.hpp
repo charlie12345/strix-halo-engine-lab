@@ -36,6 +36,7 @@
 #include "strix/ds41_exact_flags.hpp"
 #include "strix/ds41_head_rows.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/hip_ds41_routed_rot_lut.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/hip_ds41_attention.hpp"
 #include "strix/hip_ds41_expert_tp.hpp"
@@ -215,6 +216,22 @@ struct BatchForward::Impl {
     // STRIX_DS41_TRELLIS_HEADOUT (as DeviceForward): a step of R > 1 rows writes the head to head_rows ([slice k][max_rows]
     // [count], in place, R5..7 as 8 rows; not in the workspace bytes, like the trellis weights), R1 writes logits in place
     bool headout = false, head_rows_valid = false;
+    std::array<std::uint32_t, batch_rows::physical_rows> sampling_inputs{};
+    void patch_sample_rows(TokenSampler& sampler, std::span<const DeviceSampleRow> rows) {
+        if (!sampler.history) return;
+        const auto vocab = model.config.vocab_size;
+        auto shadow_state = rows.size() > 1 ? sampler.history->preview() : nullptr;
+        if (rows.size() > 1 && !shadow_state) return;  // already in the answer
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            if (i) {
+                // A later row is kept only if the previous pick matched its draft input.
+                const auto offset = rows[i].logits.address - reinterpret_cast<std::uintptr_t>(logits.p);
+                shadow_state->commit(sampling_inputs.at(offset / (sizeof(float) * vocab)));
+            }
+            patch_hip_logits_row(rows[i].logits, vocab, stream,
+                                 shadow_state ? shadow_state->patch() : sampler.history->patch());
+        }
+    }
     struct HeadBinding {
         const float* stream_rows;
         const float* residual;
@@ -234,6 +251,9 @@ struct BatchForward::Impl {
     // lane and for a cohort alike. The routed expert banks are never in the overlay.
     ::strix::hip_rot_lut::HybridDevice hybrid;
     std::vector<std::pair<ds41::VocabSlice, ::strix::hip_rot_lut::HybridDevice::HeadWindow>> hybrid_head;
+    // Routed expert replacement on pair banks (rot-lut275 / rot-lut325, uniform or intra-layer mixed gate/up vs down):
+    // replaced layers skip incumbent _exps.weight allocations at plan time and dispatch the shared pair walks.
+    ds41::hip_routed_rot_lut::State routed_rot_lut;
     // The slices of a head step that went to head_rows.
     [[nodiscard]] std::size_t head_row_slices() const noexcept {
         return hybrid_head.empty() ? trellis_head.size() : hybrid_head.size();

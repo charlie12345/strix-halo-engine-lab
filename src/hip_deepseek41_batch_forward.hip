@@ -81,11 +81,12 @@ std::uint64_t BatchForward::trellis_bytes() const noexcept { return impl_->trell
 std::uint64_t BatchForward::trellis_library_bytes() const noexcept { return impl_->trellis_library; }
 std::string BatchForward::hybrid_head_identity() const {
     return impl_->hybrid.effective_head_identity(
-        strix::weight::hybrid_rot_lut::process_request().on(),
-        impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second);
+               strix::weight::hybrid_rot_lut::process_request().on(),
+               impl_->hybrid_head.empty() ? strix::hip_rot_lut::HybridDevice::HeadWindow{} : impl_->hybrid_head.front().second) +
+           impl_->routed_rot_lut.identity_suffix();
 }
 std::uint64_t BatchForward::hybrid_bytes() const noexcept {
-    return impl_->hybrid.device_bytes() + impl_->hybrid_head_rows_bytes;
+    return impl_->hybrid.device_bytes() + impl_->hybrid_head_rows_bytes + impl_->routed_rot_lut.device_bytes();
 }
 
 std::string BatchForward::overlay_description() const {
@@ -440,6 +441,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     };
     std::vector<Segment> segments;
     for (std::uint32_t r = 0; r < R; ++r) {
+        if (m.options.sampling) m.sampling_inputs.at(r) = rows[r].token;
         if (rows[r].slot >= m.slots.size()) throw std::invalid_argument("deepseek41 batch forward: no such slot");
         if (rows[r].token >= c.vocab_size) throw std::invalid_argument("deepseek41 batch forward: token outside the vocabulary");
         if ((sampled_rows & wire_row_bit(r)) != 0U) {
@@ -1827,6 +1829,10 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
             // selection, each expert once, its rows in row order
             const auto bv = route_view();
             if (!routes_ready) ds41::enqueue_build_routes(bv, st);
+            if (m.routed_rot_lut.replaces(layer)) {
+                m.routed_rot_lut.enqueue(layer, m.x.p, m.ids.p, m.raw.p, R, static_cast<float>(c.swiglu_limit), st);
+                break;
+            }
             const ds41::RoutesView gate_routes{m.built.experts.p, m.built.begins.p, m.built.rows.p, m.built.slots.p, R * K, R, layer_counts};
             const ds41::RoutesView down_routes{m.built.experts.p, m.built.begins.p, m.built.slots.p, m.built.slots.p, R * K, R, layer_counts};
             // expert TP: this rank's 1152 intermediate rows of every expert and its 5-block down rows (ds41_expert_tp.hpp)
@@ -1927,15 +1933,18 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 v.half = m.expert_tp ? 0U : m.options.rank;  // expert TP: the fold of all the row's slots (low_counts = top_k)
                 // STRIX_DS41_MOE_READY=1: the half sum straight into the coherent TX view, the combine straight from RX
                 // (lean releases, no copies or events); same sums, same order. Above the view limit: as below.
-                if (!m.shexp_tp && wire.active() && std::size_t{R} * H * 4U <= wire.capacity()) {
+                if (wire.active() && std::size_t{R} * H * 4U <= wire.capacity()) {
                     // STRIX_DS41_DECODE_XPORT=channel: the half sum straight into the Channel TX slot (published after it),
-                    // the combine from the RX slot behind a GPU wait; no host wait. Same sums, same order ((s + low) + high).
+                    // the combine from the RX slot behind a GPU wait; no host wait. Same sums, same order:
+                    //   !shexp_tp: (s + low) + high; shexp_tp: (S0 + P0) + (S1 + P1) with 0 extra wire bytes (P1-1).
                     const std::size_t bytes = std::size_t{R} * H * 4U;
                     auto* own = static_cast<float*>(wire.send_staging(bytes));
                     v.out = own;
                     ds41::enqueue_half_sum(v, st);
+                    if (m.shexp_tp) ds41::enqueue_add_inplace_f32(own, m.shared.p, std::size_t{R} * H, st);
                     xport::ds41_exchange_raw_slots_staged<false>(wire, st, own, bytes,
                         dist::Tag{static_cast<std::uint32_t>(dist::TagKind::half_sum), layer, 0U}, [&] {
+                            if (m.shexp_tp) return;
                             if (deferred_shared) {
                                 enqueue_shared(*deferred_shared);
                                 deferred_shared = nullptr;
@@ -1944,8 +1953,12 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                             }
                         }, [&](const void* peer_view) {
                             const auto* peer = static_cast<const float*>(peer_view);
-                            ds41::enqueue_canonical_sum(m.shared.p, m.options.rank == 0U ? own : peer, m.options.rank == 0U ? peer : own,
-                                                        std::size_t{R} * H, m.y.p, st);
+                            const float* low = m.options.rank == 0U ? own : peer;
+                            const float* high = m.options.rank == 0U ? peer : own;
+                            if (m.shexp_tp)
+                                ds41::enqueue_add_f32(low, high, std::size_t{R} * H, m.y.p, st);
+                            else
+                                ds41::enqueue_canonical_sum(m.shared.p, low, high, std::size_t{R} * H, m.y.p, st);
                         });
                     break;
                 }
@@ -2311,6 +2324,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     }
                     if (used == first) continue;
                     const auto request = std::span(request_rows).subspan(first, used - first);
+                    m.patch_sample_rows(*samplers[g.slot], request);
                     if (device_token_sampling_enabled(samplers[g.slot]->policy())) {
                         device_next[groups] = first;
                         device_groups[groups++] = {samplers[g.slot], request};

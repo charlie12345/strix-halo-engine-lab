@@ -25,6 +25,7 @@
 #include "core/hc_core.hpp"
 #include "core/wmma_tiled.hpp"
 #include "core/hip_range_weight_loader.hpp"
+#include "core/hip_topk_candidates.hpp"
 #include "core/q8_0_transpose.hpp"
 #include "engram/hip/inject_kernel.hpp"
 #include "engram/hip/row_kernel.hpp"
@@ -56,13 +57,19 @@
 
 #include <cstdio>
 #include <fstream>
+#include "core/hip_pair_gather.hpp"
 #include "core/iu4_onfly.hpp"
 #include "core/iu4_rows_plan.hpp"
+#include "core/tp_join.hpp"
+#include "hy4/hy4_rot_lut.hpp"
+#include "moe_core/compact_route_plan.hpp"
 #include "strix/hip_embedding_launcher.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/core/hip_greedy_output.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
+#include "strix/hip_rot_lut275_launcher.hpp"
+#include "strix/hip_rot_lut325_launcher.hpp"
 #include "strix/hip_rot_lut_family.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include "xport/bf16_wire_hip.hpp"
@@ -163,7 +170,7 @@ struct Forward::Impl {
     // STRIX_HY4_VERIFY_WINDOW: Engram and indexer token keys of a verify window as one launch set per stage (rows bitwise ==
     // the per-row path, ROWS_BITWISE 15/15; R8 verify -1.6 ms on gfx1151); 0 = the per-row launches.
     bool verify_window = strix::envcfg::flag("STRIX_HY4_VERIFY_WINDOW", true);
-    bool verify_combine_fuse = strix::envcfg::flag("STRIX_HY4_VERIFY_COMBINE_FUSE", false);
+    bool verify_combine_fuse = strix::envcfg::flag("STRIX_HY4_VERIFY_COMBINE_FUSE", true);
     bool pf_trace = strix::envcfg::flag("STRIX_HY4_PF_TRACE", false);
 
     std::vector<DevMem> mem;  // every allocation (weights, caches, workspace)
@@ -282,6 +289,21 @@ struct Forward::Impl {
     std::uint8_t* greedy_partials = nullptr;  // shared device greedy (strix/hip_generation_output.hpp) scratch, one row
     std::uint64_t greedy_bytes = 0;
     strix::HipGreedyRowsReply* greedy_reply = nullptr;
+    strix::HipGreedyRowsReply* greedy_device_reply = nullptr;  // device pointer to greedy_reply (graph-capture safe)
+    struct VrowsGraphKey {
+        strix::exec::WidthGraphShape shape;
+        const float* input;
+        bool expert_union;
+        bool operator==(const VrowsGraphKey&) const = default;
+    };
+    using VrowsGraphs = strix::serve::ForwardGraphs<VrowsGraphKey, strix::exec::kWidthGraphCacheEntries>;
+    // One FFN stage per local layer and one output stage, shared across decode (C1) and verify/cohort passes.
+    std::optional<VrowsGraphs> vrows_graphs;
+    template <class Work>
+    void run_vrows_stage(VrowsGraphs::Programs* programs, std::size_t stage_index, Work&& work) {
+        if (!programs) work();
+        else vrows_graphs->run(programs, stage_index, s, work);
+    }
     std::uint32_t greedy_token = 0;
 
     // exact tensor parallelism (Forward::enable_tp; strix/hy4/tp_layout.hpp): world 1 = the one-node step, unchanged
@@ -289,6 +311,7 @@ struct Forward::Impl {
         std::uint32_t rank = 0, world = 1;
         Forward::TpGather gather;
         float* moe = nullptr;  // [2][slot] MoE gather buffer (tp::moe layout)
+        float* pick = nullptr;  // [2][2] 8 B per-rank split-argmax gather buffer ({best_val, best_idx})
         std::uint64_t calls = 0;
         // verify rows under TP (hy4_hip_rows.inc *_vrows_tp): two [2][rows_slot] swap buffers used alternately (a join's
         // slots are placed before the buffer is swapped again), this rank's routed slot ids of every row [verify_rows][top_k / 2]
@@ -315,13 +338,27 @@ struct Forward::Impl {
 
     // batched prompt (prompt_rows > 0): [rows][...] workspaces of one window; attn_k_b re-laid 256 wide per layer
     std::uint32_t rmax = 0;
-    // STRIX_ROT_LUT_PACK head stage (ForwardOptions::rot_lut; shared launcher strix/hip_rot_lut_family.hpp): the resident
-    // output.weight matrix, the view the head launches read and the A8 input pack scratch of up to rot_rows input rows.
+    std::uint64_t prompt_window_band = 0;  // 0 = unbounded; >0 = longest prompt admitted to prompt windows
+    // STRIX_ROT_LUT_PACK head, dense, and routed MoE stages (ForwardOptions::rot_lut; shared launchers
+    // strix/hip_rot_lut_family.hpp, strix/hip_rot_lut325_launcher.hpp, strix/hip_rot_lut275_launcher.hpp).
     std::shared_ptr<const strix::weight::rot_lut::family::Binding> rot_binding;
     strix::hip_rot_lut::family::DevicePack rot_pack;
     strix::hip_rot_lut::MatrixView rot_head{};
+    std::unordered_map<std::string, strix::hip_rot_lut::MatrixView> rot_dense;
     strix::hip_rot_lut::family::DecodeScratch rot_scratch{};
-    std::uint32_t rot_rows = 0;
+    std::uint32_t rot_rows = 0, rot_cols = 0;
+    struct RotMoeLayer {
+        unsigned bits = 0;  // 0: incumbent, 325: rot-lut325, 275: rot-lut275
+        std::uint8_t *gate = nullptr, *up = nullptr, *down = nullptr;
+    };
+    std::vector<RotMoeLayer> rot_moe_layers;
+    struct RotMoeWork {
+        std::uint32_t cap_rows = 0;
+        std::int8_t *x_codes = nullptr, *a_codes = nullptr;
+        float *x_steps = nullptr, *act = nullptr, *a_steps = nullptr, *pair_out = nullptr, *raw_tile = nullptr;
+        std::uint32_t *plan_count = nullptr, *plan_experts = nullptr, *plan_begins = nullptr;
+        std::uint32_t *plan_rows = nullptr, *plan_inverse = nullptr;
+    } rot_moe;
     bool head_q8_on = false;                // options.head_q8 (FAST row head_q8 of strix/profiles/hy4.hpp)
     const std::uint8_t* head_q8 = nullptr;  // Q8_0 copy shared by the output.weight projection sites
     // TURBO decode_iu4 (strix/profiles/hy4.hpp): calibrated IU4 g64 copies of the admitted Q8_0 projection classes, from the
@@ -375,6 +412,7 @@ struct Forward::Impl {
         float *g = nullptr, *up = nullptr, *act = nullptr, *rlog = nullptr, *rw = nullptr, *z = nullptr, *acc = nullptr, *routed = nullptr,
               *shared = nullptr;
         std::uint32_t *ids = nullptr, *status = nullptr;
+        std::uint64_t* layer_fault = nullptr;  // [layers] folded first non-zero status per MoE layer (avoids 41 syncs/window)
         std::int8_t *mcodes = nullptr, *dcodes = nullptr;
         float *mdeltas = nullptr, *ddeltas = nullptr, *hout = nullptr, *rawdots = nullptr;
         std::uint16_t* compact_dots = nullptr;
@@ -388,6 +426,10 @@ struct Forward::Impl {
         std::uint32_t* qtail = nullptr;  // q_image: [k] = row of query row k's rope tail in pr.qt read as rope-wide rows
         std::uint8_t *erows = nullptr, *gate_off = nullptr;
         float *e = nullptr, *kvout = nullptr;
+        // Shared temporary sliding-window ring sized for prompt windows (rmax = 4096 -> 8,192 rows = 9 MiB total),
+        // decoupling per-slot persistent SWA rings (1,024 rows = 33.75 MiB/slot) from prompt_rows (8x UMA savings).
+        std::uint16_t* swa_latent = nullptr;
+        std::uint32_t swa_ring = 0;
     } pr;
     // pf_a8_producer: A8 rows already stored for the FP32 rows [rows][width] at x (by the norm that wrote x, or by a pre-op
     // quantiser for rows never written as FP32). q8a8_rows takes a row range of a live slot instead of quantising; a slot is
@@ -411,6 +453,7 @@ struct Forward::Impl {
     std::map<std::uint32_t, EngramWindow> engram_windows;
     const bool engram_stagger = strix::envcfg::flag("STRIX_ENGRAM_STAGGER", false, strix::EnvFlagMatch::exact);
     std::vector<std::uint32_t> status_host;
+    std::vector<std::uint64_t> layer_fault_host;
 
     // next-token (MTP) block, block id c.layers (ForwardOptions::nextn): output rows, its workspace, the prompt sink
     struct Nextn {
@@ -448,6 +491,16 @@ struct Forward::Impl {
         mem.emplace_back(count * sizeof(T));
         return mem.back().as<T>();
     }
+    bool free_device(const void* p) {
+        if (!p) return false;
+        for (auto it = mem.begin(); it != mem.end(); ++it) {
+            if (it->p == p) {
+                mem.erase(it);
+                return true;
+            }
+        }
+        return false;
+    }
 
     const Tensor& t(const std::string& name) const {
         const auto it = w.find(name);
@@ -476,7 +529,7 @@ struct Forward::Impl {
         part_paths = parts;
         for (const auto l : c.engram_layers)
             if (l >= first && l < last) engram_w1[l] = alloc<float>(5U * std::size_t{c.hidden});
-        const bool compact_router = strix::envcfg::flag("STRIX_HY4_ROUTER_BF16", false, strix::EnvFlagMatch::exact);
+        const bool compact_router = !pf_router_wmma && strix::envcfg::flag("STRIX_HY4_ROUTER_BF16", true, strix::EnvFlagMatch::exact);
         std::size_t compacted = 0, declined = 0;
         std::uint64_t saved_bytes = 0;
         std::vector<std::unique_ptr<strix::core::HipRangeWeightLoader>> loaders;
@@ -488,7 +541,9 @@ struct Forward::Impl {
                 if (ti.name == "per_layer_token_embd.weight") {  // the Engram table stays in host pages: read by row
                     engram_reader = std::make_unique<strix::engram::RowReader>(
                         part, std::vector<strix::engram::Table>{{ti.absolute_offset, ti.dimensions.at(1)}},
-                        strix::engram::ReaderOptions{.row_bytes = static_cast<std::uint32_t>(ti.dimensions.at(0))});
+                        strix::engram::ReaderOptions{
+                            .row_bytes = static_cast<std::uint32_t>(ti.dimensions.at(0)),
+                            .payload_cache_bytes = strix::engram::default_payload_cache_budget()});
                     continue;
                 }
                 if (!wanted(ti.name)) continue;
@@ -581,7 +636,12 @@ struct Forward::Impl {
             void* reply = nullptr;  // host-mapped coherent: the reply is read after the stream drains, no copy
             check(hipHostMalloc(&reply, sizeof(strix::HipGreedyRowsReply), hipHostMallocMapped | hipHostMallocCoherent), "greedy reply");
             greedy_reply = static_cast<strix::HipGreedyRowsReply*>(reply);
+            void* mapped_reply = nullptr;
+            check(hipHostGetDevicePointer(&mapped_reply, greedy_reply, 0), "greedy reply mapping");
+            greedy_device_reply = static_cast<strix::HipGreedyRowsReply*>(mapped_reply);
         }
+        if (!vrows_graphs && strix::serve::resolve_forward_graph_opt_in("STRIX_HY4_WIDTH_GRAPHS"))
+            vrows_graphs.emplace(std::size_t{last - first} + 1U);
         if (c.layers > 64U) throw std::runtime_error("hy4 hip forward: more than 64 layers (decode staging)");
         void* st = nullptr;
         check(hipHostMalloc(&st, sizeof(Staging), hipHostMallocDefault), "decode staging");
@@ -592,21 +652,22 @@ struct Forward::Impl {
         engram_stage = static_cast<std::uint8_t*>(es);
         dstatus_all = alloc<std::uint32_t>(8U * c.layers);
         store_epilogue = strix::envcfg::flag("STRIX_HY4_Q8_STORE_EPILOGUE", true);
-        attn_group = strix::envcfg::flag("STRIX_HY4_Q8_ATTN_GROUP", false);
+        attn_group = strix::envcfg::flag("STRIX_HY4_Q8_ATTN_GROUP", true);
         pf_store_epilogue = strix::envcfg::flag("STRIX_HY4_PF_STORE_EPILOGUE", true);
         pf_mha = strix::envcfg::flag("STRIX_HY4_PF_MHA", false);
         pf_a8_producer = strix::envcfg::flag("STRIX_HY4_PF_A8_PRODUCER", true);
-        const std::uint32_t launch_rows = rows::cache_rows(rmax, vr.max);  // rows a launch / verify pass may write (ring sizes)
+        const std::uint32_t launch_rows = rows::cache_rows(rmax, vr.max);  // indexed token ring sized for prompt/verify
+        const std::uint32_t swa_rows = std::max<std::uint32_t>(1U, vr.max);  // persistent SWA ring decoupled from rmax (1024 rows)
         state_launch_rows = launch_rows;
         std::vector<std::uint32_t> seq(context + 1U);
         std::iota(seq.begin(), seq.end(), 0U);
         check(hipMemcpy(iota, seq.data(), seq.size() * 4U, hipMemcpyHostToDevice), "iota upload");
         check(hipMemset(flag, 0, 4), "flag clear");
-        // caches: the plan's layouts (sliding ring / indexed by position), one position per launch
+        // caches: the plan's layouts (compact sliding ring / indexed by position)
         latent.assign(c.layers, nullptr);
         latent_rows.assign(c.layers, {});
         for (std::uint32_t l = first; l < last; ++l) {
-            const auto k = layer_caches(c, l, context, launch_rows);
+            const auto k = layer_caches(c, l, context, c.indexed[l] == 0U ? swa_rows : launch_rows);
             latent_rows[l] = k.latent;
             latent[l] = alloc<std::uint16_t>(k.latent_rows * k.latent.width);
             state_regions.push_back({"latent." + std::to_string(l), latent[l], std::size_t{k.latent_rows} * k.latent.width * 2U});
@@ -690,7 +751,9 @@ struct Forward::Impl {
         pr.z = alloc<float>(R * L); pr.zb = alloc<std::uint16_t>(R * L);
         pr.mcodes = alloc<std::int8_t>(R * L); pr.mdeltas = alloc<float>(R * L / 32U); pr.msums = alloc<std::int32_t>(R * L / 32U);
         pr.status = alloc<std::uint32_t>(R);
+        pr.layer_fault = alloc<std::uint64_t>(c.layers);
         status_host.resize(R);
+        layer_fault_host.assign(c.layers, 0ULL);
         pr.hout = alloc<float>(R * K * 2U * I);
         pr.dcodes = alloc<std::int8_t>(R * K * I); pr.ddeltas = alloc<float>(R * K * I / 32U); pr.dsums = alloc<std::int32_t>(R * K * I / 32U);
         if (compact_dots) pr.compact_dots = alloc<std::uint16_t>(R * K * L);
@@ -712,6 +775,8 @@ struct Forward::Impl {
         pr.ilist = alloc<std::uint32_t>(R * kIndexListStride); pr.list_n = alloc<std::uint32_t>(R);
         pr.erows = alloc<std::uint8_t>(R * eh); pr.gate_off = alloc<std::uint8_t>(R);
         pr.e = alloc<float>(R * eh); pr.kvout = alloc<float>(R * 5U * h);
+        pr.swa_ring = strix::attn::cache_rows::window_ring(c.window, rmax);
+        pr.swa_latent = alloc<std::uint16_t>(std::size_t{pr.swa_ring} * row);
         std::vector<std::uint32_t> slot4(group_cap + 1U);
         for (std::size_t g4 = 0; g4 < slot4.size(); ++g4) slot4[g4] = static_cast<std::uint32_t>(g4 * kIdxRatio);
         pr.iota4 = alloc<std::uint32_t>(slot4.size());
@@ -788,42 +853,285 @@ struct Forward::Impl {
         if (round) glu::launch_epilogue<glu::Round::bf16>(y, bias, outputs, outputs, y, s);
         check(hipGetLastError(), "linear epilogue launch");
     }
-    // STRIX_ROT_LUT_PACK head stage: uploads the pack's output.weight matrix when the binding consumes the head class and
-    // this rank holds the head, and sizes the input pack scratch for the widest head pass (one step row, the verify
-    // rows). A pack that does not cover the head, or a stage without the head, leaves the incumbent head in place.
+    // STRIX_ROT_LUT_PACK head, dense, and routed MoE stages: uploads G32 (rot-lut4/6) head and dense matrices via
+    // shared DevicePack and assembles contiguous per-layer rot-lut325 / rot-lut275 expert banks for walk_a8, releasing
+    // replaced incumbent device tensors to avoid double residency.
     void build_rot_lut() {
         namespace fam = strix::weight::rot_lut::family;
-        if (!rot_binding || !rot_binding->consumes(fam::Stage::head) || last != c.layers || w.find("output.weight") == w.end())
-            return;
-        if (rot_binding->find("output.weight") == nullptr) return;
-        rot_pack = strix::hip_rot_lut::family::DevicePack::upload(*rot_binding);
-        rot_head = rot_pack.view("output.weight");
-        if (rot_head.rows != c.vocab || rot_head.columns != c.hidden || c.hidden % 256U != 0U)
-            throw std::runtime_error("hy4 hip forward: rot-lut head matrix is not [vocab][hidden] of this pack");
-        rot_rows = std::max<std::uint32_t>(1U, vr.max);
-        rot_scratch.codes = alloc<std::uint32_t>(strix::hip_rot_lut::a8_code_words(rot_rows, c.hidden));
-        rot_scratch.scales = alloc<float>(strix::hip_rot_lut::a8_scales(rot_rows, c.hidden));
-        report.queue_line += "decode head rot-lut identity=" + rot_pack.tag() + " rows=" + std::to_string(rot_head.rows) +
-                             " bits=" + std::to_string(rot_head.bits) + " device_GiB=" +
-                             std::to_string(static_cast<double>(rot_pack.device_bytes()) / 1073741824.0) + "\n";
+        if (!rot_binding || !rot_binding->enabled()) return;
+        const bool want_head = rot_binding->consumes(fam::Stage::head) && last == c.layers && w.find("output.weight") != w.end() &&
+                               rot_binding->find("output.weight") != nullptr;
+        const bool want_dense = rot_binding->consumes(fam::Stage::dense);
+        const bool want_moe = rot_binding->consumes(fam::Stage::moe);
+        if (!want_head && !want_dense && !want_moe) return;
+
+        if (want_head || want_dense) {
+            rot_pack = strix::hip_rot_lut::family::DevicePack::upload(*rot_binding);
+            std::uint32_t max_cols = 0U;
+            if (want_head) {
+                rot_head = rot_pack.view("output.weight");
+                if (rot_head.rows != c.vocab || rot_head.columns != c.hidden || c.hidden % 256U != 0U)
+                    throw std::runtime_error("hy4 hip forward: rot-lut head matrix is not [vocab][hidden] of this pack");
+                max_cols = std::max(max_cols, c.hidden);
+                if (!nx.on) {
+                    auto& ow = w.at("output.weight");
+                    free_device(ow.p);
+                    ow.p = nullptr;
+                }
+            }
+            if (want_dense) {
+                for (const auto& entry : rot_pack.entries()) {
+                    if (entry.stage != fam::Stage::dense) continue;
+                    const auto it = w.find(entry.tensor);
+                    if (it == w.end()) continue;  // another rank's layer in pipeline split
+                    const auto view = entry.matrix.view();
+                    if (view.rows == 0U || view.columns == 0U || view.columns % 256U != 0U)
+                        throw std::runtime_error("hy4 hip forward: rot-lut dense matrix " + entry.tensor + " width not multiple of 256");
+                    if (it->second.dims.size() != 2U || it->second.dims[0] != view.columns || it->second.dims[1] != view.rows)
+                        throw std::runtime_error("hy4 hip forward: rot-lut dense matrix " + entry.tensor + " shape mismatch");
+                    rot_dense.emplace(entry.tensor, view);
+                    max_cols = std::max(max_cols, view.columns);
+                }
+            }
+            if (max_cols != 0U) {
+                rot_cols = max_cols;
+                rot_rows = std::min<std::uint32_t>(std::max<std::uint32_t>(1U, std::max(vr.max, rmax)),
+                                                   strix::hip_rot_lut::kMaxRowsInteger);
+                rot_scratch.codes = alloc<std::uint32_t>(strix::hip_rot_lut::a8_code_words(rot_rows, rot_cols));
+                rot_scratch.scales = alloc<float>(strix::hip_rot_lut::a8_scales(rot_rows, rot_cols));
+            }
+            if (rot_head.rows != 0U) {
+                report.queue_line += "decode head rot-lut identity=" + rot_pack.tag() + " rows=" + std::to_string(rot_head.rows) +
+                                     " bits=" + std::to_string(rot_head.bits) + " device_GiB=" +
+                                     std::to_string(static_cast<double>(rot_pack.device_bytes()) / 1073741824.0) + "\n";
+            }
+            if (!rot_dense.empty()) {
+                report.queue_line += "dense rot-lut identity=" + rot_pack.tag() + " matrices=" + std::to_string(rot_dense.size()) + "\n";
+            }
+        }
+
+        if (want_moe && c.experts <= 512U && c.latent % 64U == 0U && c.expert_ff % 64U == 0U) {
+            const std::size_t per_layer = std::size_t{c.experts} * 3U;
+            std::vector<std::vector<const fam::BoundMatrix*>> found(c.layers);
+            std::vector<std::size_t> count(c.layers, 0U);
+            std::vector<unsigned> layer_bits(c.layers, 0U);
+            std::vector<bool> bad(c.layers, false);
+            for (const auto& m : rot_binding->matrices) {
+                if (m.stage != fam::Stage::moe || !m.is_pair()) continue;
+                const auto parsed = strix::hy4::parse_hy4_routed_entry(m.tensor_name());
+                if (!parsed || parsed->layer >= c.layers || parsed->layer < first || parsed->layer >= last) continue;
+                if (dense_of(parsed->layer) || parsed->expert >= c.experts) {
+                    bad[parsed->layer] = true;
+                    continue;
+                }
+                const bool wide = parsed->matrix != 2U;
+                const std::uint32_t want_r = wide ? c.expert_ff : c.latent;
+                const std::uint32_t want_c = wide ? c.latent : c.expert_ff;
+                const bool shape_ok = m.bits == strix::weight::rot_lut::kPairBits
+                    ? (m.tiles325.shape.rows == want_r && m.tiles325.shape.columns == want_c)
+                    : (m.tiles275.shape.rows == want_r && m.tiles275.shape.columns == want_c);
+                if (!shape_ok || (layer_bits[parsed->layer] != 0U && layer_bits[parsed->layer] != m.bits)) {
+                    bad[parsed->layer] = true;
+                    continue;
+                }
+                if (found[parsed->layer].empty()) found[parsed->layer].assign(per_layer, nullptr);
+                auto& slot = found[parsed->layer][std::size_t{parsed->expert} * 3U + parsed->matrix];
+                if (slot == nullptr) ++count[parsed->layer];
+                slot = &m;
+                layer_bits[parsed->layer] = m.bits;
+            }
+            rot_moe_layers.resize(c.layers);
+            std::uint32_t replaced_layers = 0U;
+            std::uint64_t bank_total_bytes = 0U;
+            for (std::uint32_t l = first; l < last; ++l) {
+                if (bad[l] || count[l] != per_layer || layer_bits[l] == 0U) continue;
+                const unsigned bits = layer_bits[l];
+                const auto upload_bank = [&](unsigned matrix_kind) -> std::uint8_t* {
+                    const bool wide = matrix_kind != 2U;
+                    const std::uint32_t rows = wide ? c.expert_ff : c.latent;
+                    const std::uint32_t cols = wide ? c.latent : c.expert_ff;
+                    std::size_t total = 0U;
+                    std::vector<std::uint8_t> host;
+                    if (bits == strix::weight::rot_lut::kPairBits) {
+                        const strix::core::rot_lut325::Shape bank{rows, cols, c.experts};
+                        total = static_cast<std::size_t>(bank.bytes());
+                        host.resize(total);
+                        const std::size_t per_expert = static_cast<std::size_t>(strix::core::rot_lut325::Shape{rows, cols, 1U}.bytes());
+                        for (std::uint32_t exp_idx = 0U; exp_idx < c.experts; ++exp_idx) {
+                            const auto* entry = found[l][std::size_t{exp_idx} * 3U + matrix_kind];
+                            std::copy(entry->tiles325.tiles.begin(), entry->tiles325.tiles.end(),
+                                      host.begin() + static_cast<std::ptrdiff_t>(std::size_t{exp_idx} * per_expert));
+                        }
+                    } else {
+                        const strix::core::rot_lut275::Shape bank{rows, cols, c.experts};
+                        total = static_cast<std::size_t>(bank.bytes());
+                        host.resize(total);
+                        const std::size_t per_expert = static_cast<std::size_t>(strix::core::rot_lut275::Shape{rows, cols, 1U}.bytes());
+                        for (std::uint32_t exp_idx = 0U; exp_idx < c.experts; ++exp_idx) {
+                            const auto* entry = found[l][std::size_t{exp_idx} * 3U + matrix_kind];
+                            std::copy(entry->tiles275.tiles.begin(), entry->tiles275.tiles.end(),
+                                      host.begin() + static_cast<std::ptrdiff_t>(std::size_t{exp_idx} * per_expert));
+                        }
+                    }
+                    auto* dev_ptr = alloc<std::uint8_t>(total);
+                    check(hipMemcpy(dev_ptr, host.data(), total, hipMemcpyHostToDevice), "rot-lut moe bank upload");
+                    bank_total_bytes += total;
+                    return dev_ptr;
+                };
+                rot_moe_layers[l].bits = bits;
+                rot_moe_layers[l].gate = upload_bank(0U);
+                rot_moe_layers[l].up = upload_bank(1U);
+                rot_moe_layers[l].down = upload_bank(2U);
+                for (const char* suffix : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+                    const auto it = w.find(blk(l, suffix));
+                    if (it != w.end() && it->second.p != nullptr) {
+                        free_device(it->second.p);
+                        it->second.p = nullptr;
+                    }
+                }
+                ++replaced_layers;
+            }
+            if (replaced_layers != 0U) {
+                const std::uint32_t tile_cap = std::max<std::uint32_t>(
+                    std::max<std::uint32_t>(1U, vr.max), rmax ? std::min<std::uint32_t>(rmax, 256U) : 1U);
+                const std::size_t pairs = std::size_t{tile_cap} * c.top_k;
+                const std::size_t groups_cap = std::min(pairs, std::size_t{c.experts} + pairs / strix::core::rot_lut325::kWmmaChunk) + 1U;
+                rot_moe.cap_rows = tile_cap;
+                rot_moe.x_codes = alloc<std::int8_t>(std::size_t{tile_cap} * c.latent);
+                rot_moe.x_steps = alloc<float>(std::size_t{tile_cap} * c.latent / strix::core::rot_lut325::kGroup);
+                rot_moe.act = alloc<float>(pairs * c.expert_ff);
+                rot_moe.a_codes = alloc<std::int8_t>(pairs * c.expert_ff);
+                rot_moe.a_steps = alloc<float>(pairs * c.expert_ff / strix::core::rot_lut325::kGroup);
+                rot_moe.pair_out = alloc<float>(pairs * c.latent);
+                if (rmax != 0U) rot_moe.raw_tile = alloc<float>(pairs * c.latent);
+                rot_moe.plan_count = alloc<std::uint32_t>(1U);
+                rot_moe.plan_experts = alloc<std::uint32_t>(groups_cap);
+                rot_moe.plan_begins = alloc<std::uint32_t>(groups_cap + 1U);
+                rot_moe.plan_rows = alloc<std::uint32_t>(pairs);
+                rot_moe.plan_inverse = alloc<std::uint32_t>(pairs);
+                report.queue_line += "moe rot-lut identity=" + rot_binding->summary.tag +
+                                     " layers=" + std::to_string(replaced_layers) + " device_GiB=" +
+                                     std::to_string(static_cast<double>(bank_total_bytes) / 1073741824.0) + "\n";
+            }
+        }
     }
-    // The head of R input rows from the rot-lut matrix: y[R][vocab] (tight rows). False when `name` is not the bound
-    // head. The integer evaluation is one identity for every row count, so a verify row carries the step's bits.
-    bool rot_head_rows(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, std::uint32_t R,
-                       float* y, bool round, const float* bias) {
-        if (rot_head.rows == 0U || name != "output.weight") return false;
-        if (width != rot_head.columns || outputs != rot_head.rows || R == 0U || R > rot_rows || round || bias != nullptr)
-            throw std::runtime_error("hy4 hip forward: rot-lut head outside its contract");
-        check(strix::hip_rot_lut::family::project_rows(rot_head, x, R, rot_scratch, y, s), "rot-lut head");
+    [[nodiscard]] bool rot_moe_active(std::uint32_t l) const noexcept {
+        return l < rot_moe_layers.size() && rot_moe_layers[l].bits != 0U;
+    }
+    // Evaluate R rows of routed experts for layer l via shared walk_a8 (rot-lut325 or rot-lut275, occ=16, 0 B scratch).
+    // Writes slot-ordered raw expert outputs into raw_out [R][top_k][latent].
+    void experts_rot_lut(std::uint32_t l, std::uint32_t R, const float* z_in, const std::uint32_t* ids_in, float* raw_out) {
+        namespace pair325 = strix::core::rot_lut325;
+        namespace pair275 = strix::core::rot_lut275;
+        namespace gpu325 = strix::hip_rot_lut325;
+        namespace gpu275 = strix::hip_rot_lut275;
+        namespace compact = strix::moe_core::expert_batch_decode;
+        const auto& layer = rot_moe_layers[l];
+        const std::uint32_t K = c.top_k, I = c.expert_ff, L = c.latent, E = c.experts;
+        const bool clamped = std::isfinite(c.swiglu_limit);
+        for (std::uint32_t row0 = 0U; row0 < R; row0 += rot_moe.cap_rows) {
+            const std::uint32_t tile_r = std::min(rot_moe.cap_rows, R - row0);
+            const std::uint32_t P = tile_r * K;
+            const std::size_t x_codes = std::size_t{tile_r} * L;
+            const std::size_t a_codes = std::size_t{P} * I;
+            const std::size_t out_floats = std::size_t{P} * L;
+            const float* const z_tile = z_in + std::size_t{row0} * L;
+            const std::uint32_t* const ids_tile = ids_in + std::size_t{row0} * K;
+            float* const raw_tile = raw_out + std::size_t{row0} * K * L;
+            check(gpu325::stage_a8({tile_r, L, {z_tile, x_codes}, {rot_moe.x_codes, x_codes},
+                                    {rot_moe.x_steps, x_codes / pair325::kGroup}}, s),
+                  "rot-lut moe input stage");
+            const bool use_wmma = tile_r >= 16U;
+            const std::uint32_t chunk = tile_r == 1U ? 1U : (use_wmma ? pair325::kWmmaChunk : 4U);
+            const std::uint32_t max_groups =
+                tile_r == 1U ? P : (use_wmma ? std::min(P, E + P / pair325::kWmmaChunk) : std::min(P, E));
+            if (tile_r > 1U) {
+                const compact::CompactRoutes routes{ids_tile, nullptr, P, K, 0U, E};
+                const compact::CompactOutput plan{rot_moe.plan_count, rot_moe.plan_experts, rot_moe.plan_begins,
+                                                  rot_moe.plan_rows, nullptr, rot_moe.plan_inverse, nullptr, nullptr,
+                                                  0U, use_wmma ? pair325::kWmmaChunk : 0U, false};
+                check(compact::enqueue_compact<512U, 512U>(routes, plan, s), "rot-lut moe compact plan");
+            }
+            const pair325::PairList wide_pairs = tile_r == 1U
+                ? pair325::PairList{nullptr, ids_tile, nullptr, nullptr, P, P, false}
+                : pair325::PairList{rot_moe.plan_count, rot_moe.plan_experts, rot_moe.plan_begins, rot_moe.plan_rows, max_groups, P, false};
+            const pair325::PairList down_pairs = tile_r == 1U
+                ? pair325::PairList{nullptr, ids_tile, nullptr, nullptr, P, P, true}
+                : pair325::PairList{rot_moe.plan_count, rot_moe.plan_experts, rot_moe.plan_begins, nullptr, max_groups, P, true};
+            float* const down_dst = tile_r == 1U ? raw_tile : rot_moe.pair_out;
+            if (layer.bits == strix::weight::rot_lut::kPairBits) {
+                const pair325::Shape wide{I, L, E}, down{L, I, E};
+                const pair325::WalkA8Launch gate_up{wide, {{layer.gate, wide.bytes()}, {layer.up, wide.bytes()}}, tile_r,
+                                                    {rot_moe.x_codes, x_codes}, {rot_moe.x_steps, x_codes / pair325::kGroup},
+                                                    {rot_moe.act, a_codes}, wide_pairs, chunk};
+                check(clamped ? gpu325::swiglu_clamped_a8(gate_up, c.swiglu_limit, s) : gpu325::swiglu_a8(gate_up, s),
+                      "rot-lut325 moe gate/up walk");
+                check(gpu325::stage_a8({P, I, {rot_moe.act, a_codes}, {rot_moe.a_codes, a_codes},
+                                        {rot_moe.a_steps, a_codes / pair325::kGroup}}, s),
+                      "rot-lut325 moe act stage");
+                check(gpu325::project_a8({down, {{layer.down, down.bytes()}, {}}, P,
+                                          {rot_moe.a_codes, a_codes}, {rot_moe.a_steps, a_codes / pair325::kGroup},
+                                          {down_dst, out_floats}, down_pairs, chunk}, s),
+                      "rot-lut325 moe down walk");
+            } else {
+                const pair275::Shape wide{I, L, E}, down{L, I, E};
+                const pair275::WalkA8Launch gate_up{wide, {{layer.gate, wide.bytes()}, {layer.up, wide.bytes()}}, tile_r,
+                                                    {rot_moe.x_codes, x_codes}, {rot_moe.x_steps, x_codes / pair275::kGroup},
+                                                    {rot_moe.act, a_codes}, wide_pairs, chunk};
+                check(clamped ? gpu275::swiglu_clamped_a8(gate_up, c.swiglu_limit, s) : gpu275::swiglu_a8(gate_up, s),
+                      "rot-lut275 moe gate/up walk");
+                check(gpu325::stage_a8({P, I, {rot_moe.act, a_codes}, {rot_moe.a_codes, a_codes},
+                                        {rot_moe.a_steps, a_codes / pair275::kGroup}}, s),
+                      "rot-lut275 moe act stage");
+                check(gpu275::project_a8({down, {{layer.down, down.bytes()}, {}}, P,
+                                          {rot_moe.a_codes, a_codes}, {rot_moe.a_steps, a_codes / pair275::kGroup},
+                                          {down_dst, out_floats}, down_pairs, chunk}, s),
+                      "rot-lut275 moe down walk");
+            }
+            if (tile_r > 1U) {
+                strix::core::enqueue_gather_rows_by_inverse_f32(rot_moe.pair_out, rot_moe.plan_inverse, P, L, raw_tile, s);
+                check(hipGetLastError(), "rot-lut moe pair gather");
+            }
+        }
+    }
+    // Evaluate R input rows of a bound rot-lut head or dense projection: y[R][outputs] (tight rows).
+    // Returns false when `name` is not bound in rot_head / rot_dense.
+    bool rot_linear_rows(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, std::uint32_t R,
+                         float* y, bool round, const float* bias) {
+        strix::hip_rot_lut::MatrixView view{};
+        if (rot_head.rows != 0U && name == "output.weight") {
+            view = rot_head;
+        } else if (!rot_dense.empty()) {
+            const auto it = rot_dense.find(name);
+            if (it != rot_dense.end()) view = it->second;
+        }
+        if (view.rows == 0U) return false;
+        if (width != view.columns || outputs != view.rows || R == 0U || rot_rows == 0U || width > rot_cols)
+            throw std::runtime_error("hy4 hip forward: rot-lut matrix " + name + " outside its contract");
+        for (std::uint32_t first_row = 0U; first_row < R;) {
+            const std::uint32_t take = std::min(R - first_row, rot_rows);
+            check(strix::hip_rot_lut::family::project_rows(
+                      view, x + std::size_t{first_row} * width, take, rot_scratch,
+                      y + std::size_t{first_row} * outputs, s),
+                  "rot-lut linear");
+            first_row += take;
+        }
+        if (round || bias != nullptr) {
+            glu::launch_epilogue<glu::Round::bf16>(y, bias, outputs, std::size_t{R} * outputs, y, s);
+            check(hipGetLastError(), "rot-lut linear epilogue");
+        }
         return true;
     }
-    // FAST weights.head.q8_0@1: the BF16 output head gets a Q8_0 copy at load (shared transcode core::convert_bf16_q8_0,
-    // ggml quantize_row_q8_0_ref rule, host reference core/iu4_onfly.hpp). The last prompt row, step, verify rows
-    // and drafter calls through linear("output.weight") or its row forms use this same copy with FP32 inputs.
+    // FAST weights.head.q8_0@1: transcode BF16 output.weight to Q8_0 once at load and immediately free the 742 MB BF16
+    // source so no duplicate output.weight buffer remains resident in UMA.
     void build_head_q8() {
         if (rot_head.rows != 0U) return;  // the rot-lut head replaces the decode head: no Q8_0 copy is made
         if (!head_q8_on || w.find("output.weight") == w.end()) return;
-        const auto& tw = t("output.weight");
+        const auto tw = t("output.weight");
+        if (tw.type == 8U) {
+            head_q8 = tw.p;
+            return;
+        }
         if (tw.type != 30U || tw.dims.size() != 2U || tw.dims[0] % 32U) throw std::runtime_error("hy4 head q8: BF16 [K % 32] head");
         const auto K = static_cast<std::uint32_t>(tw.dims[0]), N = static_cast<std::uint32_t>(tw.dims[1]);
         const std::size_t bytes = row_bytes(8U, K) * N;
@@ -832,9 +1140,59 @@ struct Forward::Impl {
               "head q8 convert");
         check(hipStreamSynchronize(s), "head q8 convert sync");
         head_q8 = d;
+        w["output.weight"] = Tensor{d, 8U, tw.dims, bytes};
+        const bool freed = free_device(tw.p);
         report.queue_line += "decode head weights.head.q8_0@1 source_GiB=" + std::to_string(static_cast<double>(tw.bytes) / 1073741824.0) +
                              " copy_GiB=" + std::to_string(static_cast<double>(bytes) / 1073741824.0) +
+                             " freed_source=" + (freed ? "1" : "0") +
                              " input=f32 sites=prompt_last,step,verify,shared_draft_head\n";
+    }
+    // Drafter-only compaction of blk.<layers> (blk.42) MTP routed experts: existing Q4_K_M packs ship blk.42 experts
+    // unquantized in BF16 (6.97 GiB). Transcode BF16 -> Q4_0 (~1.97 GiB, -5.00 GiB UMA) or Q8_0 (~3.71 GiB) at load
+    // and free the BF16 source immediately. Pre-quantized checkpoints (Q4_K/Q6_K/Q8_0/Q4_0) are left untouched.
+    // Target tokens are unaffected (MTP is strictly a drafter verified by the target). Governed switch: STRIX_HY4_MTP_COMPACT.
+    void compact_nextn_experts() {
+        if (!nx.on) return;
+        const char* raw = strix::envcfg::text("STRIX_HY4_MTP_COMPACT");
+        const std::string_view mode = (raw != nullptr && *raw != '\0') ? std::string_view(raw) : std::string_view("q4_0");
+        if (mode == "off" || mode == "0" || mode == "bf16") return;
+        const std::uint32_t dst_type = (mode == "q8_0" || mode == "q8") ? 8U
+                                     : (mode == "q4_0" || mode == "q4" || mode == "1") ? 2U : 0U;
+        if (dst_type == 0U)
+            throw std::invalid_argument("STRIX_HY4_MTP_COMPACT expects q4_0, q8_0 or off, got: " + std::string(mode));
+        const std::uint32_t L = c.layers;
+        std::uint64_t src_bytes = 0, dst_bytes = 0;
+        std::size_t converted = 0;
+        for (const char* suffix : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+            const std::string name = blk(L, suffix);
+            const auto it = w.find(name);
+            if (it == w.end() || it->second.type != kTypeBf16 || it->second.dims.size() != 3U) continue;
+            const auto tw = it->second;
+            const auto K = static_cast<std::uint32_t>(tw.dims[0]);
+            const auto rows_total = static_cast<std::uint64_t>(tw.dims[1]) * tw.dims[2];
+            if (K % 32U != 0U || rows_total > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) continue;
+            const std::size_t out_bytes = row_bytes(dst_type, K) * rows_total;
+            auto* d = alloc<std::uint8_t>(out_bytes);
+            if (dst_type == 2U)
+                check(strix::core::convert_bf16_q4_0(reinterpret_cast<const std::uint16_t*>(tw.p),
+                                                     static_cast<int>(K), static_cast<int>(rows_total), d, s),
+                      "mtp compact q4_0 convert");
+            else
+                check(strix::core::convert_bf16_q8_0(reinterpret_cast<const std::uint16_t*>(tw.p),
+                                                     static_cast<int>(K), static_cast<int>(rows_total), d, s),
+                      "mtp compact q8_0 convert");
+            check(hipStreamSynchronize(s), "mtp compact sync");
+            it->second = Tensor{d, dst_type, tw.dims, out_bytes};
+            (void)free_device(tw.p);
+            src_bytes += tw.bytes;
+            dst_bytes += out_bytes;
+            ++converted;
+        }
+        if (converted != 0U) {
+            report.queue_line += "mtp blk." + std::to_string(L) + " compact=" + std::string(mode) +
+                                 " tensors=" + std::to_string(converted) +
+                                 " saved_GiB=" + std::to_string(static_cast<double>(src_bytes - dst_bytes) / 1073741824.0) + "\n";
+        }
     }
     // pf_router_wmma: one FP16 image per FP32 router of this rank (shared moe_core::router_f16_wmma::convert_weights, RNE).
     // A router that is not FP32 [hidden][experts] (STRIX_HY4_ROUTER_BF16 compacts it) keeps the exact rows path, by name.
@@ -1221,7 +1579,7 @@ struct Forward::Impl {
     }
     void linear(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, float* y, bool round = true,
                 const float* bias = nullptr) {
-        if (rot_head_rows(name, x, width, outputs, 1U, y, round, bias)) return;
+        if (rot_linear_rows(name, x, width, outputs, 1U, y, round, bias)) return;
         const auto& tw = t(name);
         if (head_q8 != nullptr && name == "output.weight") {
             if (tw.dims.at(0) != width) throw std::runtime_error("hy4 hip forward: shape of " + name);
@@ -1265,11 +1623,10 @@ struct Forward::Impl {
         const auto& tw = t(name);
         if (tw.dims.at(0) != width || tw.bytes != row_bytes(tw.type, width) * outputs || r.first + r.count > outputs)
             throw std::runtime_error("hy4 hip forward: shape of " + name);
-        if (rot_head.rows != 0U && name == "output.weight") {  // one node: the whole range (enable_tp refuses the pack)
-            if (r.first != 0U || r.count != outputs) throw std::logic_error("hy4 hip forward: rot-lut head under a row share");
-            static_cast<void>(rot_head_rows(name, x, width, outputs, 1U, y, round, nullptr));
+        if (r.first == 0U && r.count == outputs && rot_linear_rows(name, x, width, outputs, 1U, y, round, nullptr))
             return;
-        }
+        if (rot_head.rows != 0U && name == "output.weight")
+            throw std::logic_error("hy4 hip forward: rot-lut head under a row share");
         // The step() decode head reads its vocabulary rows here (whole range on one node, a half under TP): the FAST head copy
         // applies to it exactly as to linear("output.weight").
         const bool q8_head = head_q8 != nullptr && name == "output.weight";
@@ -1332,6 +1689,7 @@ struct Forward::Impl {
     void allocate_tp() {
         const std::size_t m = htp::moe(0U, c.top_k, c.latent, c.shared_ff).slot;
         if (tp.moe == nullptr) tp.moe = alloc<float>(2U * m);
+        if (tp.pick == nullptr) tp.pick = alloc<float>(4U);
         if (vr.max != 0U && tp.rows == nullptr) {  // the largest join of a verify pass, per rank: o, f, dense act, MoE slot
             tp.rows_slot = std::size_t{vr.max} * std::max({std::size_t{32U} * c.v_head, std::size_t{c.hidden} / 2U,
                                                              std::size_t{c.dense_ff} / 2U, m});
@@ -1599,6 +1957,7 @@ struct Forward::Impl {
         const std::uint32_t h = c.hidden;
         const std::string pn = plain ? blk(l, plain) : std::string(), gn = blk(l, gate_name), un = blk(l, up_name);
         const auto plain_ok = [&](const std::string& name, std::uint32_t outputs) {
+            if (rot_dense.count(name) != 0U) return false;
             const auto& tw = t(name);
             if (tw.dims.at(0) != h || tw.bytes != row_bytes(tw.type, h) * outputs) throw std::runtime_error("hy4 hip forward: shape of " + name);
             return tw.type == 8U && strix::decode::original_q8_only(q6.sources, iu4.sources, {tw.p});
@@ -1656,7 +2015,9 @@ struct Forward::Impl {
             float* const raw = par ? tp.moe + m.raw_mine : rawdots;
             const std::uint32_t* const sid = ids + m.slot_first;
             const std::uint64_t K = m.slots, L = c.latent;
-            if (wg.type == kTypeBf16) {  // the next-token block: BF16 slices by the shared dense rows (the A8 form has no BF16)
+            if (!par && rot_moe_active(l)) {
+                experts_rot_lut(l, 1U, z, sid, raw);
+            } else if (wg.type == kTypeBf16 || wg.type == 8U || wg.type == 2U) {  // next-token block (BF16 or compact Q8_0/Q4_0)
                 experts_dense(wg, wu, wd, z, sid, raw, static_cast<std::uint32_t>(K));  // a TP rank: its 8 slots into its tp::moe slot
             } else {
                 const std::uint64_t I = c.expert_ff;
@@ -1712,9 +2073,9 @@ struct Forward::Impl {
         check(hipGetLastError(), "ffn launch");
     }
 
-    // one hyper-connection site: mixes, collapse, norm -> xn; then the sublayer; then expand (x0 <- expand)
+    // one hyper-connection site without the host-side buffer swap (graph-capture safe: caller swaps x0/x1 outside).
     template <class Sub>
-    void site(std::uint32_t l, const char* prefix, const char* norm_name, Sub&& sub) {
+    void enqueue_site(std::uint32_t l, const char* prefix, const char* norm_name, Sub&& sub) {
         const std::string p(prefix);
         check(hcc::enqueue_mixes<kSub>(x0, t(blk(l, (p + "_fn.weight").c_str())).f(), t(blk(l, (p + "_base.weight").c_str())).f(),
                                        t(blk(l, (p + "_scale.weight").c_str())).f(), 1U, c.hidden, 1U, c.hc_eps, c.rms_eps, mix, partial, s),
@@ -1723,6 +2084,11 @@ struct Forward::Impl {
         norm(u, t(blk(l, norm_name)).f(), c.hidden, c.rms_eps, xn);
         sub();
         check(hcc::enqueue_expand<kSub>(hcc::SubSum{f, nullptr, nullptr}, x0, mix, 1U, c.hidden, x1, s), "hc expand");
+    }
+    // one hyper-connection site: mixes, collapse, norm -> xn; then the sublayer; then expand (x0 <- expand)
+    template <class Sub>
+    void site(std::uint32_t l, const char* prefix, const char* norm_name, Sub&& sub) {
+        enqueue_site(l, prefix, norm_name, std::forward<Sub>(sub));
         std::swap(x0, x1);
     }
 
@@ -1817,10 +2183,11 @@ struct Forward::Impl {
     // y[r] = W x[r] (+ bias): Q8_0 on the A8 rows GEMM, other types on the dense rows launcher; BF16 output when round.
     void linear_rows(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, std::uint32_t R, float* y,
                      bool round = true, const float* bias = nullptr) {
+        a8_drop(y);
+        if (rot_linear_rows(name, x, width, outputs, R, y, round, bias)) return;
         const auto& tw = t(name);
         if (tw.dims.at(0) != width || tw.bytes != row_bytes(tw.type, width) * outputs)
             throw std::runtime_error("hy4 hip forward: shape of " + name);
-        a8_drop(y);
         if (tw.type == 8U) {
             if (window_q8_f16 && round && strix::core::prompt_projection::try_q8_f16(
                     {tw.p, x, y, width, outputs, R, width, outputs, bias, true}, s))
@@ -1854,6 +2221,11 @@ struct Forward::Impl {
     void linear_rows_pre(const std::string& name, const Pre& op, Separate&& separate, float* x, std::uint32_t width, std::uint32_t outputs,
                          std::uint32_t R, float* y) {
         const std::uint32_t pitch = strix::a8_row_pitch(width);
+        if (rot_dense.count(name) != 0U) {
+            separate();
+            linear_rows(name, x, width, outputs, R, y);
+            return;
+        }
         const auto& weight = t(name);
         if (window_q8_f16 && weight.type == 8U && strix::core::prompt_projection::supports_q8_f16(
                 {weight.p, x, y, width, outputs, R, width, outputs})) {
@@ -2023,10 +2395,11 @@ struct Forward::Impl {
     // Expanded MHA (FAST). The norm already rounded each latent to BF16. Widening the committed
     // ring restores its FP32 bits even after an owner change, prefix restore or scalar lead.
     // The current rows' store and both consumers of this one A8 pack share the same stream.
-    void attention_mha_rows(std::uint32_t l, std::uint32_t p0, std::uint32_t R) {
+    void attention_mha_rows(std::uint32_t l, std::uint32_t p0, std::uint32_t R, std::uint16_t* lat_buf,
+                            strix::attn::cache_rows::Rows lat_spec) {
         using MP = SwaMhaPolicy;
         const auto keys = cr::aligned_window<kMhaKeyTile>(strix::attn_core::mask::window_lo(p0, c.window), p0 + R);
-        const cr::WindowPrefix<MP::kLat> input{latent[l], latent_rows[l], keys};
+        const cr::WindowPrefix<MP::kLat> input{lat_buf, lat_spec, keys};
         if (!input.valid()) throw std::logic_error("hy4 hip forward: expanded keys exceed the retained latent ring");
         const std::uint32_t kl = MP::kLat, H = MP::kHeads;
         const strix::ops::a8::Rows packed{pr.codes, pr.deltas, pr.sums, strix::a8_row_pitch(kl)};
@@ -2037,8 +2410,8 @@ struct Forward::Impl {
         };
         expand(kb_t[l], H * MP::kNope, mha_k);
         expand(t(blk(l, "attn_v_b.weight")).p, H * MP::kDim, mha_v);
-        const MP::Args a{pr.qv, mha_k, mha_v, latent[l], t(blk(l, "attn_sinks.weight")).f(), pr.o, flag, R, p0,
-                         c.window, latent_rows[l].ring - 1U, keys};
+        const MP::Args a{pr.qv, mha_k, mha_v, lat_buf, t(blk(l, "attn_sinks.weight")).f(), pr.o, flag, R, p0,
+                         c.window, lat_spec.ring - 1U, keys};
         strix::attn_core::dense::launch<MP>(a, H, s);
         check(hipGetLastError(), "mha flash rows launch");
     }
@@ -2067,11 +2440,37 @@ struct Forward::Impl {
             check(hipMemcpy2DAsync(pr.ckv, row * 4U, pr.ckn, kl * 4U, kl * 4U, R, hipMemcpyDeviceToDevice, s), "latent scatter");
         }
         rp::launch<rp::Round::bf16>({pr.ckv, R, 1U, row, row, kl, rope / 2U, cs, sn, pp, false}, s);
-        check(dcr::store_rows({pr.ckv, row, pp, 0U, R, latent_rows[l], latent[l], flag}, s), "latent rows store");
+        // Compact persistent SWA ring (1,024 rows) + shared temporary prompt ring (8,192 rows):
+        // stage halo [halo_lo, p0) + R new rows into pr.swa_latent, attend, and persist trailing rows into latent[l].
+        std::uint16_t* active_lat = latent[l];
+        cr::Rows active_spec = latent_rows[l];
+        if (!idx && pr.swa_latent != nullptr && latent_rows[l].ring < pr.swa_ring) {
+            active_lat = pr.swa_latent;
+            active_spec = {row, pr.swa_ring};
+            const std::uint32_t win_lo = strix::attn_core::mask::window_lo(p0, c.window);
+            const std::uint32_t halo_lo = pf_mha ? (win_lo & ~(kMhaKeyTile - 1U)) : win_lo;
+            const std::uint32_t src_ring = latent_rows[l].ring;
+            for (std::uint32_t q = halo_lo; q < p0;) {
+                const std::uint32_t s_off = q & (src_ring - 1U);
+                const std::uint32_t d_off = q & (pr.swa_ring - 1U);
+                const std::uint32_t chunk = std::min({p0 - q, src_ring - s_off, pr.swa_ring - d_off});
+                check(hipMemcpyAsync(pr.swa_latent + std::size_t{d_off} * row, latent[l] + std::size_t{s_off} * row,
+                                     std::size_t{chunk} * row * sizeof(std::uint16_t), hipMemcpyDeviceToDevice, s),
+                      "swa halo stage");
+                q += chunk;
+            }
+            check(dcr::store_rows({pr.ckv, row, pp, 0U, R, active_spec, active_lat, flag}, s), "latent prompt ring store");
+            const std::uint32_t tail = std::min(R, src_ring);
+            const std::uint32_t tail_off = R - tail;
+            check(dcr::store_rows({pr.ckv + std::size_t{tail_off} * row, row, pp + tail_off, 0U, tail, latent_rows[l], latent[l], flag}, s),
+                  "latent compact ring commit");
+        } else {
+            check(dcr::store_rows({pr.ckv, row, pp, 0U, R, latent_rows[l], latent[l], flag}, s), "latent rows store");
+        }
         if (idx) index_keys_rows(l, p0, R);
         const std::size_t n = std::size_t{R} * H * vd;
         if (pf_mha && !idx) {  // expanded-MHA form (FAST lever): pr.qv + the latent rows -> pr.o FP32
-            attention_mha_rows(l, p0, R);
+            attention_mha_rows(l, p0, R, active_lat, active_spec);
         } else {
             // absorbed query per head: K_b image (256 wide; the rope tail meets zero weights) x the q head row, batched over heads
             if (q_image) {
@@ -2101,7 +2500,7 @@ struct Forward::Impl {
                     strix::attn_core::sparse::launch_flash_rows<DsaPolicy, 32U>(a, (R - nd) * DsaSpec::kGroups, s, kIndexListStride);
                 }
             } else {
-                SwaPolicy::Args a{latent[l], nullptr, nullptr, 0U, p0, c.window, latent_rows[l].ring - 1U, pr.qt, sinks, pr.olat};
+                SwaPolicy::Args a{active_lat, nullptr, nullptr, 0U, p0, c.window, active_spec.ring - 1U, pr.qt, sinks, pr.olat};
                 strix::attn_core::sparse::launch_flash_rows<SwaPolicy, 32U>(a, R * SwaSpec::kGroups, s, std::min(p0 + R, c.window));
             }
             check(hipGetLastError(), "flash rows launch");
@@ -2175,12 +2574,10 @@ struct Forward::Impl {
         const auto clear = a8::raw_slot_clear_words(c.latent, wg.type, wu.type, wd.type, form, w4a4 != nullptr);
         kr::enqueue_prefill(rq, v, R, clear, wg.p, wu.p, wd.type, wd.p, s, form, {}, w4a4);
         check(hipGetLastError(), "grouped expert prefill launch");
-        const std::span status{status_host.data(), R};
-        check(hipMemcpyAsync(status.data(), pr.status, status.size_bytes(), hipMemcpyDeviceToHost, s), "expert rows status read");
-        check(hipStreamSynchronize(s), "expert rows status sync");
-        if (const auto fault = a8::first_prefill_fault(status); fault.mask)
-            throw std::runtime_error("hy4 hip forward: layer " + std::to_string(l) + " expert prefill status " +
-                                     std::to_string(fault.mask) + " at window row " + std::to_string(fault.row));
+        // Fold per-row expert status on device into pr.layer_fault[l]; checked once at the end of prefill_window
+        // instead of stalling the GPU with 41 hipStreamSynchronize calls per window.
+        strix::core::enqueue_first_nonzero_u32(pr.status, R, pr.layer_fault + l, s);
+        check(hipGetLastError(), "expert rows status fold launch");
     }
 
     void ffn_rows(std::uint32_t l, std::uint32_t R) {  // pr.xn -> pr.f
@@ -2200,15 +2597,25 @@ struct Forward::Impl {
             strix::moe_core::enqueue_route_wave<preset::route, glu::DeclaredExp>(pr.rlog, t(blk(l, "exp_probs_b.bias")).f(), pr.ids, pr.rw, R, s);
             strix::moe_core::route_tap(l, R, c.top_k, c.experts, pr.ids, pr.rw, s);
             linear_rows(blk(l, "ffn_routed_down.weight"), pr.xn, h, c.latent, R, pr.z);
-            check(dcr::store_rows({pr.z, L, nullptr, 0U, R, {c.latent, 0U}, pr.zb, flag}, s), "expert input rows (bf16)");
-            experts_rows(l, R);
-            if (pr.compact_dots) {
-                strix::moe_core::enqueue_combine_compact_bf16(pr.rw, pr.compact_dots, pr.acc, R, c.top_k, c.latent, s);
+            if (rot_moe_active(l)) {
+                for (std::uint32_t row0 = 0U; row0 < R; row0 += rot_moe.cap_rows) {
+                    const std::uint32_t tile_r = std::min(rot_moe.cap_rows, R - row0);
+                    float* const tile_raw = rot_moe.raw_tile != nullptr ? rot_moe.raw_tile : pr.rawdots;
+                    experts_rot_lut(l, tile_r, pr.z + std::size_t{row0} * L, pr.ids + std::size_t{row0} * K, tile_raw);
+                    strix::moe_core::enqueue_combine_rounded_eo<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
+                        pr.rw + std::size_t{row0} * K, tile_raw, nullptr, pr.acc + std::size_t{row0} * L, tile_r, s);
+                }
             } else {
-                if (!pf_store_epilogue)
-                    glu::launch_epilogue<glu::Round::bf16>(pr.rawdots, nullptr, L, R * K * L, pr.rawdots, s);
-                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
-                    pr.rw, pr.rawdots, nullptr, pr.acc, R, s);
+                check(dcr::store_rows({pr.z, L, nullptr, 0U, R, {c.latent, 0U}, pr.zb, flag}, s), "expert input rows (bf16)");
+                experts_rows(l, R);
+                if (pr.compact_dots) {
+                    strix::moe_core::enqueue_combine_compact_bf16(pr.rw, pr.compact_dots, pr.acc, R, c.top_k, c.latent, s);
+                } else {
+                    if (!pf_store_epilogue)
+                        glu::launch_epilogue<glu::Round::bf16>(pr.rawdots, nullptr, L, R * K * L, pr.rawdots, s);
+                    strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
+                        pr.rw, pr.rawdots, nullptr, pr.acc, R, s);
+                }
             }
             linear_rows(blk(l, "ffn_routed_up.weight"), pr.acc, c.latent, h, R, pr.routed);
             linear_rows(blk(l, "ffn_gate_shexp.weight"), pr.xn, h, c.shared_ff, R, pr.g);
@@ -2261,6 +2668,7 @@ struct Forward::Impl {
         const auto window = engram_windows.find(p0);
         if (prefetch_next && window == engram_windows.end()) prefetch_next();
         auto mark = std::chrono::steady_clock::now();
+        check(hipMemsetAsync(pr.layer_fault, 0, std::size_t{c.layers} * sizeof(std::uint64_t), s), "expert layer fault clear");
         const std::size_t n = 4U * std::size_t{c.hidden};
         if (first == 0U) {
             const auto& te = t("token_embd.weight");
@@ -2304,8 +2712,18 @@ struct Forward::Impl {
             check(hipMemcpyAsync(logits.data(), logits_d, logits.size() * 4U, hipMemcpyDeviceToHost, s), "logits read");
         }
         check(hipMemcpyAsync(&bad, flag, 4, hipMemcpyDeviceToHost, s), "flag read");
+        check(hipMemcpyAsync(layer_fault_host.data(), pr.layer_fault, std::size_t{c.layers} * sizeof(std::uint64_t),
+                             hipMemcpyDeviceToHost, s), "expert layer fault read");
         check(hipStreamSynchronize(s), "window sync");
         sync_time(times.head, mark);
+        for (std::uint32_t l = first; l < last; ++l) {
+            if (layer_fault_host[l] != 0ULL) {
+                const auto mask = static_cast<std::uint32_t>(layer_fault_host[l] & 0xffffffffULL);
+                const auto row = static_cast<std::uint32_t>(layer_fault_host[l] >> 32U);
+                throw std::runtime_error("hy4 hip forward: layer " + std::to_string(l) + " expert prefill status " +
+                                         std::to_string(mask) + " at window row " + std::to_string(row));
+            }
+        }
         if (bad) throw std::runtime_error("hy4 hip forward: non-finite value in a cache / operand row (prompt window)");
     }
 
@@ -2464,6 +2882,11 @@ struct Forward::Impl {
             check(hipMemcpyAsync(x0, state.data(), n * 4U, hipMemcpyHostToDevice, s), "state upload");
         }
         sync_time(times.embed, mark);
+        VrowsGraphs::Programs* programs = nullptr;
+        if (vrows_graphs && tp.world == 1U && !timing && !strix::moe_core::route_tap_active()) {
+            using strix::exec::WidthGraphKind;
+            programs = vrows_graphs->programs({{WidthGraphKind::decode, 1U, greedy ? 1U : 2U}, x0, false});
+        }
         for (std::uint32_t l = first; l < last; ++l) {
             const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), l);
             if (found != c.engram_layers.end()) {
@@ -2472,25 +2895,45 @@ struct Forward::Impl {
             }
             site(l, "hc_attn", "attn_norm.weight", [&] { attention(l); });
             sync_time(times.attention, mark);
-            site(l, "hc_ffn", "ffn_norm.weight", [&] { ffn(l); });
+            run_vrows_stage(programs, l - first, [&] {
+                enqueue_site(l, "hc_ffn", "ffn_norm.weight", [&] { ffn(l); });
+            });
+            std::swap(x0, x1);
             sync_time(times.ffn, mark);
         }
         ++pos;
         std::uint32_t bad = 0;
         if (last == c.layers) {
-            check(hcc::enqueue_mixes<kHead>(x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(), 1U,
-                                            c.hidden, 1U, c.hc_eps, c.rms_eps, mixh, partial, s),
-                  "head mixes");
-            check(hcc::enqueue_collapse<kHead>(x0, mixh, 1U, c.hidden, u, s), "head collapse");
-            norm(u, t("output_norm.weight").f(), c.hidden, c.rms_eps, xn);
-            const auto vocab_rows = share(c.vocab);  // enable_tp: this rank's vocabulary rows, then the logits joined
-            linear_rows("output.weight", xn, c.hidden, c.vocab, vocab_rows, logits_d, false);
-            if (tp.world == 2U) tp_gather(logits_d, vocab_rows.count * 4U);
-            if (greedy) {  // the shared device greedy row: first max, lowest token on ties (no logits copy)
-                const strix::ExecutionBufferAddress lg{{}, reinterpret_cast<std::uintptr_t>(logits_d), std::uint64_t{c.vocab} * 4U, 0U};
-                const strix::ExecutionBufferAddress pa{{}, reinterpret_cast<std::uintptr_t>(greedy_partials), greedy_bytes, 0U};
-                strix::enqueue_hip_greedy_rows(std::span<const strix::ExecutionBufferAddress>(&lg, 1U), c.vocab, pa, greedy_reply, s);
-            } else {
+            const auto run_head = [&] {
+                check(hcc::enqueue_mixes<kHead>(x0, t("output_hc_fn.weight").f(), t("output_hc_base.weight").f(), t("output_hc_scale.weight").f(), 1U,
+                                                c.hidden, 1U, c.hc_eps, c.rms_eps, mixh, partial, s),
+                      "head mixes");
+                check(hcc::enqueue_collapse<kHead>(x0, mixh, 1U, c.hidden, u, s), "head collapse");
+                norm(u, t("output_norm.weight").f(), c.hidden, c.rms_eps, xn);
+                const auto vocab_rows = share(c.vocab);  // enable_tp: this rank's vocabulary rows, then the logits joined
+                linear_rows("output.weight", xn, c.hidden, c.vocab, vocab_rows, logits_d, false);
+                if (tp.world == 2U && greedy) {
+                    // Exact 8 B split argmax across TP2 ranks (241.7 KB -> 8 B wire): bitwise identical to full gather +
+                    // enqueue_hip_greedy_rows_device (lowest token on ties, NaN/Inf detection via status).
+                    hipLaunchKernelGGL(strix::core::tp_join::tp_pick_finite_kernel, dim3(1U), dim3(1024U), 0U, s,
+                                       logits_d + vocab_rows.first, static_cast<unsigned>(vocab_rows.count),
+                                       static_cast<int>(vocab_rows.first), tp.pick + 2U * tp.rank);
+                    check(hipGetLastError(), "tp split argmax pick");
+                    tp_gather(tp.pick, 2U * sizeof(float));
+                    hipLaunchKernelGGL(strix::core::tp_join::tp_pick_join_finite_kernel, dim3(1U), dim3(32U), 0U, s,
+                                       tp.pick, 2U, &greedy_device_reply->token, &greedy_device_reply->status);
+                    check(hipGetLastError(), "tp split argmax join");
+                } else {
+                    if (tp.world == 2U) tp_gather(logits_d, vocab_rows.count * 4U);
+                    if (greedy) {  // the shared device greedy row: first max, lowest token on ties (no logits copy)
+                        const strix::ExecutionBufferAddress lg{{}, reinterpret_cast<std::uintptr_t>(logits_d), std::uint64_t{c.vocab} * 4U, 0U};
+                        const strix::ExecutionBufferAddress pa{{}, reinterpret_cast<std::uintptr_t>(greedy_partials), greedy_bytes, 0U};
+                        strix::enqueue_hip_greedy_rows_device(std::span<const strix::ExecutionBufferAddress>(&lg, 1U), c.vocab, pa, greedy_device_reply, s);
+                    }
+                }
+            };
+            run_vrows_stage(programs, last - first, run_head);
+            if (!greedy) {
                 check(hipMemcpyAsync(logits.data(), logits_d, logits.size() * 4U, hipMemcpyDeviceToHost, s), "logits read");
             }
         } else {
@@ -2842,22 +3285,26 @@ struct Forward::Impl {
         return nx.logits;
     }
 
-    // The shared MTP draft head over a Q8_0 (Q4_0) copy of every output.weight row (BF16 source), built at first use.
+    // The shared MTP draft head over output.weight (reusing Q8_0 head_q8 directly with 0 extra bytes when q8 is selected,
+    // or building compact Q4_0 directly from Q8_0/BF16 without requiring a duplicate BF16 output.weight).
     strix::HipMtpDraftHead& draft_head() {
         auto& slot = nx.head == NextnHead::q4 ? nx.q4 : nx.q8;
         if (!slot) {
             const auto& head = t("output.weight");
-            if (head.type != kTypeBf16 || head.dims.size() != 2U || head.dims[0] != c.hidden || head.dims[1] != c.vocab)
-                throw std::runtime_error("hy4 hip forward: the q8 / q4 draft head gathers a BF16 output.weight [vocab][hidden]");
+            const bool is_q8 = head.type == 8U;
+            if ((!is_q8 && head.type != kTypeBf16) || head.dims.size() != 2U || head.dims[0] != c.hidden || head.dims[1] != c.vocab)
+                throw std::runtime_error("hy4 hip forward: the q8 / q4 draft head needs BF16 or Q8_0 output.weight [vocab][hidden]");
             strix::HipMtpDraftHeadConfig cfg;
             cfg.hidden_size = c.hidden;
             cfg.vocab_size = c.vocab;
             cfg.max_depth = nx.round_feed ? std::min(vr.max, Forward::kMtpPassRows) : 1U;
-            cfg.full = false;
-            cfg.source = strix::HipMtpDraftHeadSource::bf16;
+            cfg.source = is_q8 ? strix::HipMtpDraftHeadSource::q8_0 : strix::HipMtpDraftHeadSource::bf16;
             cfg.q4 = nx.head == NextnHead::q4;
-            cfg.base_tokens.resize(c.vocab);
-            for (std::uint32_t i = 0; i < c.vocab; ++i) cfg.base_tokens[i] = i;  // every row: ids identity
+            cfg.full = is_q8 && !cfg.q4;  // reuse resident Q8_0 head directly (0 extra bytes)
+            if (!cfg.full) {
+                cfg.base_tokens.resize(c.vocab);
+                for (std::uint32_t i = 0; i < c.vocab; ++i) cfg.base_tokens[i] = i;  // every row: ids identity
+            }
             slot = std::make_unique<strix::HipMtpDraftHead>(head.p, std::move(cfg), static_cast<void*>(s));
         }
         return *slot;
@@ -3116,6 +3563,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->last = o.last == 0U ? impl_->c.layers : o.last;
     impl_->context = o.context;
     impl_->rmax = o.prompt_rows;
+    impl_->prompt_window_band = o.prompt_window_band;
     if (impl_->first >= impl_->last || impl_->last > impl_->c.layers || o.context == 0U)
         throw std::invalid_argument("hy4 hip forward: layer range / context");
     if (o.prompt_rows != 0U && !prompt_window_ok(o.prompt_rows))
@@ -3138,6 +3586,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
         throw std::invalid_argument("hy4 hip forward: the next-token block needs a whole-model rank of a pack that carries it");
     check(hipStreamCreateWithFlags(&impl_->s, hipStreamNonBlocking), "stream");
     impl_->load(o.parts);
+    impl_->compact_nextn_experts();
     impl_->allocate();
     impl_->build_rot_lut();
     impl_->build_head_q8();

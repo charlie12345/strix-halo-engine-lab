@@ -148,6 +148,20 @@ inline std::vector<double> cone_moments(const std::vector<double>& own, std::uin
     return calib::shrink_cone_moments(own, own_rows, pooled, columns, tau, damp, target);
 }
 
+// The same shrinkage with an explicit Kish effective sample size `effective_rows` = (sum g^2)^2 / (sum g^4).
+inline std::vector<double> cone_moments_effective(const std::vector<double>& own, double effective_rows,
+                                                  const std::vector<double>& pooled, std::size_t columns, double tau, double damp,
+                                                  calib::ConeTarget target = calib::ConeTarget::pooled) {
+    return calib::shrink_cone_moments_effective(own, effective_rows, pooled, columns, tau, damp, target);
+}
+
+// The same shrinkage directly from packed float32 lower-triangle moments (MomentLayout::packed_lower) with Kish n_eff.
+inline std::vector<double> cone_moments_packed(std::span<const float> own_packed, double effective_rows,
+                                               std::span<const float> pooled_packed, std::size_t columns, double tau, double damp,
+                                               calib::ConeTarget target = calib::ConeTarget::pooled) {
+    return calib::shrink_cone_moments_packed(own_packed, effective_rows, pooled_packed, columns, tau, damp, target);
+}
+
 // w: rows x columns in the source basis; rotated in place. factor: null for the plain squared error, or make_factor of
 // the input's moments (its damping is the factor's own; recipe.damp is not read). Throws on a shape the format does not
 // admit and on non-finite weights.
@@ -285,6 +299,30 @@ struct PairFormat275 {
     }
     static void unpack(std::span<const std::uint8_t> payload, std::span<float> out) { core::rot_lut275::View::open(payload).unpack(out); }
 };
+struct PairFormat225 {
+    using Shape = core::rot_lut225::Shape;
+    using Group = core::rot_lut225::Group;
+    static constexpr unsigned kBits = kPair225Bits, kPairCodes = core::rot_lut225::kPairCodes;
+    static constexpr double kSeedRms = core::rot_lut225::PairCodebook::kSeedRms;
+    static constexpr cuda_pack::PairDeviceFormat kDevice = cuda_pack::PairDeviceFormat::rot_lut225;
+    static constexpr std::string_view kName = "rot-lut225";
+    static constexpr int level_x(unsigned code) { return core::rot_lut225::level_x(code); }
+    static constexpr int level_y(unsigned code) { return core::rot_lut225::level_y(code); }
+    static Group quantize_rotated(std::span<const float, core::rot_lut_pair::kGroup> x) { return core::rot_lut225::quantize_rotated(x); }
+    static Group encode(const core::rot_lut_pair::Pairs& pairs) { return core::rot_lut225::encode(pairs); }
+    static core::rot_lut_pair::Pairs decode(const Group& group) { return core::rot_lut225::decode(group); }
+    static std::vector<std::uint8_t> image(Shape shape, std::span<const Group> groups) {
+        const auto tiles = core::rot_lut225::pack_groups(shape, groups);
+        const auto bytes = core::rot_lut225::bytes(tiles);
+        return {bytes.begin(), bytes.end()};
+    }
+    static std::vector<std::uint8_t> plain(Shape shape, std::span<const float> w) {
+        const auto tiles = core::rot_lut225::pack(shape, w);
+        const auto bytes = core::rot_lut225::bytes(tiles);
+        return {bytes.begin(), bytes.end()};
+    }
+    static void unpack(std::span<const std::uint8_t> payload, std::span<float> out) { core::rot_lut225::View::open(payload).unpack(out); }
+};
 
 // The CodedMatrix of a finished pair image of w (the format's pack bytes from any coder, e.g. the optional CUDA / HIP
 // coders of strix/weight/rot_lut_pack_cuda.hpp, rot_lut_pack_hip.hpp). relative_weight_error is measured on the
@@ -330,7 +368,8 @@ inline CodedMatrix pair_coded_matrix_of_result(unsigned bits, std::span<const fl
                                                device_pack::PairCoderResult&& coded) {
     if (coded.has_error_sums)
         return pair_coded_matrix_of_sums(bits, rows, columns, std::move(coded.payload), coded.weight_error, coded.weight_energy);
-    return bits == kPair275Bits ? pair_coded_matrix_of<PairFormat275>(w, rows, columns, std::move(coded.payload))
+    return bits == kPair225Bits ? pair_coded_matrix_of<PairFormat225>(w, rows, columns, std::move(coded.payload))
+         : bits == kPair275Bits ? pair_coded_matrix_of<PairFormat275>(w, rows, columns, std::move(coded.payload))
                                 : pair_coded_matrix_of<PairFormat325>(w, rows, columns, std::move(coded.payload));
 }
 

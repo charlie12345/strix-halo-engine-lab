@@ -44,6 +44,7 @@ struct ForwardOptions {
     std::uint32_t first = 0, last = 0;         // trunk layers of this rank; last 0 = depth
     std::uint32_t context = 4096;              // positions this forward may hold
     std::uint32_t prompt_rows = 0;             // batched prompt window (rows per launch, multiple of 8, >= 16); 0 = none
+    std::uint64_t prompt_window_band = 0;      // max prompt length admitted to prompt_rows windows (0 = unbounded)
     bool prefill_expert_a8 = false;           // Explicit FAST/TURBO routed gate/up on the shared IU8 tile
     bool prefill_moe_w4a4 = false;            // FAST/TURBO + STRIX_MOE_EXPERT_GEMM=w4a4: routed prefill experts on the shared integer W4A4 rot body (streamed image)
     bool prompt_q8_f16 = false;              // Explicit FAST/TURBO Q8_0 projections with FP16 operands
@@ -298,7 +299,7 @@ public:
         std::uint32_t* top_out = nullptr;
     };
     static constexpr std::uint32_t kMtpPassRows = 16U;  // shared compact draft head result slots
-    static constexpr std::uint32_t kMtpRoundFeed = 32U * 8U;
+    static constexpr std::uint32_t kMtpRoundFeed = 64U * 8U;
     [[nodiscard]] bool supports_mtp_round() const;
     void mtp_slot_rows(std::span<const MtpSlotRow> rows, bool post);
     std::uint32_t* mtp_round_feed();

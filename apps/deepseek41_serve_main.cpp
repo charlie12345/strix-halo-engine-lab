@@ -20,7 +20,7 @@
 //       [--pool-positions N] (a shared KV pool of N positions over all slots: a request holds prompt + max_tokens of it)
 //       [--engram-direct] [--http-bind 127.0.0.1] [--http-port 0] [--http-api-key-file F] [--http-max-queue 64]
 //       [--http-max-connections 64] [--http-responses on|off] [--http-capabilities on|off]
-//       [--http-stream-receipts on|off] [--http-sse-keepalive 10] [--model-id deepseek-v4.1-flash] [--default-max-tokens 1024]
+//       [--http-stream-receipts on|off] [--http-sse-keepalive 10] [--model-id deepseek-v4.1-flash] [--default-max-tokens 16384]
 //       [--default-thinking off|on] (chat mode of requests that set neither enable_thinking nor thinking.type)
 //       [--http-sampling reject|greedy] (a route that only decodes greedy, the staged tail: a request with
 //        temperature > 0 answers 400 (reject, default) or runs greedy and says so in its strix block (greedy))
@@ -176,6 +176,8 @@
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/deepseek_chat.hpp"
+#include "strix/serve/model_sampling.hpp"
+#include "strix/model_data/deepseek_v4_1_flash_1214.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #include "deepseek41/serve/ds41_cohort.hpp"
@@ -232,6 +234,8 @@ using strix::deepseek41::BatchSequence;
 namespace serve = strix::serve;
 using Clock = std::chrono::steady_clock;
 
+namespace sampling_defaults = strix::model_data::deepseek_v4_1_flash_1214::sampling;
+
 struct Args : strix::deepseek41::ServeCachePolicy {
     strix::TokenSamplerOptions sampler_options{};
     std::string model, transport = "usb4auto", manifest, http_bind = "127.0.0.1", api_key_file, model_id = "deepseek-v4.1-flash";
@@ -243,9 +247,9 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     std::uint32_t rank = 0, layers = 40, context = 4096, slots = 4, prompt_rows = 8, http_port = 0, max_queue = 64, max_connections = 64;
     std::uint32_t pool = 0;  // BatchForwardOptions::pool_positions (0: every slot owns `context` positions)
     bool pool_explicit = false;
-    std::uint32_t default_max_tokens = 1024;
+    std::uint32_t default_max_tokens = sampling_defaults::default_max_tokens;
     bool http_responses = true, http_capabilities = true, http_stream_receipts = true;  // ApiConfig defaults (on)
-    bool default_thinking = false;  // --default-thinking: chat mode unless the request enables thinking
+    bool default_thinking = sampling_defaults::default_thinking;
     bool http_sampling_greedy = false;  // --http-sampling greedy: a greedy-only route downgrades temperature > 0 instead of 400
     double http_sse_progress_interval = 1.0;
     double http_sse_keepalive = 10.0;                                                    // seconds, 0: off
@@ -557,7 +561,7 @@ std::string hybrid_request_identity() {
     }
     return "|hybrid " + content + " roles " + hy::roles_text(request.roles) +
            (request.wide == hy::WideRoute::f16 ? " wide f16" : "") +
-           ((request.routed || request.routed275) ? " routed " + std::string(hy::routed_word(request)) : std::string{});
+           (request.routed_any() ? " routed " + std::string(hy::routed_word(request)) : std::string{});
 }
 
 // Use the same namespace in the pair hello, execution identity and both persistent tiers.
@@ -783,6 +787,7 @@ strix::deepseek41::PrefillOptions slot_prefill_options(const Args& a, BatchForwa
     }();
     strix::deepseek41::PrefillOptions o;
     o.promotion = promotion;
+    o.first_layer = !a.hetero_listen.empty() ? a.hetero_cut : 0U;
     o.layers = a.layers;
     o.max_positions = a.context;
     o.max_rows = std::min(a.prefill_rows, a.context);
@@ -996,6 +1001,9 @@ public:
     // The device prefill's route for a whole prompt of this length (0 = the default, length-independent route).
     [[nodiscard]] std::uint8_t prompt_route(std::span<const std::uint32_t> prompt) const noexcept {
         return prefill_->prompt_route(prompt.size());
+    }
+    [[nodiscard]] strix::deepseek41::DevicePrefill::PrefixRoute prefix_route(std::span<const std::uint32_t> prompt) const {
+        return prefill_->prefix_route(static_cast<std::uint32_t>(prompt.size()));
     }
     void set_moe_chunk_rows(std::uint32_t r) noexcept { moe_chunk_rows_ = r; }
     [[nodiscard]] std::uint64_t weight_bytes() const noexcept { return prefill_->weight_bytes(); }  // loaded (owned) by the prefill
@@ -2603,7 +2611,19 @@ void configure_pair_http(serve::ApiConfig& config, const Args& a, std::uint32_t 
         " experts" + (a.tp ? " + TP attention" : "") + "), " + std::to_string(a.slots) + " slots" +
         (a.cohort() ? ", shared multi-request decoder" : "") +
         (engine_samples ? ", greedy or seeded sampling" : ", greedy, exact per request");
-    config.stop_tokens = {eos};
+    const auto& profile = strix::deepseek41::pair_defaults::profile_resolution();
+    if (engine_samples && (profile.profile == strix::profile::Name::fast || profile.is_turbo())) {
+        serve::apply_model_sampling_defaults(config, sampling_defaults::temperature,
+                                             sampling_defaults::top_p, sampling_defaults::min_p);
+        config.infer_filter_temperature = true;
+        const char* baseline = strix::envcfg::text("STRIX_DS41_BASELINE");
+        config.thinking_loop_guard = !baseline || !*baseline || baseline[0] == '0';
+    }
+    config.stop_tokens.clear();
+    for (const auto stop : sampling_defaults::stop_tokens)
+        config.stop_tokens.push_back(static_cast<std::uint32_t>(stop));
+    if (std::find(config.stop_tokens.begin(), config.stop_tokens.end(), eos) == config.stop_tokens.end())
+        config.stop_tokens.push_back(eos);
     config.chat_renderer = [](const serve::ChatTemplateInput& in) { return serve::render_deepseek_v41_chat(in); };
     config.output_parser = [](const std::string& t, bool thinking, const serve::Json& tools) { return serve::parse_deepseek_v41_output(t, thinking, tools); };
     config.tool_call_marker = serve::deepseek_v41_tool_marker;
@@ -4656,7 +4676,8 @@ struct CohortEngineOps {
     CohortEngineOps(BatchForward& forward, SlotPrefill& prefill, Watchdog& watchdog, const Args& a,
                     CohortDspark* local_drafter, std::uint32_t rank_id, std::uint32_t ranks)
         : fwd(forward), device(prefill), dog(watchdog), context(a.context),
-          room(forward, a.pool, pool_rule(a.context)), pool_bytes(a.pool ? forward.pool_bytes() : 0U), hist(a.slots), d1_prefix(a.slots),
+          room(forward, a.pool, pool_rule(a.context)), pool_bytes(a.pool ? forward.pool_bytes() : 0U), hist(a.slots),
+          d1_prefix(a.slots), d1_nonreusable(a.slots),
           logits(forward, forward.model().config.vocab_size, a.slots), sample_batch(forward, logits, rank_id == 0U),
           drafter(local_drafter), rank(rank_id), draft_ranks(ranks) {
         step_rows.reserve(fwd.row_limit());
@@ -4676,7 +4697,8 @@ struct CohortEngineOps {
     const std::uint64_t pool_bytes;
     std::atomic<std::uint64_t> pool_free_bytes{0};
     std::vector<std::vector<std::uint32_t>> hist;  // the ids each slot's state holds, positions [0, position)
-    std::vector<bool> d1_prefix;  // only the paired ordinary D1 route may re-enter D1 on a continuation
+    std::vector<bool> d1_prefix;       // only the paired ordinary D1 route may re-enter D1 on a continuation
+    std::vector<bool> d1_nonreusable;  // bounded replay / W4A4: slot state cannot be published to the prefix cache
     std::vector<BatchRow> step_rows;
     StepProfile profile{};  // the native route's per-row-count step profile (printed at stop)
     // time between consecutive steps: busy gaps split into DSpark drafting, prompt prefill and the host residual (the
@@ -4781,6 +4803,7 @@ struct CohortEngineOps {
         refresh_pool();
         hist.at(slot).clear();
         d1_prefix.at(slot) = false;
+        d1_nonreusable.at(slot) = false;
         if (active.size() <= slot) active.resize(static_cast<std::size_t>(slot) + 1U, false);
         if (!active[slot]) active[slot] = true, ++active_n;
     }
@@ -4789,6 +4812,7 @@ struct CohortEngineOps {
         refresh_pool();
         hist.at(slot).clear();
         d1_prefix.at(slot) = false;
+        d1_nonreusable.at(slot) = false;
         if (slot < active.size() && active[slot]) {
             active[slot] = false;
             if (--active_n == 0U) gaps.mark_idle();
@@ -4852,6 +4876,7 @@ struct CohortEngineOps {
                                         &logits.prompt());
             h = prompt;
             d1_prefix.at(slot) = out.reusable_d1;
+            d1_nonreusable.at(slot) = out.d1 && !out.reusable_d1;
             seed(slot, out.seed);
             dog.progress();
             return out.next_token;
@@ -4877,6 +4902,7 @@ struct CohortEngineOps {
             const auto rest = tokens.subspan(used);
             const auto out = device.continue_slot(slot, h, rest, logits.prompt(), d1_prefix.at(slot));
             d1_prefix.at(slot) = out.reusable_d1;
+            d1_nonreusable.at(slot) = out.d1 && !out.reusable_d1;
             if (!out.route.empty())
                 std::fprintf(stderr, "cohort prefill slot %u: resume %u, route %s\n", slot, out.resume, out.route.c_str());
             next = out.next_token;
@@ -4909,6 +4935,7 @@ struct CohortEngineOps {
         task.reset();
         hist.at(slot) = task_prompt;
         d1_prefix.at(slot) = out.reusable_d1;
+        d1_nonreusable.at(slot) = out.d1 && !out.reusable_d1;
         seed(slot, out.seed);
         dog.progress();
         next = out.next_token;
@@ -4924,6 +4951,7 @@ struct CohortEngineOps {
         bool d1;
     };
     strix::session::RankState capture(std::uint32_t slot) {
+        if (d1_nonreusable.at(slot)) return {};  // P1-7: never publish bounded-replay / W4A4 slot states
         auto st = fwd.export_state(slot);
         st.tokens = hist.at(slot);
         const std::uint64_t bytes = st.bytes() + st.tokens.size() * 4U;
@@ -4936,6 +4964,7 @@ struct CohortEngineOps {
         fwd.import_state(slot, st);
         hist.at(slot) = st.tokens;
         d1_prefix.at(slot) = saved.d1;
+        d1_nonreusable.at(slot) = false;
         return true;
     }
 };
@@ -5063,17 +5092,19 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     serve::GenerationQueue queue(a.max_queue);
     serve::CohortSessionHooks hooks;
     if (replica.handoff) pair.bind_handoff(hooks, queue);
-    // Batch slot exports do not carry the full-prompt pin or the actual
-    // D1/replay cut. Decline both lookup and capture, including burst sharing,
-    // before scheduling a request that could produce either form.
-    const auto band = strix::deepseek41::pair_defaults::whole_prompt_band(strix::deepseek41::pair_defaults::profile_resolution());
+    // P1-7: CohortEngineOps::Checkpoint carries the reusable-D1 bit and hooks.retention.identity hashes
+    // the resolved profile (EXACT/FAST/TURBO are already isolated). Do not disable Prefix Cache for
+    // prompts >= 4096 under FAST/TURBO; only decline when decoder replay is forced or the prefill route
+    // declares itself fresh_only (e.g. W4A4). Bounded-replay outputs are guarded at capture() time.
     const auto* replay = strix::envcfg::text("STRIX_DS41_DECODER_REPLAY");
     const bool forced_replay = replay && *replay && std::string_view(replay) != "0";
-    const serve::PrefixCompatibility compatibility{forced_replay ? 1U : (band.max ? band.min : 0U)};
+    const serve::PrefixCompatibility compatibility{forced_replay ? 1U : 0U};
     hooks.prepare = [options = a.sampler_options, &room = ops.room, compatibility, &prefill](
                         const serve::GenerationJob&, serve::CohortRequest& request) {
         request.sampler_options = options;
         compatibility.constrain(request, prefill->prompt_route(request.prompt));
+        if (prefill->prefix_route(request.prompt) == strix::deepseek41::DevicePrefill::PrefixRoute::fresh_only)
+            request.reuse = request.retain = request.retain_resident_reply = false;
         if (room.pooled()) request.traits = {room.request_positions(request.prompt.size(), request.max_tokens)};
     };
     hooks.scheduler_admin = true;
@@ -5225,7 +5256,9 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
         if (a.deploy_spec) resolve_live_deployment(a, rank, *transport);
         a.pool = resolved_pool(a);
         a.draft_sha256 = draft_identity(a);
-        a.assets = {strix::sha256_file_content(a.model), serve_producer(a, strix::ds41::expert_tp::enabled_from_env(), a.draft_sha256)};
+        a.assets = {strix::sha256_file_content(a.model),
+                    serve_producer(a, strix::ds41::expert_tp::decode_enabled(strix::ds41::expert_tp::ranks, strix::ds41::expert_tp::inter, false),
+                                   a.draft_sha256)};
         constexpr std::array<std::string_view, 10> fields{
             "group or deployment", "epoch", "layers or KV pool", "execution or prefix flags", "prefix RAM budget",
             "prefix disk budget", "prefix block or reach", "step or prefill rows", "DSpark seed or inflight limit", "heterogeneous cut or groups"};
@@ -5646,11 +5679,19 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         throw std::invalid_argument("--vision is not supported with --prefill-rows auto: vision peak footprint not implemented; use an explicitly sized --prefill-rows N");
     // A served device prefill borrows the batch forward's experts. Resolve the
     // partition before footprint inspection, placement and either rank's load.
+    // P1-1: enable Expert-TP2 by default under non-baseline FAST/TURBO while keeping EXACT bit-identical
+    // to ds41-exact-v1 (EP2); STRIX_DS41_EXPERT_TP=0/1 always overrides explicitly.
     namespace tp = strix::ds41::expert_tp;
-    tp::set_decode_default(false);
+    {
+        const char* base = strix::envcfg::text("STRIX_DS41_BASELINE");
+        const bool baseline_on = base != nullptr && *base != '\0' && base[0] != '0';
+        const auto& resolved = strix::deepseek41::pair_defaults::profile_resolution();
+        tp::set_decode_default(!baseline_on && (resolved.profile == strix::profile::Name::fast || resolved.is_turbo()));
+    }
     if (a.device_prefill) {
         const auto* forced = strix::envcfg::text("STRIX_DS41_PREFILL_EXPERT_TP");
-        if (tp::prefill_mode(tp::enabled_from_env(), forced ? forced : "", true, false)) tp::set_packed(0);
+        if (tp::prefill_mode(tp::decode_enabled(tp::ranks, tp::inter, false), forced ? forced : "", true, false))
+            tp::set_packed(0);
     }
     if (!a.deploy.empty()) prepare_deployment(a);
     if (a.session_ram_bytes && a.session_ram_bytes < (16ULL << 20U) + std::uint64_t{a.context} * 2048ULL) {
@@ -5728,6 +5769,11 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     if (!a.hetero_listen.empty() && a.hetero_token.empty()) throw std::invalid_argument("--hetero-listen needs --hetero-token-file");
     if (!a.hetero_listen.empty() && a.prefix_cache_mb != 0U)
         throw std::invalid_argument("--hetero-listen does not take the prefix cache (the pair does not keep layers [0, cut) of a split request)");
+    if (!a.hetero_listen.empty() && a.device_prefill) {
+        std::fprintf(stderr, "hetero-listen: TAIL holds layers [%u, %u); switching prefill path from device to split rows through FRONT (avoids loading FRONT layers on TAIL)\n",
+                     a.hetero_cut, a.layers);
+        a.device_prefill = false;
+    }
     if (print_pair) {
         const auto local = strix::deploy::probe_device();
         const auto spec = a.deploy_spec ? *a.deploy_spec : strix::deploy::Spec{};

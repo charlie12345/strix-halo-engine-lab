@@ -60,6 +60,8 @@ public:
     PresetEnvRestore() {
         for (const auto& member : mini::mini_serve_preset::kTurboWideMembers) keep(member.env);
         for (const auto& member : mini::mini_serve_preset::kTurboWidePlainMembers) keep(member.env);
+        for (const auto& member : mini::mini_serve_preset::kFastWideMembers) keep(member.env);
+        for (const auto& member : mini::kMiniServeTurboPipelineMembers) keep(member.env);
     }
     PresetEnvRestore(const PresetEnvRestore&) = delete;
     PresetEnvRestore& operator=(const PresetEnvRestore&) = delete;
@@ -746,9 +748,42 @@ void socket_startup(const sv::ServiceFactory& factory, const char* backend, bool
         }
         const auto replica = sv::replica_state_from_status(body);
         require(replica && replica->healthy && replica->capacity.slots_total == 2, "ready replica advertised wrong capacity");
+        for (const auto* target : {"/api/version", "/api/tags"}) {
+            request.method = "GET";
+            request.target = target;
+            request.headers.clear();
+            request.body = {};
+            const auto res = sv::http_fetch(request, body);
+            if (!res.ok) throw std::runtime_error(request.target + ": " + res.error);
+            require(res.head.status == 200, "Inkling Ollama discovery route did not return 200");
+        }
         request.method = "POST";
-        request.target = "/v1/chat/completions";
         request.headers = {{"Content-Type", "application/json"}};
+        request.target = "/v1/responses";
+        request.body = R"({"model":"inkling2-mini","input":"ab","max_output_tokens":4})";
+        {
+            const auto res = sv::http_fetch(request, body);
+            if (!res.ok) throw std::runtime_error(request.target + ": " + res.error);
+            require(res.head.status == 200 && body.find("\"output\"") != std::string::npos,
+                    "Inkling /v1/responses did not return 200 with output");
+        }
+        request.target = "/api/chat";
+        request.body = R"({"model":"inkling2-mini","messages":[{"role":"user","content":"ab"}],"stream":false,"options":{"num_predict":4}})";
+        {
+            const auto res = sv::http_fetch(request, body);
+            if (!res.ok) throw std::runtime_error(request.target + ": " + res.error);
+            require(res.head.status == 200 && body.find("\"message\"") != std::string::npos,
+                    "Inkling /api/chat did not return 200 with message");
+        }
+        request.target = "/api/generate";
+        request.body = R"({"model":"inkling2-mini","prompt":"ab","stream":false,"options":{"num_predict":4}})";
+        {
+            const auto res = sv::http_fetch(request, body);
+            if (!res.ok) throw std::runtime_error(request.target + ": " + res.error);
+            require(res.head.status == 200 && body.find("\"response\"") != std::string::npos,
+                    "Inkling /api/generate did not return 200 with response");
+        }
+        request.target = "/v1/chat/completions";
         request.body = sample_request;
         const auto sample = sv::http_fetch(request, body);
         if (!sample.ok) throw std::runtime_error(request.target + ": " + sample.error);
@@ -1298,9 +1333,10 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                             mini::mini_experts_nvfp4(server_startup) == (value ? narrow : hip && !exact),
                         "the bound architecture decides the same coda default for CLI and server");
                 const auto expected_draft = exact ? strix::lowprec::TensorWeight::bf16 : strix::lowprec::TensorWeight::int8_row;
-                // HIP TURBO binds turbo-wide by default (Preset::tier_default): its W6 drafter member decides the
-                // image there; CLI and server still select the same one.
-                const bool tier_preset = hip && std::string_view(tier) == "turbo";
+                // HIP FAST (fast-wide) and HIP TURBO (turbo-wide) bind by default (Preset::tier_default): their W6
+                // drafter member decides the image there; CLI and server still select the same one.
+                const bool tier_preset = hip && !exact;
+                const bool turbo_preset = hip && std::string_view(tier) == "turbo";
                 const auto cli_draft = mini::mini_tensor_weights(cli_startup, hip).drafter;
                 const auto server_draft = mini::mini_tensor_weights(server_startup, hip).drafter;
                 require(cli_draft == server_draft && (tier_preset ? cli_draft != strix::lowprec::TensorWeight::bf16
@@ -1322,7 +1358,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                 require(loaded->checkpoint == "MODEL.safetensors" &&
                         loaded->tier == cli.tier.profile &&
                         // unset on HIP TURBO: the turbo-wide tier default binds the narrow experts (CLI == server)
-                        (loaded->experts_nvfp4 == narrow || (tier_preset && !value)) &&
+                        (loaded->experts_nvfp4 == narrow || (turbo_preset && !value)) &&
                         loaded->experts_nvfp4 == mini::mini_experts_nvfp4(cli.tier) &&
                         loaded->moe_w4a4 == cli.moe_w4a4 &&
                         loaded->combine_image == mini::mini_combine_image(cli.tier) &&
@@ -1336,6 +1372,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     set_expert_env(nullptr);
     set_w4a4_env(nullptr);
     for (const auto* backend : {"hip", "cuda"}) {
+        const PresetEnvRestore restore_default;
         auto implicit = selection;
         implicit.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", backend};
         const auto cli = parse_cli(nullptr, backend);
@@ -1629,6 +1666,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
         }
     }
     for (const auto* directory : {"", "DRAFTER_DIR"}) {
+        const PresetEnvRestore restore_tier;  // HIP FAST binds fast-wide as its tier default: its exports end here
         selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast"};
         if (*directory) selection.arguments.insert(selection.arguments.end(), {"--dflash", directory});
         loaded.reset();
@@ -1972,6 +2010,13 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
             {{lo - 1U, 1U}, "sm_120", false}, {{hi + 1U, 1U}, "sm_120", false}, {{lo, 8U}, "sm_120", false},
             {{lo, 1U}, "gfx1151", false},     {{lo, 1U}, "", false},
         };
+        // The band is sealed on the CUDA execution without any HIP tier-default preset member: start from a clean
+        // preset environment (earlier HIP FAST / TURBO resolutions in this process export fast-wide / turbo-wide).
+        const PresetEnvRestore restore_band;
+        for (const auto& member : mini::mini_serve_preset::kTurboWideMembers) set_env(std::string(member.env).c_str(), nullptr);
+        for (const auto& member : mini::mini_serve_preset::kTurboWidePlainMembers) set_env(std::string(member.env).c_str(), nullptr);
+        for (const auto& member : mini::mini_serve_preset::kFastWideMembers) set_env(std::string(member.env).c_str(), nullptr);
+        for (const auto& member : mini::kMiniServeTurboPipelineMembers) set_env(std::string(member.env).c_str(), nullptr);
         for (const auto* tier : {"exact", "fast", "turbo"}) {
             const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
             selection.arguments.back() = tier;
@@ -2115,6 +2160,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             W4a4 w4a4 = W4a4::bf16, std::string_view tier_name = "fast", bool image = false, bool round_fold = false,
             bool cli_route = false, ServedShape shape = {}, bool controller_one_plane = false,
             bool projected_bias = true, bool screened_head = true) {
+    const PresetEnvRestore restore_wiring;
     sv::ServiceFactories factories;
     bool created = false;
     // The fixture's projected-bias submissions: set only once the served requests have run, so a report taken before

@@ -110,7 +110,7 @@ void mixed_round_binding() {
     check(h::effective_config(h::parse_options(args), mtp).dump() == baseline,
           "mixed rounds off has byte-identical Hy4 config");
     env::apply(arms, arms.arms[1]);
-    for (const auto* count : {"9", "16", "32"}) {
+    for (const auto* count : {"9", "16", "32", "64"}) {
         const auto plain = h::parse_options(std::vector<std::string>{"--slots", count, "--no-mtp"});
         const auto plan = h::served_decode(plain, mtp);
         const auto document = h::effective_config(plain, mtp);
@@ -119,6 +119,10 @@ void mixed_round_binding() {
                   spec.find("verify_round_rows")->as_int() == plan.verify_rows && !spec.find("shared_row_cost")->as_bool(),
               "turning off mixed drafts preserves all admitted anchors and declines draft pricing");
     }
+    try {
+        (void)h::parse_options(std::vector<std::string>{"--slots", "65", "--no-mtp"});
+        check(false, "mixed rounds refuse slots above kMaxServeSlots (64)");
+    } catch (const std::invalid_argument&) {}
     const auto options = h::parse_options(args);
     sv::CohortConfig incumbent;
     incumbent.lane_speculation.enabled = true;
@@ -343,14 +347,13 @@ void option_tests() {
               refusal({"--sessions"}).find("layer pair only") != std::string::npos &&
               refusal({"--rank", "0"}).find("pair flags require") != std::string::npos,
           "one-node retention and pair flags are refused by name");
-    // Slots above one: decline the single-slot pf_mha route before load.
+    // Slots above one: pf_mha is supported directly on each slot's latent ring, so no pf_mha decline is emitted.
     {
         const h::PackFacts facts{.context_length = 4096U, .next_token_block = true};
         const auto config = h::effective_config(
             h::parse_options(std::vector<std::string>{"--slots", "4", "--profile", "fast", "--dfly", "off"}), facts);
-        check(config.find("profile_declines") != nullptr &&
-                  config.dump().find("slots share one forward") != std::string::npos,
-              "FAST with several slots reports the declined pf_mha cell");
+        check(config.find("profile_declines") == nullptr,
+              "FAST with several slots enables pf_mha without a prefill decline");
         check(h::effective_config(h::parse_options(std::vector<std::string>{"--profile", "fast"}), facts)
                       .find("profile_declines") == nullptr &&
                   h::effective_config(h::parse_options(std::vector<std::string>{"--slots", "4", "--profile", "exact"}), facts)
@@ -412,8 +415,8 @@ void shell_tests(const std::filesystem::path& root) {
         const auto mixed = h::effective_config(slots, facts);
         const auto& spec = *mixed.find("speculation");
         check(spec.find("block_source")->as_string() == "beside-model" && spec.find("block_max_live")->as_int() == 1 &&
-                  mixed.find("profile_declines")->size() == 2 && mixed.dump().find(hy::dfly_live_decline) != std::string::npos,
-              "discovered block and conditional multi-lane decline coexist with the prefill decline");
+                  mixed.find("profile_declines")->size() == 1 && mixed.dump().find(hy::dfly_live_decline) != std::string::npos,
+              "discovered block records only its conditional multi-lane decline (pf_mha is enabled across slots)");
         slots.dfly = "off";
         check(h::effective_config(slots, facts).dump().find(hy::dfly_live_decline) == std::string::npos,
               "explicit block opt-out is not a live-width decline");
@@ -578,9 +581,9 @@ void shell_tests(const std::filesystem::path& root) {
         check(hp::pair_prompt_rows(sp::Name::standard, 4096U, false, true) == 0U &&
                   hp::pair_prompt_rows(sp::Name::standard, 4096U, true, true) == 0U,
               "EXACT keeps the layer pair's verify rows (even with an explicit window)");
-        check(hp::pair_prompt_rows(sp::Name::fast, 4096U, false, false) == 0U &&
-                  hp::pair_prompt_rows(sp::Name::turbo, 4096U, false, false) == 0U,
-              "the FAST / TURBO default keeps the layer pair's verify rows");
+        check(hp::pair_prompt_rows(sp::Name::fast, 4096U, false, false) == 4096U &&
+                  hp::pair_prompt_rows(sp::Name::turbo, 4096U, false, false) == 4096U,
+              "FAST / TURBO enable the layer pair's prompt windows by default");
         check(hp::pair_prompt_rows(sp::Name::fast, 2048U, false, true) == 2048U &&
                   hp::pair_prompt_rows(sp::Name::turbo, 4096U, true, false) == 4096U,
               "an explicit window or the tiled Q8 candidate selects the pair's prompt windows in FAST / TURBO");
@@ -750,9 +753,17 @@ void request_tests() {
 // Publish one byte per token so both multibyte text and every marker cross
 // delivery boundaries. Exercise the actual serial owner and HTTP parser.
 struct ScriptEngine final : sv::GenerationEngine {
-    explicit ScriptEngine(std::string suffix, bool samples) : suffix_(std::move(suffix)), samples_(samples) {}
+    explicit ScriptEngine(std::string suffix, bool samples, bool transforms = false, bool budget = false)
+        : suffix_(std::move(suffix)), samples_(samples), transforms_(transforms), budget_(budget) {}
     std::uint64_t context_tokens() const override { return 8192U; }
     bool supports_sampling() const override { return samples_; }
+    bool supports_logit_transforms() const override { return transforms_; }
+    bool supports_sampled_transforms() const override { return samples_ && transforms_; }
+    bool supports_thinking_budget() const override { return budget_; }
+    bool supports_sampled_thinking_budget() const override { return samples_ && budget_; }
+    std::vector<std::string> constraint_execution_routes() const override {
+        return transforms_ || budget_ ? std::vector<std::string>{"serial-host"} : std::vector<std::string>{};
+    }
     sv::GenerationStats generate(sv::GenerationJob& job) override {
         const auto prompt = ByteTokenizer{}.decode(job.prompt);
         const auto tag = [&](const char* name) { return "<" + std::string(name) + suffix_ + ">"; };
@@ -777,10 +788,20 @@ struct ScriptEngine final : sv::GenerationEngine {
             ++stats.generated_tokens;
         }
         stats.finish = "stop";
+        if (job.constraint && (job.constraint->thinking || job.constraint->transform.active())) {
+            sv::ConstraintVerdict verdict;
+            verdict.status = "complete";
+            verdict.accepting = true;
+            verdict.execution = "serial-host";
+            verdict.profile_rows = stats.generated_tokens;
+            stats.constraint = std::move(verdict);
+        }
         return stats;
     }
     std::string suffix_;
     bool samples_;
+    bool transforms_ = false;
+    bool budget_ = false;
 };
 
 struct Capture final : sv::HttpResponseWriter {
@@ -873,6 +894,74 @@ void streaming_tests() {
         const auto tool_stream = streamed(chat, tools);
         check(tool_stream.find("get_weather") != std::string::npos && tool_stream.find("Paris") != std::string::npos &&
                   tool_stream.find("<tool_call") == std::string::npos, "the tool frame stays out of text deltas");
+    }
+    // Verify --slots 1 serial engine advertising logit_transforms + thinking_budget accepts penalties and
+    // thinking-budget-v1 with HY4's dialect closing marker without HTTP 400.
+    {
+        struct MarkerTokenizer final : sv::ApiTokenizer {
+            std::string marker;
+            explicit MarkerTokenizer(std::string m) : marker(std::move(m)) {}
+            std::vector<std::uint32_t> encode(std::string_view text, bool) const override {
+                std::vector<std::uint32_t> out;
+                for (const char c : text) out.push_back(static_cast<unsigned char>(c));
+                return out;
+            }
+            std::string decode(std::span<const std::uint32_t> ids, bool = false) const override {
+                std::string out;
+                for (const auto id : ids) {
+                    if (id == 300U) out += marker;
+                    else if (id < 256U) out.push_back(static_cast<char>(id));
+                }
+                return out;
+            }
+            std::string token_bytes(std::uint32_t id) const override {
+                if (id == 300U) return marker;
+                if (id < 256U) return std::string(1U, static_cast<char>(id));
+                return {};
+            }
+            std::size_t vocab_size() const override { return 120832U; }
+            std::uint32_t eos_token() const override { return 120025U; }
+            TokenType type(std::uint32_t id) const override {
+                return (id == 300U || id == eos_token()) ? TokenType::control : TokenType::normal;
+            }
+            std::uint32_t find(std::string_view text) const override {
+                if (text == marker) return 300U;
+                if (text.size() == 1U) return static_cast<unsigned char>(text[0]);
+                return eos_token();
+            }
+        };
+        const auto serial_options = h::parse_options({});
+        h::PackFacts facts;
+        facts.dialect.suffix = ":opensource";
+        sv::ApiConfig config;
+        h::bind_api(config, serial_options, facts);
+        sv::SerialSessionService service(config, std::make_shared<MarkerTokenizer>(config.reasoning_end_marker),
+                                         std::make_unique<ScriptEngine>(facts.dialect.suffix, true, true, true));
+        std::jthread owner([&](std::stop_token stop) {
+            const std::stop_callback shutdown(stop, [&] { service.runtime().shutdown(); });
+            service.runtime().run();
+        });
+        const auto call = [&](const std::string& path, const std::string& fields, int status = 200) {
+            sv::HttpRequest request;
+            request.method = fields.empty() ? "GET" : "POST";
+            request.target = request.path = path;
+            request.headers.emplace_back("content-type", "application/json");
+            if (!fields.empty()) request.body = "{" + fields + "}";
+            Capture response;
+            service.handle(request, response);
+            check(response.status == status, path + " expected HTTP " + std::to_string(status) + " got " +
+                      std::to_string(response.status) + " " + response.body.substr(0, 256));
+            return response.body;
+        };
+        const auto caps = sv::parse_json(call("/v1/capabilities", ""));
+        check(caps.find("penalties")->as_bool() && caps.find("logit_bias")->as_bool() &&
+                  caps.find("thinking_budget")->as_bool() &&
+                  caps.find("thinking_budget_policy")->as_string() == "thinking-budget-v1" &&
+                  caps.find("sampling")->find("sampled_transforms")->as_bool() &&
+                  caps.find("sampling")->find("sampled_thinking_budget")->as_bool(),
+              "serial --slots 1 capabilities advertise penalties, logit_bias, and thinking-budget-v1 with HY4 marker");
+        (void)call(chat, user + R"(,"repetition_penalty":1.1,"presence_penalty":0.2,"frequency_penalty":0.1)", 200);
+        (void)call(chat, user + R"(,"temperature":0.8,"seed":42,"repetition_penalty":1.1,"thinking_policy":"thinking-budget-v1","thinking_budget_tokens":64)", 200);
     }
 }
 

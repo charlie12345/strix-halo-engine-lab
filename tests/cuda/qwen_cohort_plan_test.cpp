@@ -49,6 +49,18 @@ static void check_invariants(const std::vector<std::uint32_t>& want, std::uint32
 }
 
 int main() {
+    for (const auto sessions : {8U, 16U, 32U, 64U}) {
+        const std::vector<std::uint32_t> want(sessions, 8U), depths(sessions, 7U);
+        const auto budget = sessions * 8U;
+        check_invariants(want, budget);
+        EXPECT(qc::window_sizes(sessions, budget) == std::vector<std::uint32_t>{sessions});
+        EXPECT(qc::plan_draft_depths(depths, qc::DepthPolicy::fair, budget) == depths);
+        EXPECT(qc::plan_draft_depths(depths, qc::DepthPolicy::max, budget) == depths);
+        EXPECT(qc::plan_draft_depths(depths, qc::DepthPolicy::fair, budget / 2U) ==
+               std::vector<std::uint32_t>(sessions, 3U));
+    }
+    EXPECT(qc::window_sizes(65, 512) == (std::vector<std::uint32_t>{33, 32}));
+    check_invariants(std::vector<std::uint32_t>(129, 8U), 127U);
     // single session: the whole window
     {
         const auto ws = qc::pack({8});
@@ -171,10 +183,10 @@ int main() {
     // randomized invariants
     std::mt19937 rng(12345);
     for (int t = 0; t < 20000; ++t) {
-        const std::uint32_t n = rng() % 20;
+        const std::uint32_t n = static_cast<std::uint32_t>(rng() % 20U);
         const std::uint32_t budget = 1 + rng() % 16;
         std::vector<std::uint32_t> want(n);
-        for (auto& w : want) w = rng() % 10;
+        for (auto& w : want) w = static_cast<std::uint32_t>(rng() % 10U);
         check_invariants(want, budget);
     }
     // wide copy window rule: measured sm_120 costs (wide 62.5 ms) -> off; a decode-shaped wide form (26 ms) -> on at 16

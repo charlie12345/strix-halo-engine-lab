@@ -24,6 +24,33 @@ namespace strix::dist::rdma_protocol {
 
 using Gid = std::array<std::uint8_t, 16>;
 
+// ---- link rate decoding ---------------------------------------------------------------------------------------------
+
+// Nominal integer Gb/s from ibv_port_attr active_width and active_speed (ibv_query_port); 0 for unknown or
+// fractional rates (e.g. 1X SDR = 2.5 Gb/s), matching LinkLayout's whole-Gb/s contract.
+[[nodiscard]] inline unsigned rdma_port_link_gbps(std::uint8_t active_width, std::uint8_t active_speed) noexcept {
+    unsigned lanes = 0;
+    switch (active_width) {
+    case 1U: lanes = 1U; break;   // IBV_WIDTH_1X
+    case 2U: lanes = 4U; break;   // IBV_WIDTH_4X
+    case 4U: lanes = 8U; break;   // IBV_WIDTH_8X
+    case 8U: lanes = 12U; break;  // IBV_WIDTH_12X
+    case 16U: lanes = 2U; break;  // IBV_WIDTH_2X
+    default: return 0U;
+    }
+    switch (active_speed) {
+    case 1U: return (lanes % 2U == 0U) ? (lanes * 5U) / 2U : 0U;  // SDR: 2.5 Gb/s per lane
+    case 2U: return lanes * 5U;    // DDR: 5 Gb/s
+    case 4U:                       // QDR: 10 Gb/s
+    case 8U: return lanes * 10U;   // FDR10: 10 Gb/s
+    case 16U: return lanes * 14U;  // FDR: 14 Gb/s
+    case 32U: return lanes * 25U;  // EDR: 25 Gb/s (1X=25G, 2X=50G, 4X=100G)
+    case 64U: return lanes * 50U;  // HDR: 50 Gb/s (1X=50G, 2X=100G, 4X=200G)
+    case 128U: return lanes * 100U; // NDR: 100 Gb/s (1X=100G, 2X=200G, 4X=400G)
+    default: return 0U;
+    }
+}
+
 // ---- device and GID selection ---------------------------------------------------------------------------------------
 
 // The GID of an IPv4 address as RoCE v2 stores it (IPv4-mapped IPv6, ::ffff:a.b.c.d); nothing for anything but a

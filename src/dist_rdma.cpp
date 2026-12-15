@@ -820,6 +820,7 @@ public:
     }
 
     [[nodiscard]] std::string name() const override { return "rdma"; }
+    [[nodiscard]] unsigned link_gbps() const noexcept override { return link_gbps_; }
     [[nodiscard]] bool supports_peer_abort() const noexcept override { return true; }
 
     void abort(const std::string&) override {
@@ -923,6 +924,7 @@ private:
         if (ibv_query_port(context_, 1, &port) != 0) fail("ibv_query_port failed on " + endpoint_.device);
         if (port.state != IBV_PORT_ACTIVE) fail("RDMA device " + endpoint_.device + " port 1 is not active");
         active_mtu_ = port.active_mtu;
+        link_gbps_ = rp::rdma_port_link_gbps(port.active_width, port.active_speed);
 
         pd_ = ibv_alloc_pd(context_);
         if (!pd_) fail("ibv_alloc_pd failed");
@@ -1425,6 +1427,7 @@ private:
     std::uint32_t qpn_ = 0;
     std::uint32_t psn_ = 0;
     int active_mtu_ = 0;
+    unsigned link_gbps_ = 0;
     std::uint64_t peer_rx_base_ = 0;
     std::uint32_t peer_rx_rkey_ = 0;
     std::uint64_t peer_window_base_ = 0;  // the peer's RX window bank; 0 when the window is disabled

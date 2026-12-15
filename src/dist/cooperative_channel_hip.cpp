@@ -38,7 +38,7 @@ OpenedTransport open_cooperative_channel(const device::Topology* topology, unsig
     }
     if (!opened.host || !opened.host->verifies_delivery())
         throw std::runtime_error("cooperative decode requires checked USB4 delivery");
-    const auto layout = classify_link(opened.usb4_topology.streams, bool(opened.direct));
+    const auto& layout = opened.link_layout;
     std::fprintf(stderr, "cooperative rank=%u transport=%s layout=%s %s\n", rank, transport.c_str(),
                  layout.key().c_str(), opened.receipt.c_str());
     return opened;

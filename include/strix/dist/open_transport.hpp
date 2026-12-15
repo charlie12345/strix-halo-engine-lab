@@ -5,6 +5,7 @@
 #include "strix/dist/transport_spec.hpp"
 #include "strix/dist/communicator.hpp"
 #include "strix/dist/gpu_direct.hpp"
+#include "strix/dist/link_layout.hpp"
 #include "strix/env_flags.hpp"
 
 #include <chrono>
@@ -25,6 +26,7 @@ struct OpenedTransport {
     std::unique_ptr<DeviceExchange> direct;
     std::string receipt;
     Usb4Topology usb4_topology;  // negotiated host streams, empty for TCP or an explicit device list
+    LinkLayout link_layout;      // negotiated pair link layout (USB4 or RDMA); unknown for TCP / explicit lists
 };
 inline OpenedTransport open_transport(const std::string& spec, const OpenTransportOptions& options) {
     const auto parsed = parse_transport(spec, options.spellings);
@@ -52,6 +54,7 @@ inline OpenedTransport open_transport(const std::string& spec, const OpenTranspo
                 result.receipt = std::string("rdma gpu-direct unavailable (") + e.what() + "): host path only";
             }
         }
+        result.link_layout = classify_rdma_link(result.host->link_gbps(), result.direct != nullptr);
         return result;
     }
     case TransportKind::usb4_host: result.host = usb4_host(parsed.devices); return result;
@@ -77,6 +80,7 @@ inline OpenedTransport open_transport(const std::string& spec, const OpenTranspo
             result.receipt += "; usb4 " + direct_receipt;
         }
     }
+    result.link_layout = classify_link(result.usb4_topology.streams, result.direct != nullptr);
     return result;
 }
 

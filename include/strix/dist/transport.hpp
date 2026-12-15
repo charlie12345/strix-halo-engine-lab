@@ -60,6 +60,9 @@ public:
         exchange(out, in);
     }
     [[nodiscard]] virtual std::string name() const = 0;
+    // Local port's negotiated single-link rate in integer Gb/s when known (e.g. RDMA ibv_query_port); 0 otherwise.
+    // Switched links may negotiate asymmetrically across ranks, so multi-rate pair callers must agree on the key.
+    [[nodiscard]] virtual unsigned link_gbps() const noexcept { return 0; }
     // Deadline for a pending control exchange. Zero declines detached
     // service, which needs periodic progress independently of backend work.
     [[nodiscard]] virtual std::chrono::milliseconds control_timeout() const noexcept { return {}; }

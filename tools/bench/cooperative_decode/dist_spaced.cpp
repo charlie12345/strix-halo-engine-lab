@@ -118,7 +118,7 @@ int lockstep_ep2(unsigned rank, const std::string& transport, unsigned count, un
     OpenTransportOptions opts;
     opts.usb.rank = rank;
     auto opened = open_transport(transport, opts);
-    const auto layout = classify_link(opened.usb4_topology.streams, bool(opened.direct)).key();
+    const auto layout = opened.link_layout.key();
     std::fprintf(stderr, "%s layout=%s\n", opened.receipt.c_str(), layout.c_str());
     if (transport == "usb4gpu" && !opened.direct)
         throw std::runtime_error("lockstep benchmark requires the requested Direct rings");
@@ -226,7 +226,7 @@ int lockstep_replay(unsigned rank, const std::string& transport, unsigned count,
     opts.replay_coherent = graph;
     opts.direct_limit = rings;
     auto opened = open_transport(transport, opts);
-    const auto layout = classify_link(opened.usb4_topology.streams, bool(opened.direct)).key();
+    const auto layout = opened.link_layout.key();
     if (pulse && !opened.direct) throw std::invalid_argument("control pulse requires direct");
     std::fprintf(stderr, "%s layout=%s\n", opened.receipt.c_str(), layout.c_str());
     Buffers b;
@@ -333,7 +333,7 @@ int asymmetric(unsigned rank, const std::string& transport, unsigned count, unsi
     const auto& topo = strix::device::process_topology(static_cast<int>(rank), transport);
     auto opened = coop::open_cooperative_channel(&topo, rank, transport, false);
     strix::dist::PairAbortOnUnwind guard(opened.host.get(), rank);
-    const auto layout = strix::dist::classify_link(opened.usb4_topology.streams, bool(opened.direct)).key();
+    const auto layout = opened.link_layout.key();
     const auto direct = opened.direct ? opened.direct->capacity() : 0U;
     const std::array<std::uint64_t, 5> config{count, warmup, spin, direct, transport == "usb4gpu" ? 1U : 0U};
     auto peer = config;
@@ -445,7 +445,7 @@ int main(int argc, char** argv) try {
     OpenTransportOptions opts;
     opts.usb.rank = rank;
     auto opened = open_transport(transport, opts);
-    const auto layout = classify_link(opened.usb4_topology.streams, bool(opened.direct)).key();
+    const auto layout = opened.link_layout.key();
     std::fprintf(stderr, "%s layout=%s\n", opened.receipt.c_str(), layout.c_str());
     Buffers b;
     b.init();

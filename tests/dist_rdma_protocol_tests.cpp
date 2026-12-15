@@ -527,7 +527,30 @@ void test_gpu_cancellation() {
     }
 }
 
+void test_port_link_gbps() {
+    expect(rp::rdma_port_link_gbps(1U, 32U) == 25U, "1X EDR = 25 Gb/s");
+    expect(rp::rdma_port_link_gbps(16U, 32U) == 50U, "2X EDR = 50 Gb/s");
+    expect(rp::rdma_port_link_gbps(2U, 32U) == 100U, "4X EDR = 100 Gb/s");
+    expect(rp::rdma_port_link_gbps(16U, 64U) == 100U, "2X HDR = 100 Gb/s");
+    expect(rp::rdma_port_link_gbps(2U, 64U) == 200U, "4X HDR = 200 Gb/s");
+    expect(rp::rdma_port_link_gbps(1U, 128U) == 100U, "1X NDR = 100 Gb/s");
+    expect(rp::rdma_port_link_gbps(16U, 128U) == 200U, "2X NDR = 200 Gb/s");
+    expect(rp::rdma_port_link_gbps(2U, 128U) == 400U, "4X NDR = 400 Gb/s");
+    expect(rp::rdma_port_link_gbps(2U, 4U) == 40U, "4X QDR = 40 Gb/s");
+    expect(rp::rdma_port_link_gbps(1U, 4U) == 10U, "1X QDR = 10 Gb/s");
+    expect(rp::rdma_port_link_gbps(2U, 16U) == 56U, "4X FDR = 56 Gb/s");
+    expect(rp::rdma_port_link_gbps(2U, 1U) == 10U, "4X SDR = 10 Gb/s");
+    expect(rp::rdma_port_link_gbps(4U, 2U) == 40U, "8X DDR = 40 Gb/s");
+    expect(rp::rdma_port_link_gbps(8U, 8U) == 120U, "12X FDR10 = 120 Gb/s");
+    expect(rp::rdma_port_link_gbps(1U, 2U) == 5U, "1X DDR = 5 Gb/s");
+    expect(rp::rdma_port_link_gbps(2U, 8U) == 40U, "4X FDR10 = 40 Gb/s");
+    expect(rp::rdma_port_link_gbps(1U, 1U) == 0U, "1X SDR (2.5 Gb/s) is fractional -> 0");
+    expect(rp::rdma_port_link_gbps(0U, 32U) == 0U, "unknown width -> 0");
+    expect(rp::rdma_port_link_gbps(1U, 0U) == 0U, "unknown speed -> 0");
+}
+
 int main() try {
+    test_port_link_gbps();
     test_gid();
     test_host_immediate();
     test_host_handshake();

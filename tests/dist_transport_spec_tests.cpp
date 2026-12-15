@@ -83,5 +83,17 @@ int main() try {
     require(measured_layout(classify_link(layout2bq, false), measured));
     require(!measured_layout(classify_link(layout2bq, true), measured));
     require(!measured_layout(classify_link(std::vector<Stream>{{"a", 40.0}}, false), measured));
+    require(classify_rdma_link(25U, false).key() == "rdma-host-25");
+    require(classify_rdma_link(25U, true).key() == "rdma-host-25+direct");
+    require(classify_rdma_link(100U, false).key() == "rdma-host-100");
+    require(classify_rdma_link(100U, true).key() == "rdma-host-100+direct");
+    require(classify_rdma_link(0U, false).key() == "unknown");
+    require(classify_rdma_link(0U, true).key() == "unknown");
+    require(LinkLayout{2U, 2U, 40U, false, LinkKind::none}.key() == "unknown");
+    require(!LinkLayout{2U, 2U, 40U, false, LinkKind::none}.known());
+    constexpr std::string_view measured_rdma[] = {"usb4-host-2x2x40", "rdma-host-25+direct"};
+    require(measured_layout(classify_rdma_link(25U, true), measured_rdma));
+    require(!measured_layout(classify_rdma_link(25U, false), measured_rdma));
+    require(!measured_layout(classify_rdma_link(100U, true), measured_rdma));
     std::cout << "PASS: one pair dialect, TCP and RDMA endpoints, USB4 devices, aliases, rejection contracts and link layout keys\n";
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

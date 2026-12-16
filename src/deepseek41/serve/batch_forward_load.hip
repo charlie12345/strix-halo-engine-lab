@@ -43,6 +43,24 @@ std::set<std::string> trellis_replaced_names(const Plan& plan, const BatchForwar
     return out;
 }
 
+// STRIX_DS41_K2_EXPERTS=1 (lever decode_k2_experts, default off) with STRIX_DS41_K2_PACK: the trellis pack whose routed
+// experts replace every layer's _exps.weight banks (one node only), or empty. The load, the residency ledger, the host
+// sizing and the prefill's binding read this one switch.
+std::filesystem::path k2_pack_for(const BatchForwardOptions& options) {
+    auto pack = ds41::k2::pack_from_env();
+    if (!pack.empty() && options.world != 1U)
+        throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_K2_EXPERTS binds one node (--transport single) only");
+    if (!pack.empty() && strix::weight::hybrid_rot_lut::process_request().on())
+        throw std::invalid_argument("deepseek41 batch forward: STRIX_DS41_K2_EXPERTS does not combine with a hybrid rot-lut overlay");
+    return pack;
+}
+bool k2_skips(const std::filesystem::path& pack, const std::string& name) { return !pack.empty() && name.ends_with("_exps.weight"); }
+ds41::k2::Geometry k2_geometry(const TargetModel& model) {
+    const auto& c = model.config;
+    return {static_cast<std::uint32_t>(c.hidden_size), static_cast<std::uint32_t>(c.moe_intermediate_size),
+            static_cast<std::uint32_t>(c.n_routed_experts), 0U};
+}
+
 std::map<std::string, std::uint64_t> resident_weight_sizes(const TargetModel& model, const Plan& plan, const BatchForwardOptions& options,
                                                            const strix::weight::hybrid_rot_lut::RoutedPlan* routed_plan = nullptr) {
     std::map<std::string, const ManifestTensor*> tensors;
@@ -55,7 +73,9 @@ std::map<std::string, std::uint64_t> resident_weight_sizes(const TargetModel& mo
     const auto head = options.world == 2U ? ds41::vocab_slice(c.vocab_size, 2U, options.rank) : ds41::VocabSlice{0U, c.vocab_size};
     std::map<std::string, std::uint64_t> sizes;
     const auto replaced = trellis_replaced_names(plan, options);
+    const auto k2_pack = k2_pack_for(options);
     for (const auto& n : names) {
+        if (k2_skips(k2_pack, n)) continue;  // trellis routed bank (its own term, hybrid_bytes_for)
         if (routed_plan != nullptr && ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(*routed_plan, n)) continue;
         if (replaced.contains(n)) continue;  // trellis prefill binding: no Q8_0 copy (the trellis bytes are their own term)
         const std::uint64_t bytes = tensors.at(n)->byte_size;
@@ -163,8 +183,7 @@ std::uint64_t workspace_bytes_for(const TargetModel& model, const BatchForwardOp
     n += W * K * I + 2U * W * K * I / 32U * 4U + W * I + 2U * W * I / 32U * 4U;            // expert activations A8
     n += (W * partial_blocks + 5U * W) * sizeof(ds41::ArgmaxCandidate);                     // argmax
     n += 2U * W * sizeof(LogprobPartial);                                                 // score_own, score_other (also when scoring is off)
-    n += 2U * (W * H + W * H / 2U) * 4U;                                                   // half sums (+ split shared down rows)
-    n += 2U * (W * I / 2U + W * I / 64U * 4U);                                             // split shared activation halves
+    n += 2U * W * H * 4U;  // half sums
     n += 6U * (W * K + 1U) * 4U + 2U * std::max<std::uint64_t>(options.layers, 1U) * 4U;                                                // built routes
     if (!ds41::trellis_env_spec().empty()) {
         n += 3U * W * I * 4U;  // trellis gate up act
@@ -305,8 +324,8 @@ auto batch_overlay(const TargetModel& model, const BatchForwardOptions& options,
 }
 
 struct HybridBytes {
-    std::uint64_t device = 0, head_rows = 0, routed = 0;
-    [[nodiscard]] std::uint64_t total() const noexcept { return device + head_rows + routed; }
+    std::uint64_t device = 0, head_rows = 0, routed = 0, k2 = 0;
+    [[nodiscard]] std::uint64_t total() const noexcept { return device + head_rows + routed + k2; }
 };
 strix::weight::hybrid_rot_lut::RoutedPlan plan_routed_for(const TargetModel& model,
                                                           const strix::weight::hybrid_rot_lut::Overlay& overlay) {
@@ -323,10 +342,7 @@ HybridBytes hybrid_bytes_for(const TargetModel& model, const BatchForwardOptions
     const std::uint32_t W = BatchForward::configured_row_limit();
     const bool distributed = options.world == 2U;
     HybridBytes out;
-    const auto site_windows = ds41::hybrid_rot_lut::batch_site_windows(
-        overlay.sites(), options.first_layer, options.layers, c.hidden_size, c.moe_intermediate_size,
-        options.world, options.rank, batch_shared_split_enabled(options));
-    out.device = hy::planned_device_bytes(overlay, W, {}, site_windows.empty() ? nullptr : &site_windows);
+    out.device = hy::planned_device_bytes(overlay, W, {}, nullptr);
     for (const auto& site : overlay.sites())
         if (site.bound && site.role == hy::Role::shared_expert) {
             out.device += 2ULL * W * c.moe_intermediate_size * sizeof(float);
@@ -345,6 +361,16 @@ HybridBytes hybrid_bytes_for(const TargetModel& model, const BatchForwardOptions
         out.routed = ds41::hybrid_rot_lut::routed_planned_device_bytes(
             *routed_plan, options.first_layer, options.layers, c.hidden_size, c.moe_intermediate_size,
             c.n_routed_experts, ef, ee, options.world, options.rank, expert_tp, W, c.num_experts_per_tok);
+    }
+    if (const auto k2_pack = k2_pack_for(options); !k2_pack.empty()) {  // the images and the routed workspace of W rows
+        const auto g = k2_geometry(model);
+        ds41::k2::DeviceLayer shape;
+        shape.expert_count = g.experts;
+        shape.hidden = g.hidden;
+        shape.inter = shape.local = g.inter;
+        shape.plan = ds41::k2::split_plan(g, ds41::k2::rank_slice(g, 0, 1));
+        out.k2 = ds41::k2::planned_device_bytes(k2_pack, g, options.first_layer, options.layers) +
+                 ds41::k2::routed_workspace_bytes(shape, W * static_cast<std::uint32_t>(c.num_experts_per_tok));
     }
     return out;
 }
@@ -481,7 +507,9 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     const bool use_f16_as_f8 = strix::env_flag_default_on("STRIX_DS41_F16_AS_F8", strix::EnvFlagMatch::first_character);
     const bool use_packed = strix::env_flag_default_on("STRIX_DS41_BATCH_PACKED", strix::EnvFlagMatch::first_character);  // P11: +4-7.5 % at N <= 4 with c-u6, same bits
     m.trellis_replaced = trellis_replaced_names(m.plan, options);
+    const auto k2_pack = k2_pack_for(options);
     for (const auto& n : names) {
+        if (k2_skips(k2_pack, n)) continue;  // plan-time skip: replaced by the trellis routed bank (STRIX_DS41_K2_EXPERTS)
         if (ds41::hybrid_rot_lut::routed_plan_skips_gguf_bank(routed_plan, n)) continue;  // plan-time skip: replaced by rot-lut routed bank
         if (m.trellis_replaced.contains(n)) {  // plan-time skip: every reader runs the trellis site (checked after preparing them)
             const auto* t = m.tensors.at(n);
@@ -934,14 +962,10 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                          static_cast<double>(m.routed_rot_lut.workspace_bytes()) / 1048576.0);
         }
         // The same binding as DeviceForward (the rank command line): the overlay's head as row windows of this
-        // process's vocabulary slices. Split shared-expert sites upload only this rank's row halves (-50% bytes).
+        // process's vocabulary slices.
         // Every refusal is a strix-decline/v1 record of the shared contract; the incumbent then serves every lane.
-        const bool shared_split = batch_shared_split_enabled(options);
-        const auto site_windows = ds41::hybrid_rot_lut::batch_site_windows(
-            hybrid_overlay.sites(), options.first_layer, options.layers, c.hidden_size, c.moe_intermediate_size,
-            options.world, options.rank, shared_split);
         m.hybrid = strix::hip_rot_lut::HybridDevice::load(
-            hybrid_overlay, static_cast<unsigned>(W), std::cerr, {}, site_windows.empty() ? nullptr : &site_windows);
+            hybrid_overlay, static_cast<unsigned>(W), std::cerr, {}, nullptr);
         for (std::uint32_t r = 0; r < 2U && m.hybrid.head(); ++r) {
             if (m.distributed() && r != options.rank) continue;
             const auto sl = ds41::vocab_slice(c.vocab_size, 2U, r);
@@ -956,24 +980,18 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         if (m.hybrid.on()) {
             m.hybrid_dense6_max_rows = batch_dense6_max_rows_from_env();
             std::string linear_names;
-            bool shared_bound = false;
             for (auto& step : m.plan.steps) {
                 if (step.op != Op::q_a && step.op != Op::kv && step.op != Op::shared_expert) continue;
                 if (!m.hybrid.matrix(step.weights[0])) continue;
                 if (step.op == Op::shared_expert) {
-                    shared_bound = true;
                     if (!m.hybrid_scratch.p) m.hybrid_scratch = Dev<float>(2U * W * I);
                 }
-                step.identity = "ds41-rot-lut6-integer-v1:" + m.hybrid.tag() +
-                                (step.op == Op::shared_expert && shared_split ? ":split" : "");
+                step.identity = "ds41-rot-lut6-integer-v1:" + m.hybrid.tag();
                 linear_names += ":" + step.weights[0];
             }
             if (!linear_names.empty()) {
                 m.hybrid_linear_identity = ";ds41-rot-lut6-integer-v1=" + m.hybrid.content_hex() +
-                                           (shared_bound && shared_split ? ":split" : "") +
-                                           (m.hybrid_dense6_max_rows != 0U
-                                                ? ":max_rows=" + std::to_string(m.hybrid_dense6_max_rows)
-                                                : std::string{}) +
+                                           ":max_rows=" + std::to_string(m.hybrid_dense6_max_rows) +
                                            linear_names;
                 std::cerr << "deepseek41 batch forward: " << m.hybrid_linear_identity << '\n';
             }
@@ -985,6 +1003,23 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
                                  "resident next to the model's head)\n",
                          m.hybrid.tag().c_str(), m.hybrid_head.size(), static_cast<double>(m.hybrid.device_bytes()) / 1073741824.0);
         }
+    }
+    if (!k2_pack.empty()) {
+        ds41::k2::Experts::Options ko;
+        ko.pack = k2_pack;
+        ko.first_layer = options.first_layer;
+        ko.layers = options.layers;
+        ko.geometry = k2_geometry(m.model);
+        ko.top_k = static_cast<std::uint32_t>(c.num_experts_per_tok);
+        ko.max_rows = static_cast<std::uint32_t>(W);
+        m.k2.load(ko);
+        for (auto& s : m.plan.steps)
+            if (s.op == Op::routed_experts && s.layer >= 0 && m.k2.replaces(static_cast<std::uint32_t>(s.layer))) {
+                for (const auto& w : s.weights)
+                    if (m.weights.contains(w))
+                        throw std::logic_error("deepseek41 batch forward: double residency on replaced routed tensor " + w);
+                s.identity = m.k2.identity();
+            }
     }
     // One physical `head_rows` buffer serves either a bound hybrid head or trellis HEADOUT (never both).
     const bool hybrid_head_on = !m.hybrid_head.empty();
@@ -1053,10 +1088,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     m.score_own = m.track<LogprobPartial>(W);
     m.score_other = m.track<LogprobPartial>(W);
     m.score_pinned = Pinned<LogprobPartial>(std::size_t{2} * W);
-    m.half_own = m.track<float>(W * H + W * H / 2U);
-    m.half_other = m.track<float>(W * H + W * H / 2U);
-    m.shx_own = m.track<std::uint8_t>(W * I / 2U + W * I / 64U * 4U);
-    m.shx_other = m.track<std::uint8_t>(W * I / 2U + W * I / 64U * 4U);
+    m.half_own = m.track<float>(W * H);
+    m.half_other = m.track<float>(W * H);
     if (m.distributed()) {
         // overlap by default (measured: the shared expert fills the half-sum window, N8 -4.8 %, same bits, as
         // DeviceForward's EP_OVERLAP); STRIX_DS41_BATCH_SHARED=off (or 0) = before the routed experts, split = split
@@ -1124,7 +1157,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     const bool hybrid_head_ok = m.hybrid.on()
                                     ? (m.hybrid.device_bytes() + m.hybrid_scratch.n * sizeof(float) + m.hybrid_head_rows_bytes == expected_hybrid.device + expected_hybrid.head_rows)
                                     : (m.hybrid_head_rows_bytes == 0U);
-    const bool hybrid_ok = hybrid_head_ok && m.routed_rot_lut.device_bytes() == expected_hybrid.routed;
+    const bool hybrid_ok = hybrid_head_ok && m.routed_rot_lut.device_bytes() == expected_hybrid.routed &&
+                           m.k2.device_bytes() + m.k2.workspace_bytes() == expected_hybrid.k2;
     if (m.workspace != workspace_bytes_for(m.model, options) || m.state_bytes != slot_state_bytes(m.model, options) ||
         weight_bytes() + m.compact_saved != resident_weight_bytes(m.model, m.plan, options, &routed_plan) ||
         pool_bytes() != pool_bytes_for(m.model, options) || m.trellis_device != expected_trellis.total() || !hybrid_ok)
@@ -1208,6 +1242,7 @@ void BatchForward::share_prefill_weights(PrefillOptions& out) const {
     }
     out.hybrid_head = m.hybrid_head.size() == 1U ? &m.hybrid_head.front().second.view : nullptr;
     out.trellis = m.prefill_trellis;  // STRIX_DS41_TRELLIS_PREFILL=1 only (else nullptr: Q8_0 as before)
+    out.k2_experts = m.k2.active() ? &m.k2 : nullptr;  // STRIX_DS41_K2_EXPERTS=1 only
 }
 
 std::map<std::string, std::uint64_t> BatchForward::file_form_weight_sizes(const std::filesystem::path& gguf,

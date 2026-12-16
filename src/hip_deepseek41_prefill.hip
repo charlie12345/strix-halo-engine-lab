@@ -16,6 +16,7 @@
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefill_target.hpp"
 #include "strix/hip_ds41_routed_rot_lut.hpp"
+#include "strix/hip_ds41_k2_experts.hpp"
 #include "strix/hip_rot_lut_launcher.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "device/hip_cost_identity.hpp"
@@ -598,6 +599,7 @@ struct PrefillGroupPlan {
 struct DevicePrefill::Impl : LayerTemps {
     PrefillOptions options;
     ds41::hip_routed_rot_lut::State routed_rot_lut;
+    ds41::k2::Experts k2;  // the batch forward's trellis routed bank (STRIX_DS41_K2_EXPERTS)
     bool external_moe_only = false;
     TargetModel model;
     Plan plan;
@@ -1178,7 +1180,7 @@ struct DevicePrefill::Impl : LayerTemps {
             return dev("blk." + std::to_string(layer) + "." + expert_kind_tensor(kind));
         };
         ds41::PrefillMoeWeights w;
-        w.external_slots = routed_rot_lut.replaces(layer);
+        w.external_slots = routed_rot_lut.replaces(layer) || k2.replaces(layer);
         if (!w.external_slots) {
             w.gate = weight("gate");
             w.up = weight("up");
@@ -1453,6 +1455,7 @@ namespace {
 // of the batch forward's expert slices. Standalone prefill owns its layout.
 bool skip_prefill_weight(const PrefillOptions& o, std::string_view name) {
     if (o.trellis != nullptr && o.trellis->replaced.contains(std::string(name))) return true;  // bound trellis site, no Q8_0 copy
+    if (o.k2_experts != nullptr && name.ends_with("_exps.weight")) return true;  // trellis routed bank, no GGUF bank
     return ds41::hybrid_rot_lut::skip_prefill_weight(o.hybrid_layers, o.hybrid_head != nullptr, name);
 }
 
@@ -1511,6 +1514,19 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         m.routed_rot_lut = options.hybrid_banks->share_banks(std::min(capacity, options.moe_chunk_rows));
         m.external_moe_only = m.routed_rot_lut.covers_layers(options.first_layer, options.layers);
     }
+    if (options.k2_experts) {
+        if (options.world != 1U || options.stream_experts || options.hybrid_banks ||
+            ::strix::moe_core::expert_gemm::override_from_env() == ::strix::moe_core::expert_gemm::Override::w4a4)
+            throw std::invalid_argument("ds41 prefill: the trellis routed bank (STRIX_DS41_K2_EXPERTS) is a one-node resident "
+                                        "partition without stream_experts, rot-lut banks or W4A4");
+        if (!options.k2_experts->covers_layers(options.first_layer, options.layers))
+            throw std::invalid_argument("ds41 prefill: the trellis routed bank does not cover the prefill's layers");
+        // Its own routed workspace: kRoutedPassRows rows per pass (a pass streams each routed expert once per
+        // kRowChunk of its rows; about 381 KB of split partials per (row, slot): 64 rows = 147 MiB at DS41); the MoE
+        // scratch keeps the configured window.
+        constexpr std::uint32_t kRoutedPassRows = 64U;
+        m.k2 = options.k2_experts->share(kRoutedPassRows);
+    }
     for (unsigned l = 0; l < options.layers; ++l)
         if ((l < options.hybrid_layers.size() && options.hybrid_layers[l]) != m.routed_rot_lut.replaces(l))
             throw std::invalid_argument("ds41 prefill: routed bank mask differs from the loaded partition");
@@ -1519,6 +1535,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
             const auto l = static_cast<unsigned>(step.layer);
             if (m.routed_rot_lut.replaces(l))
                 step.identity = std::string(ds41::hybrid_rot_lut::routed_identity(m.routed_rot_lut.layer_widths(l)));
+            else if (m.k2.replaces(l)) step.identity = m.k2.identity();
         }
     }
     m.file = std::make_unique<Mapped>(gguf);
@@ -1895,7 +1912,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     }
     m.rebuild_dense_classes();
     check(hipStreamSynchronize(m.stream), "setup");
-    if (!m.routed_rot_lut.active()) {  // W4A4 step tables at load (STRIX_DS41_W4A4_STEPS_AT_LOAD): before the warm-up, whose rows never reach the threshold
+    if (!m.routed_rot_lut.active() && !m.k2.active()) {  // W4A4 step tables at load (STRIX_DS41_W4A4_STEPS_AT_LOAD): before the warm-up, whose rows never reach the threshold
         const std::string why = m.prebuild_w4a4_steps([&m](std::uint32_t layer, const char* kind) {
             return m.dev("blk." + std::to_string(layer) + "." + expert_kind_tensor(kind));
         });
@@ -3091,11 +3108,23 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     const std::int8_t* routed_codes = nullptr;
     const float* routed_steps = nullptr;
     std::optional<PrefillStagedRawExchange> moe_input_exchange;
+    const char* baseline_value = ::strix::levers::raw("STRIX_DS41_BASELINE");
+    const bool baseline_run = baseline_value && std::strcmp(baseline_value, "1") == 0;
+    const bool skip_norm_sums = !baseline_run &&
+        strix::envcfg::flag("STRIX_DS41_PREFILL_SKIP_NORM_SUMS", false, strix::EnvFlagMatch::exact);
+    const bool overlap_input = !baseline_run && split && m.async_gather && m.task == nullptr && grp == nullptr && !m.options.timing &&
+                               strix::envcfg::flag("STRIX_DS41_PREFILL_OVERLAP_INPUT", false, strix::EnvFlagMatch::exact);
+    bool staged_on_comm = false;
     std::uint32_t moe_input_rows = 0;  // > 0: a staged MoE input is on the wire (rows of the message)
     // both ranks take the same path (staged_gather and the buffer size are the same on both): the same messages
     const auto begin_moe_input = [&](const Rows& R, std::uint32_t own0, std::uint32_t own_rows, std::uint32_t layer) {
         const std::uint32_t n = std::max(own_rows, Tp - local_of(peer, R.o0));
         const bool rotated = m.routed_rot_lut.replaces(layer);
+        // Fork after routing. Only the rotated path has a separate input image
+        // in the inactive residual. The shared expert reads the original A8.
+        const bool fork_input = rotated && overlap_input;
+        if (fork_input) start_gather();
+        const hipStream_t producer = fork_input ? m.comm_stream : st;
         const auto group = rotated ? 64U : 32U;
         const std::size_t p0 = local_of(peer, R.o0);
         const std::size_t offset = std::size_t{own0} * H;
@@ -3108,7 +3137,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             const auto size = std::size_t{own_rows} * H;
             if (own_rows)
                 check(hip_rot_lut325::stage_a8({own_rows, H, {m.x.p + offset, size}, {codes, size},
-                                                {steps, size / group}}, st), "stage routed input");
+                                                {steps, size / group}}, producer), "stage routed input");
             routed_codes = codes;
             routed_steps = steps;
         } else {
@@ -3124,14 +3153,15 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         const std::size_t bytes = std::size_t{n} * pf.stride * 4U;
         auto* send = m.staged_gather && m.pack && n > 0U ? static_cast<std::uint32_t*>(prefill_wire.send_staging(bytes)) : nullptr;
         if (send == nullptr) {
-            start_gather();
+            if (!fork_input) start_gather();
             if (rotated) exchange_fields(fields, own_rows, Tp - local_of(peer, R.o0), layer);
             return;
         }
-        hipLaunchKernelGGL(pack_rows_kernel, dim3(n), dim3(256), 0, st, pf, send);
+        hipLaunchKernelGGL(pack_rows_kernel, dim3(n), dim3(256), 0, producer, pf, send);
         check(hipGetLastError(), "pack rows");
-        moe_input_exchange.emplace(prefill_wire, st, send, bytes,
+        moe_input_exchange.emplace(prefill_wire, producer, send, bytes,
             dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), layer, ++exchange_seq});
+        staged_on_comm = fork_input;
         moe_input_rows = n;
     };
 
@@ -3676,7 +3706,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
             }
             v.codes = (q ? m.qcodes.p : m.xcodes.p) + std::size_t{r0} * n;
             v.deltas = (q ? m.qdeltas.p : m.xdeltas.p) + std::size_t{r0} * n / 32U;
-            v.sums = (q ? m.qsums.p : m.xsums.p) + std::size_t{r0} * n / 32U;
+            // Neither Q8_0 dense nor expert inputs consume the signed group sums.
+            if (!skip_norm_sums) v.sums = (q ? m.qsums.p : m.xsums.p) + std::size_t{r0} * n / 32U;
             v.a8_stride = n;
             if (m.fast_at(q ? 4U : 3U, layer)) {
                 auto& b = q ? m.qr16 : m.x16;
@@ -4821,6 +4852,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 const bool w4a4_full = use_w4a4 && w4a4_layer[layer] == ds41::w4a4_cache::kRouteFull;
                 const bool external = w.external_slots || use_w4a4;
                 const ds41::PrefillMoe::SlotPass slot_pass = [&](const ds41::PrefillMoeInputs& piece, void*) {
+                    if (w.external_slots && m.k2.replaces(layer)) {  // one node: the F32 rows, passes of the bank's rows
+                        m.k2.enqueue(layer, piece.source_rows, piece.ids, moe.raw_slots(), piece.rows, w.limit, st);
+                        return;
+                    }
                     if (w.external_slots) {
                         // Split rows already carry the same staged input as decode.
                         const auto capacity = m.routed_rot_lut.capacity();
@@ -4900,6 +4935,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         in.deltas = routed_steps;
                     }
                     if (moe_input_rows > 0U) {  // staged at the router: already on the wire
+                        // Local routed codes and scales must also be ready on st.
+                        if (staged_on_comm) join_gather();
                         const auto* recv = static_cast<const std::uint32_t*>(moe_input_exchange->finish(st));
                         hipLaunchKernelGGL(unpack_rows_kernel, dim3(moe_input_rows), dim3(256), 0, st, moe_input_pack, recv);
                         check(hipGetLastError(), "unpack rows");

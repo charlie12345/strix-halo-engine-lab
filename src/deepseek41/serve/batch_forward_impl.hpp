@@ -38,6 +38,7 @@
 #include "strix/ds41_head_rows.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
 #include "strix/hip_ds41_routed_rot_lut.hpp"
+#include "strix/hip_ds41_k2_experts.hpp"
 #include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/hip_ds41_attention.hpp"
 #include "strix/hip_ds41_expert_tp.hpp"
@@ -273,6 +274,9 @@ struct BatchForward::Impl {
     // Routed expert replacement on pair banks (rot-lut275 / rot-lut325, uniform or intra-layer mixed gate/up vs down):
     // replaced layers skip incumbent _exps.weight allocations at plan time and dispatch the shared pair walks.
     ds41::hip_routed_rot_lut::State routed_rot_lut;
+    // STRIX_DS41_K2_EXPERTS=1 + STRIX_DS41_K2_PACK (lever decode_k2_experts; default off, world 1): the routed experts of
+    // every layer run the EXL3 trellis pack (K2, K1 or a per-matrix K2+K1 mix); their _exps.weight banks are never loaded.
+    ds41::k2::Experts k2;
     std::shared_ptr<const strix::weight::hybrid_rot_lut::Overlay> prefill_overlay;
     // The slices of a head step that went to head_rows.
     [[nodiscard]] std::size_t head_row_slices() const noexcept {
@@ -401,11 +405,8 @@ struct BatchForward::Impl {
     // rank 1 no longer waits for its own storage). The other direction of the exchange carries nothing that is used.
     // half_other is free between combines; startup agreement checks the complete payload fits on both ranks.
     bool engram_from_lead = false;
-    Dev<float> half_own, half_other;  // [R x H half sum][R x H/2 split shared down rows]
-    Dev<std::uint8_t> shx_own, shx_other;  // split shared expert: A8 activation halves [codes R x I/2][deltas]
-    // world 2, the shared expert (same kernels and bits in every form): 0 before the routed experts (default), 1 between
-    // the start and the finish of the half-sum exchange, 2 split by intermediate rows over the ranks (DeviceForward's
-    // split_shared). STRIX_DS41_BATCH_SHARED=overlap|split.
+    Dev<float> half_own, half_other;  // R x H, including the local shared partial in split mode
+    // 0 replicated, 1 replicated with overlap (default), 2 intermediate-axis TP (different reduction order).
     int shared_mode = 0;
     // world 2: while an exchange travels, read ahead the weights of the next steps (at most prefetch_bytes) so they
     // come from the MALL afterwards. STRIX_DS41_BATCH_PREFETCH=MB (0 off, default).

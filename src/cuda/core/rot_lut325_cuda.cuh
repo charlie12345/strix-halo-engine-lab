@@ -107,17 +107,24 @@ struct Warp32Of {
     using Format = typename Tables::Format;
     template<class E>
     static bool supports_imma(const rl::device::WalkA8& w) {
-        if (w.rows % 8 || w.lane_shift < 4) return false;
-        static std::atomic<int> supported[64][2]{};
+        // Four-lane projections have one complete reduction per warp.
+        // Keep smaller groups and ragged four-lane banks on the panel walk.
+        const bool single = E::kMatrices == 1 && w.lane_shift == 2 && w.rows % 16 == 0;
+        if (w.rows % 8 || (!single && w.lane_shift < 4)) return false;
+        static std::atomic<int> supported[64][3]{};
         int device = -1;
         if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) return false;
-        auto& entry = supported[device][w.lane_shift == 5];
+        auto& entry = supported[device][single ? 2 : (w.lane_shift == 5)];
         int value = entry.load(std::memory_order_relaxed);
         if (!value) {
             cudaFuncAttributes attr{};
-            const auto status = w.lane_shift == 4
-                ? cudaFuncGetAttributes(&attr, imma_walk<Warp32Of, E, 16>)
-                : cudaFuncGetAttributes(&attr, imma_walk<Warp32Of, E, 32>);
+            const auto status = [&] {
+                if constexpr (E::kMatrices == 1)
+                    if (single) return cudaFuncGetAttributes(&attr, imma_walk<Warp32Of, E, 4, true>);
+                return w.lane_shift == 4
+                    ? cudaFuncGetAttributes(&attr, imma_walk<Warp32Of, E, 16>)
+                    : cudaFuncGetAttributes(&attr, imma_walk<Warp32Of, E, 32>);
+            }();
             if (status != cudaSuccess) return false;
             value = attr.binaryVersion >= 80 ? 1 : -1;
             entry.store(value, std::memory_order_relaxed);
@@ -131,6 +138,21 @@ struct Warp32Of {
         // Reuse the grid and burst planned with the cached SM count in launch_walk_a8.
         rl::device::walk_a8<SparseWalk<Warp32Of>, E, 4><<<grid, 128, 0, stream>>>(w);
         if (const auto err = cudaGetLastError(); err != cudaSuccess) return err;
+        // Exchange the second 16-pair fragment for a second N fragment.
+        // Keep the 8-column schedule for banks with a ragged N=16 tail.
+        if (w.rows % 16 == 0) {
+            grid.x = w.rows / 16;
+            grid.z = 2;
+            if constexpr (E::kMatrices == 1) {
+                if (w.lane_shift == 2) {
+                    imma_walk<Warp32Of, E, 4, true><<<grid, 32, 0, stream>>>(w);
+                    return cudaGetLastError();
+                }
+            }
+            if (w.lane_shift == 4) imma_walk<Warp32Of, E, 16, true><<<grid, 128, 0, stream>>>(w);
+            else imma_walk<Warp32Of, E, 32, true><<<grid, 256, 0, stream>>>(w);
+            return cudaGetLastError();
+        }
         grid.x = w.rows / 8;
         grid.z = 2;
         if (w.lane_shift == 4) imma_walk<Warp32Of, E, 16><<<grid, 128, 0, stream>>>(w);

@@ -137,9 +137,25 @@ struct PairList {
     const std::uint32_t* rows{};
     unsigned groups{}, pairs{};
     bool pair_inputs{};
+    // Optional distinct destination indices in [0, pairs), one per live pair.
+    const std::uint32_t* output_slots{};
 };
 
+// Estimate multiplicity from the pair capacity, common to gate/up and down.
+// Device-side compaction can leave fewer live pairs.
+[[nodiscard]] constexpr bool prefer_m16(unsigned pairs, unsigned experts) noexcept {
+    return pairs < 16ULL * experts;
+}
+
 inline constexpr unsigned kWmmaChunk = 32U;
+
+// Bound the private prompt workspace independently of decode. A descriptor
+// covers at most one WMMA tile, not an entire prompt window.
+[[nodiscard]] constexpr unsigned prefill_window_rows(unsigned rows, unsigned cap = 256U) noexcept {
+    const unsigned limit = cap == 512U || cap == 1024U || cap == 2048U || cap == 4096U ? cap : 256U;
+    return rows < limit ? rows : limit;
+}
+
 
 // One walk of one bank (matrices == 1: raw projections) or of a gate and
 // an up bank of the same shape (matrices == 2: the family's activation of
@@ -156,6 +172,7 @@ struct BasicWalkA8Launch {
     std::span<float> out;
     PairList pairs;
     unsigned chunk = 1;
+    bool allow_imma = true;  // CUDA wide walk can retain its register panel for controlled comparisons.
 
     [[nodiscard]] bool valid(unsigned matrices) const noexcept {
         if (!shape.bytes() || !input_rows || (chunk != 1 && chunk != 4 && chunk != kWmmaChunk) || !matrices || matrices > 2)

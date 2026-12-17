@@ -44,6 +44,7 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 SITE_TIERS = {
     # DS41 device-gated FILE placement and scheduling, opt-in at open.
     "STRIX_DS41_COHORT_DYNAMIC_DRAFT_GATE": "exact",
+    "STRIX_DS41_PREFILL_OVERLAP_ENGRAM": "exact",
     "STRIX_DS41_PREFILL_OVERLAP_INPUT": "exact",
     "STRIX_DS41_PREFILL_SKIP_NORM_SUMS": "exact",
     "STRIX_DS41_TIER_DISK_QUEUE_ADAPT": "exact",
@@ -81,7 +82,8 @@ SITE_TIERS = {
     "STRIX_F16_Q8A8_ROWS4": "exact",
     "STRIX_F16_Q8A8_COLFAST": "exact",
     # docs/engine/shared-cores.md: the 32-k weight and A stages of the staged forms (30,720 bytes of LDS; value 2 issues
-    # the next stage's loads after the WMMAs) and the per-launch grid rule; the same loads, decodes and chains. Default off.
+    # the next stage's loads after the WMMAs); default off. COLFAST_AUTO selects the grid per launch (default on unless
+    # COLFAST is set). Both keep the same loads, decodes and chains.
     "STRIX_F16_Q8A8_STAGE32": "exact",
     "STRIX_F16_Q8A8_COLFAST_AUTO": "exact",
     # docs/engine/shared-cores.md: the 64-k kRows4 form with the next stage's loads issued with no branch around them
@@ -138,6 +140,17 @@ SITE_TIERS = {
     "STRIX_DS41_DSPARK_CHAIN2_COSTS": "exact",
     # docs/engine/prefill/glm-wire-bf16.md: BF16 prefill AG/RS, FAST / TURBO default on the pair; EXACT refuses it.
     "STRIX_GLM_PF_WIRE_BF16": "fast",
+    # Draft HIP prefill arms. Tier eligibility only, all default off.
+    "STRIX_DS41_FAST_ROUTER_WMMA": "fast",
+    "STRIX_DS41_FAST_PROJECTION_WMMA": "fast",
+    "STRIX_DS41_FAST_SINGLE_OB": "fast",
+    "STRIX_DS41_FAST_HC_BF16": "fast",
+    "STRIX_DS41_FAST_FULL_PEER_LEAD": "fast",
+    "STRIX_DS41_FAST_HALF_BF16": "fast",
+    "STRIX_DS41_FAST_DENSE_A8": "fast",
+    "STRIX_DS41_FAST_SHARED_A8": "fast",
+    "STRIX_DS41_FLASH_POST_HEAD": "fast",
+    "STRIX_ATTN_FLASH_SAME_KV": "exact",
     # docs/engine/prefill/moe-swiglu-h.md: FP16 SwiGLU h with a per-(row, slot, tile) exponent; image words differ from
     # EXACT only below the FP16 normal range (tests/moe_core/swiglu_h_tiles_host_test.cpp). Default off.
     "STRIX_QPF2K_MOE_H_FP16": "fast",
@@ -299,6 +312,7 @@ SITE_TIERS = {
     # docs/engine/hybrid-rot-lut-overlay.md, include/strix/weight/hybrid_rot_lut_overlay.hpp. Opt-in candidate arm
     # (unset: off). The pack and its parameters are listed at the lowest tier that admits a pack without the explicit
     # opt-in (a 6-bit pack under FAST; tier_refusal() refuses a 4-bit entry below TURBO and everything under baseline).
+    "STRIX_HYBRID_ROT_LUT_VERIFY": "exact",
     "STRIX_HYBRID_ROT_LUT_PACK": "fast",
     "STRIX_HYBRID_ROT_LUT_CHECKPOINT": "fast",
     "STRIX_HYBRID_ROT_LUT_PACK_ID": "fast",

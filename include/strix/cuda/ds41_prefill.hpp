@@ -98,6 +98,7 @@ struct CudaPrefillOptions {
     // routed-expert weights: every tier file, slots 0, no expert streamer, expert_tp, prompt sweep or routed_overlay.
     // In run() the shared expert is already in site.shared (shared_expert empty, no join) and the hc fields are null.
     std::function<void(const CudaMoeSite&)> routed_site;
+    bool routed_site_owns_workspace = false;  // bounded runs only: omit the unused GGUF MoE scratch
     bool routed_site_graphs = false;     // routed_site enqueues only capturable work that stays valid across replays
     std::uint32_t routed_site_epoch = 0;
     bool lean_state = true;                        // decode_only: Dmax rows and a 136 + Dmax ring; false restores original state
@@ -419,6 +420,8 @@ struct CudaStepIo {
     // Once per execution (including graph replay), outside capture. Allows a
     // device-gated provider to fence even an incomplete sequence of segments.
     std::function<void(cudaStream_t)> before_segments, after_segments;
+    // Outside capture, immediately before the final target row is downloaded.
+    std::function<void(float*, unsigned, cudaStream_t)> transform_last_row;
     session::EmbedSplice embeds{};  // relative to this window
 };
 

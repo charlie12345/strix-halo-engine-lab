@@ -19,7 +19,11 @@ struct WindowView {
     std::uint32_t rows, capacity;
     std::uint8_t* ring;           // capacity x 528
 };
+// Local prefill rows may be discontiguous. Positions must be unique modulo capacity.
+void enqueue_window_slab(const WindowView& v, std::uint16_t* mirror, hipStream_t stream);
 void enqueue_window_write(const WindowView& v, hipStream_t stream);
+// Bulk form for prefill: arbitrary row count <= capacity (same window_write_kernel, one block per row).
+void enqueue_window_write_bulk(const WindowView& v, hipStream_t stream, std::uint16_t* mirror = nullptr);
 
 struct CompressView {
     std::uint32_t ratio, rows;
@@ -38,6 +42,8 @@ struct CompressView {
     std::uint8_t* idx_cache;      // entries of 68 B
 };
 void enqueue_compress(const CompressView& v, hipStream_t stream);
+// Bulk form for prefill: arbitrary row count (same compress_kernel; caller guarantees ratio-2 pair contiguity).
+void enqueue_compress_bulk(const CompressView& v, hipStream_t stream);
 // STRIX_DS41_COMPRESS_AHEAD=1 (default off): the index key weights of each thread are read three 64-weight steps ahead,
 // the first ones before the latent barrier; the same chains, the same bytes. Tests: 0 off, 1 on, -1 the environment.
 void set_compress_ahead(int mode);
@@ -66,7 +72,7 @@ struct IndexView {
     // Callers set it only when the pool is a strict subset (count > cand_blocks x block_size): otherwise every block is one.
     const std::uint32_t* candidates = nullptr;
     std::uint32_t block_size = 0;
-    bool tensor_scores = false;  // FAST BF16 score path, only without a candidate mask
+    bool tensor_scores = false;  // FAST BF16 score path, optionally filtered by candidate blocks
 };
 inline constexpr unsigned kIdxPrepBytes = (kIdxHeads * 32 + kIdxHeads * 4 + kIdxHeads) * 4;
 void enqueue_index_scores(const IndexView& v, hipStream_t stream);
@@ -166,6 +172,8 @@ struct KeyMirrorView {
     bool window;                  // false: entries [0, count)
 };
 void enqueue_attention_flash_mirror(const KeyMirrorView& v, hipStream_t stream);
+// Null partial selects the fused single-fetch epilogue. With a complete A8 destination,
+// o may be null when the consumer reads only codes, deltas and sums.
 void enqueue_attention_flash_prefill(const AttentionView& v, hipStream_t stream);
 // Benchmarks only: chunks per block (1, 2 = default, 5, 10), an ablation mask (0 = none; see the kernel; non-zero = wrong
 // results) and heads per block (16 = default, 32 where the call's heads allow it: measured slower, kept for benchmarks).

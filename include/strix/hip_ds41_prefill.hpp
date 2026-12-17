@@ -69,9 +69,16 @@ void enqueue_build_prefill_expert_assignments(const std::uint32_t* ids, std::uin
                                   std::uint32_t split, std::uint32_t batch_rows, const PrefillExpertAssignmentsBuffers& out, void* stream,
                                   std::uint32_t first = 0, std::uint32_t end = 0);
 
+// One immutable layer on the owning prefill stream. Overflow belongs to the image, not the row scratch.
+struct RouterImage {
+    std::uint16_t* data;
+    unsigned* overflow;
+    const void* source = nullptr;
+    bool source_bf16 = false;
+};
 // Router of T rows (any count): the decode router's declared arithmetic per row (RouterView of
 // hip_ds41_formats.hpp: scores, ids and weights of every row equal enqueue_router's bitwise).
-void enqueue_prefill_router(const RouterView& view, void* stream);
+void enqueue_prefill_router(const RouterView& view, void* stream, RouterImage* image = nullptr, unsigned* flags = nullptr);
 [[nodiscard]] PrefillExpertAssignmentsView prefill_expert_assignments_view(const PrefillExpertAssignmentsBuffers& buffers, std::uint32_t rows, std::uint32_t top_k,
                                                     std::uint32_t experts, std::uint32_t batch_rows);
 
@@ -168,6 +175,7 @@ struct PrefillMoeWeights {
     // down product is the declared 36-group product bit for bit.
     std::uint32_t down_width = 0;
     float limit = 10.0F;
+    float* borrowed_raw = nullptr;  // external-only, rebound to the inactive residual at each layer
     bool external_slots = false;  // external slot producer owns all three projections
     [[nodiscard]] bool valid_source() const noexcept {
         return external_slots ? !gate && !up && !down : gate && up && down;
@@ -227,10 +235,12 @@ public:
     // set [peer; own], in chunks of chunk_rows rows: one route build and one expert pass per chunk, then the half sums of
     // the chunk's peer rows (into out_peer[row]) BEFORE those of its own rows (into out_own[row]); peer_done (optional)
     // is recorded on the stream right after the last peer row's half sum, so their send can start there. Every row
-    // gets the same bits as enqueue_half on its own set. Inputs are copied into scratch kept by this object.
+    // gets the same bits as enqueue_half on its own set. Contiguous single-window inputs bypass scratch.
+    // on_peer_ready runs once after the peer event is queued and before any local reduction.
     // slot_pass (optional): the expert pass of each joint chunk is that routed pass instead of this class's (half_from_slots).
     void enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillMoeInputs& own, std::uint32_t half, float* out_peer,
-                            float* out_own, void* stream, void* peer_done = nullptr, const SlotPass* slot_pass = nullptr);
+                            float* out_own, void* stream, void* peer_done = nullptr, const SlotPass* slot_pass = nullptr,
+                            const std::function<void()>* on_peer_ready = nullptr);
     // Selector between the decode window kernels (batches of 8 entries) and the WMMA kernels (batches of 16), the same
     // declared products, so the same bits. Default (STRIX_DS41_PREFILL_SELECT=hist): per owned expert, from its real
     // entry count in the chunk: at most window_mean entries -> window kernels, else WMMA; both run in the chunk. "mean":

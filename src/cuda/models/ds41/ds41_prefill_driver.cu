@@ -468,15 +468,10 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return epochs_.run().io_seconds;
     }
-    [[nodiscard]] double wait_seconds() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return wait_seconds_;
-    }
     [[nodiscard]] std::size_t device_bytes() const { return device_bytes_; }
     [[nodiscard]] std::size_t resident_bytes() const { return resident_bytes_; }  // resident layers (device_bytes - slots)
     [[nodiscard]] std::size_t pinned_bytes() const { return pinned_bytes_; }
     [[nodiscard]] std::size_t slot_count() const { return slots_.size(); }
-    [[nodiscard]] std::uint64_t layer_bytes() const { return layer_bytes_; }
 
 private:
     static constexpr std::size_t kStaging = 4, kStagingBytes = std::size_t{64} << 20;
@@ -1627,7 +1622,7 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     }
 
     // buffers
-    const std::size_t H = c.hidden_size, MC = o.moe_chunk_rows;
+    const std::size_t MC = o.moe_chunk_rows;
     const std::size_t buffers0 = device_buffer_bytes();
     alloc_run_buffers(m);
     // the routed scratch: run()'s chunks, or only the decode rows (decode_only: no run buffers)
@@ -1640,8 +1635,10 @@ CudaPrefill::CudaPrefill(const std::filesystem::path& gguf, const CudaPrefillOpt
     da.inter = c.moe_intermediate_size;
     da.cand_stride = m.seq0().attn->cand_stride();
     da.expert_tp = o.expert_tp;
-    da.moe_workspace = std::max(moe_layer_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape),
-                               o.fast_moe ? moe_fast_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape) : std::size_t{0});
+    // Bounded runs cannot step or substitute a different site. Keep raw for the external combine.
+    if (!(o.pass_rows && o.routed_site && o.routed_site_owns_workspace))
+        da.moe_workspace = std::max(moe_layer_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape),
+                                    o.fast_moe ? moe_fast_workspace_bytes(static_cast<std::uint32_t>(MR), m.moe_shape) : std::size_t{0});
     const auto decode_alloc = at::decode_allocations(da);
     if (!m.core->buffers().shared_storage) m.raw.resize(decode_alloc.bytes("raw") / sizeof(float));
     if (o.expert_tp) m.raw1.resize(decode_alloc.bytes("raw1") / sizeof(float));
@@ -4869,6 +4866,8 @@ CudaStepResult CudaPrefill::step(std::span<const std::uint32_t> tokens, const Cu
     // Outside capture, so the same graph serves either download policy. Keep
     // device_ms bounded by done and wait once for the last requested output.
     if (want_logits) {
+        if (io.transform_last_row)
+            io.transform_last_row(b.logits.get() + std::size_t{R - 1U} * V, V, st);
         const float* src = want_all_logits ? b.logits.get() : b.logits.get() + std::size_t{R - 1U} * V;
         const std::size_t copy_bytes = want_all_logits ? std::size_t{R} * V * 4U : std::size_t{V} * 4U;
         if (o.routed_overlay && o.decode_graphs) store_mapped(D.logits.get(), src, copy_bytes, st);

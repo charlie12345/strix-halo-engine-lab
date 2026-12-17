@@ -22,16 +22,35 @@ require a restart. Native bitwise identity and timing are pending.
 - `STRIX_ROT_LUT_WMMA_M16=split-auto` tries split only for compacted walks
   with more than 32 pair slots per bank expert, 2 to 16 lanes and pipeline
   off. Otherwise it selects the same path as `1`. Capacity estimates
-  multiplicity without a device readback. This experimental threshold
+  local multiplicity using the fraction of experts resident on this rank.
+  Tensor-parallel banks retain the full pair count. This experimental threshold
   has no device qualification.
+- `STRIX_ROT_LUT_WMMA_M16=bm64` opts into 64-row compact descriptors
+  at every pass size. Each expert descriptor with 1–16 pairs uses M16.
+  Descriptors with 17–64 pairs use cooperative HIP integer WMMA unpack
+  for eligible Down shapes. Balanced cuts keep larger experts out of
+  the short list. Down requires four buckets and a multiple
+  of 64 outputs, or two buckets and a multiple of 128 outputs. Gate/up
+  and ineligible WMMA walks use M16. The candidate prefetches independently
+  of the pipeline switch. Restart to change modes. Device identity and
+  performance qualification are pending.
+- `STRIX_ROT_LUT_WMMA_M16=bm64-gu` retains the `bm64` descriptor and Down
+  policy and adds cooperative gate/up for the same compacted regime.
+  Four waves per matrix share the activation tile in passes of up to
+  32 rows. With 16 buckets (including 5120 input columns), the block
+  requires a multiple of 16 outputs. With four or two buckets it
+  requires a multiple of 32 or 64 outputs respectively.
+  Other gate/up shapes retain the `bm64` fallback. Restart to switch.
+  Native bitwise identity and performance qualification remain pending.
 - `STRIX_ROT_LUT_WMMA_M16=split` assigns two waves per K bucket to
   the two halves of a 32-row tile. Both consume a single decoded weight
   panel in LDS. This applies to 2, 4, 8 and 16 lane buckets with pipeline
   off. Other shapes and pipeline mode use the original M32 path. Longer
   groups still need another panel per 32 rows. Compare against `1` and
   `0` with the same window and arithmetic.
-- `STRIX_ROT_LUT_PREFILL_ROWS=512` raises the private prompt workspace limit
-  from 256 to 512 rows. The other experimental caps are `1024`, `2048` and `4096`.
+- The rotated prompt workspace defaults to 2048 rows when both prompt
+  capacity and the MoE chunk admit 4096 rows, otherwise 256 rows.
+  `STRIX_ROT_LUT_PREFILL_ROWS` accepts 256, 512, 1024, 2048 or 4096.
   The memory estimate uses the same limit. This can
   increase peak memory or reduce the admitted prompt capacity. Set to `256`
   to restore the original bound. The startup line `ds41 rot-lut prefill`
@@ -40,13 +59,31 @@ require a restart. Native bitwise identity and timing are pending.
   `moe-window` check even though automatic mode also resolves to 4096.
   Check the request route after both ranks vote.
 
+With full external coverage the automatic joint pass requires at most
+1024 combined peer and local layer rows and must fit the bank and task
+window. Wider layers send peer half sums before processing local rows.
+`STRIX_DS41_PREFILL_JOINT=1` requests a joint pass subject to capacity.
+Set it to `0` to restore the ordinary prompt and layer threshold policy. Raw slots use the inactive residual when possible,
+then the compact layer arena. Startup reports net slot bytes saved against a
+separate allocation and the bytes deferred until group flash attention runs.
+The group admission estimate still reserves all members.
+
+Single-node HIP trellis prefill requests 512 rows by default.
+`STRIX_DS41_K2_PREFILL_ROWS` sets the requested limit from 64 to 1024.
+Restart to change it. Prompt capacity, the MoE window and available memory
+can reduce it. The startup line reports the admitted width. Use 64 for the
+reference comparison. Wider passes retain eight-row expert tiles and are
+pending device parity and throughput checks.
+
 Split prefill stages the signed rotated A8 input before the shared expert.
 The gather carries one FP32 step per 64 codes plus route IDs and weights.
 When all layers use external banks, a requested joint pass must fit the
 private window and the task chunk. Otherwise peer and own rows run separately.
 Both forms write down projections to the original route slots before reduction.
-Below 64 rows the untiled dot4 walk can borrow the batch CSR with
-`STRIX_DS41_ROT_LUT_REUSE_ROUTES=1`. Tile selection leaves the reduction order intact.
+With `STRIX_DS41_ROT_LUT_REUSE_ROUTES=1`, the untiled dot4 walk can borrow
+the batch CSR below 64 rows. BM64 can reuse the same row and slot arrays
+at larger batch sizes and derive its descriptors and M16 list on device.
+Tile selection leaves the reduction order intact.
 
 ### Routed D1 and replay benchmark
 
@@ -323,22 +360,26 @@ prompts in one device prefill pass and verify up to 16 target rows in one
 forward. Each request still has an eight-row window limit. When the discovered
 DSpark asset is present, the scheduler budgets its proposals against those
 same target rows. Use `--no-dspark` to compare plain decode at the same width.
-The cooperative two-rank draft (`STRIX_DS41_DSPARK_COOP`) belongs to the native
-route (`--serve-route native`) with a drafter on each rank. The cohort route
-drafts every slot on its owner rank, so it reports the switch as not effective:
-the startup line `cohort DSpark coop requested R effective 0 reason=...`,
-`cohort_speculation.cooperative` in `/v1/capabilities` and `dspark_cooperative`
-in `--print-effective-config` carry requested, effective and the reason, an
-explicit `STRIX_DS41_DSPARK_COOP=1` is recorded as a declined setting, and the
-pair hello and worker identity carry the effective value.
-For the same reason a cohort rank allocates drafter contexts and kept-row
-staging only for the slots it owns: with a drafter on each rank that is half
-the slots per rank (rank 0 holds the extra one of an odd count), and a rank
-that owns no slot loads no drafter. The startup line
-`cohort DSpark contexts N of S slots`, the drafter residency used by step
-admission and `dspark_contexts` in the describe memory rows state the count.
-The native route keeps one context per slot on every drafting rank, because a
-cooperative draft and the peer's commits address any slot there.
+With a drafter on both ranks, native cooperative drafting splits the draft
+head. Cohort lane speculation also splits routed experts when cooperation is
+enabled (the default). With `--serve-route cohort --slots 8 --dspark-ranks 2`
+and a DSpark asset, each rank keeps eight contexts and their kept-row staging.
+Rank 0 loads routed experts 0–63 and rank 1 loads 64–127. Each evaluates half
+the draft head. The live drafting limit still applies to each round.
+
+Check for `cohort DSpark EP2` and `effective 1` on both ranks. The pair hello
+and worker identity include the effective setting. Inspect
+`cohort_speculation.cooperative` in `/v1/capabilities`, `dspark_cooperative`
+in `--print-effective-config` and `dspark_contexts` in each memory row.
+These fields describe admission. Two-rank device identity remains to be verified.
+
+Set `STRIX_DS41_DSPARK_COOP=0` on both ranks for owner-local cohort drafting.
+Each drafting rank then loads all routed experts and keeps contexts only for
+its slots (four each at eight slots with two drafters). With one drafter,
+rank 0 owns all slots. A rank with no owned slots loads no drafter.
+Both modes borrow the target embedding only when it provides the base tensor.
+A replacement embedding requires a separate base copy for DSpark.
+
 Sampled rows of the cohort route are decided one collective call per row by
 default. `STRIX_DS41_COHORT_SAMPLE_BATCH=1` on both ranks batches a round's
 sampled rows and each sampled window into one gather, one sampler call and one

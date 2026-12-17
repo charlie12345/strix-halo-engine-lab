@@ -182,13 +182,23 @@ void stage_cases() {
         const DeviceStage stage(rows, k);
         stage.run(dx.span());
         stage.expect(host_stage(x, k), "K=" + std::to_string(k));
+        for (unsigned live : {0U, 3U}) {
+            const DeviceStage compact(rows, k);
+            const Buffer<std::uint32_t> begins(std::vector<std::uint32_t>{0U, live});
+            const Buffer<std::uint32_t> count(std::vector<std::uint32_t>{live ? 1U : 0U});
+            ok(gpu::stage_a8({rows, k, dx.span(), compact.code_span(), compact.step_span(), begins.data(), count.data()}, nullptr));
+            auto expected = host_stage(x, k);
+            std::fill(expected.codes.begin() + live * k, expected.codes.end(), std::int8_t{-77});
+            std::fill(expected.steps.begin() + live * k / rl::kGroup, expected.steps.end(), kGuard);
+            compact.expect(expected, "compact stage");
+        }
     }
 }
 
 // One walk against the host statement: every pair p of `ids` (row-major [inputs, top]) on expert ids[p].
 // direct: pair p is group p. Otherwise the expert-major lists. chunk: 1 or 4.
 // clamped: the gated walk with the clamped activation, on inputs large enough that both clamps act.
-void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigned chunk, bool gated, bool poison, bool clamped = false) {
+void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigned chunk, bool gated, bool poison, bool clamped = false, bool mixed = false) {
     const std::string what = "N=" + std::to_string(s.rows) + " K=" + std::to_string(s.columns) + " E=" + std::to_string(s.experts) +
                              " R=" + std::to_string(inputs) + " top=" + std::to_string(top) + (grouped ? " grouped" : " direct") +
                              " chunk=" + std::to_string(chunk) + (gated ? " gated" : "");
@@ -204,6 +214,10 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
     std::vector<std::uint32_t> ids(pairs);
     for (unsigned i = 0; i < pairs; ++i) ids[i] = (5U * i + i / top) % s.experts;
     if (grouped && pairs > 4) ids[3] = ids[1], ids[pairs - 1] = ids[1];  // an expert with several pairs
+    if (mixed) {
+        // Mean below 16, with adjacent groups on opposite sides of the cutoff.
+        for (unsigned i = 0; i < pairs; ++i) ids[i] = i < 16U ? 0U : (i < 33U ? 1U : 2U);
+    }
     if (poison) ids[pairs / 2] = s.experts;
     const Lists l = lists(ids, top, s.experts);
     std::vector<std::uint32_t> direct_rows(pairs);
@@ -242,6 +256,46 @@ void walk_case(rl::Shape s, unsigned inputs, unsigned top, bool grouped, unsigne
                                               static_cast<unsigned>(l.experts.size()) + 3U, pairs, false}
                                : rl::PairList{nullptr, dexperts.data(), nullptr, inputs == 1 ? nullptr : drows.data(), pairs, pairs, false},
                        chunk};
+    // Exercise the production device cuts, then compare both walks to the
+    // original expert-major host statement independent of descriptor boundaries.
+    const bool tiled = grouped && !poison && chunk == rl::kWmmaChunk &&
+                       strix::hip_rot_lut325::wmma_tile_rows() == 64U;
+    const unsigned cap = tiled ? std::min(pairs, s.experts + pairs / 64U) : 0U;
+    const Buffer<unsigned> ge(cap), gb(cap + 1U), routes(ids), cold(s.experts + 1U);
+    if (tiled) {
+        ok(strix::hip_rot_lut325::compact_pairs({routes.data(), pairs, top, 0U, s.experts, 64U,
+                                                 dcount.data(), ge.data(), gb.data(), drows.data(),
+                                                 nullptr, nullptr, cold.data()}, nullptr));
+        const auto shorts = cold.read();
+        unsigned short_count = 0;
+        const auto begins = gb.read();
+        const auto experts = ge.read();
+        unsigned group = 0;
+        for (unsigned e = 0; e < s.experts; ++e) {
+            const unsigned n = static_cast<unsigned>(std::count(ids.begin(), ids.end(), e));
+            if (n && n <= 16U) check(shorts[++short_count] == group, "wrong M16 group");
+            const unsigned tiles = (n + 63U) / 64U;
+            for (unsigned t = 0; t < tiles; ++t, ++group) {
+                check(group < cap && experts[group] == e, "wrong tiled expert");
+                const unsigned size = begins[group + 1U] - begins[group];
+                check(size == n / tiles + (t < n % tiles) && (size <= 16U) == (n <= 16U), "unbalanced pass");
+            }
+        }
+        check(dcount.read()[0] == group && begins[group] == pairs, "wrong tiled coverage");
+        check(shorts[0] == short_count, "wrong M16 count");
+        // A reused CSR must reproduce all active descriptors, including
+        // short indices shifted by cuts of earlier hot experts.
+        const Buffer<unsigned> active(l.count), reused_count(1U), re(cap), rb(cap + 1U), rc(s.experts + 1U);
+        ok(strix::hip_rot_lut325::tile_pairs({routes.data(), pairs, top, 0U, s.experts, 64U,
+                                              reused_count.data(), re.data(), rb.data(), drows.data(),
+                                              nullptr, nullptr, rc.data()},
+                                             active.data(), dexperts.data(), dbegins.data(), nullptr));
+        check(reused_count.read()[0] == group &&
+              std::equal(experts.begin(), experts.begin() + group, re.read().begin()) &&
+              std::equal(begins.begin(), begins.begin() + group + 1U, rb.read().begin()) &&
+              std::equal(shorts.begin(), shorts.begin() + short_count + 1U, rc.read().begin()), "reused CSR cuts");
+        a.pairs = {dcount.data(), ge.data(), gb.data(), drows.data(), cap, pairs, false, nullptr, 0U, cold.data()};
+    }
     {
         auto bad = a;  // refusals: a short output, a misaligned image, a chunk the kernels do not have
         bad.out = a.out.first(a.out.size() - 1);
@@ -529,7 +583,8 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
         const Buffer<float> fp_out(std::size_t{pairs} * inter), fp_scratch(std::size_t{pairs} * (inter + hidden) + 16), fp_y(std::size_t{rows} * hidden);
         std::vector<double> a8, fp, stages[6];
         const bool detail = rows >= 1024U && experts <= 512U;
-        const unsigned groups = detail ? std::min(pairs, experts + pairs / rl::kWmmaChunk) : 0U;
+        const unsigned tile_rows = strix::hip_rot_lut325::wmma_tile_rows();
+        const unsigned groups = detail ? std::min(pairs, experts + pairs / tile_rows) : 0U;
         const Buffer<std::uint32_t> group_count(1), ge(groups), gb(groups + 1U), gr(pairs), gi(pairs), gs(pairs);
         std::size_t touched = 0;
         for (unsigned s = 0; s < samples + 1; ++s) {
@@ -568,7 +623,7 @@ int bench(unsigned inter, unsigned hidden, unsigned experts, unsigned top, unsig
             if (detail) {
                 const auto reference = s ? std::vector<float>{} : w.out.read();
                 ok(hipEventRecord(t0, nullptr));
-                ok(strix::hip_rot_lut325::compact_pairs({di.data(), pairs, top, 0U, experts, rl::kWmmaChunk,
+                ok(strix::hip_rot_lut325::compact_pairs({di.data(), pairs, top, 0U, experts, tile_rows,
                     group_count.data(), ge.data(), gb.data(), gr.data(), gs.data(), gi.data()}, nullptr));
                 ok(hipEventRecord(t1, nullptr));
                 run_block(d, w, dx.span(), di.data(), dc.data(), &group_count, &ge, &gb, &gr, &gi,
@@ -665,8 +720,38 @@ int main(int argc, char** argv) try {
     block_case(128, 4096, 5, 41, 4, true, rl::kWmmaChunk, false);  // > 32 pairs/expert: multi-tile WMMA prefill
     for (unsigned rows : {15U, 16U, 17U, 31U, 32U, 33U, 48U})
         block_case(128, 5120, 1, rows, 1, true, rl::kWmmaChunk, false);
+    const bool bm64 = strix::hip_rot_lut325::bm64_mode(strix::hip_rot_lut325::wmma_tile_mode());
+    if (strix::hip_rot_lut325::wmma_tile_mode() == strix::hip_rot_lut325::kBm64GateUpMode) {
+        // One expert fixes the descriptor count for both pair formats.
+        for (unsigned count : {16U, 17U, 32U, 33U, 48U, 49U, 64U, 65U, 96U, 97U}) {
+            walk_case({64, 5120, 1}, count, 1, true, rl::kWmmaChunk, true, false);
+            walk_case({64, 2304, 1}, count, 1, true, rl::kWmmaChunk, false, false);
+            walks += 2;
+        }
+        // Compare raw gate/up outputs before requantization can hide a changed bit.
+        // One expert receives 65 rows, exercising two balanced passes.
+        for (unsigned columns : {384U, 768U, 5120U}) {
+            for (bool clamped : {false, true}) {
+                walk_case({128, columns, 1}, 65, 1, true, rl::kWmmaChunk, true, false, clamped);
+                ++walks;
+            }
+        }
+    }
+    if (bm64) {
+        // Carry both scans across a full wave and a partial wave.
+        walk_case({64, 768, 37}, 111, 1, true, rl::kWmmaChunk, false, false);
+        ++walks;
+        for (bool gated : {false, true}) {
+            walk_case({128, 768, 3}, 34, 1, true, rl::kWmmaChunk, gated, false, false, true);
+            ++walks;
+        }
+        // Both down layouts, with multiple cooperative passes.
+        for (unsigned inter : {384U, 768U})
+            block_case(inter, 3072, 2, 129, 1, true, rl::kWmmaChunk, false);
+    }
     window_case();
-    std::printf(STRIX_PAIR_TEST_NAME " moe PASS stage=4 walks=%u blocks=24 window=1 exact-bits guards refusals negative-control\n", walks);
+    std::printf(STRIX_PAIR_TEST_NAME " moe PASS stage=4 walks=%u blocks=%u window=1 exact-bits guards refusals negative-control\n",
+                walks, bm64 ? 26U : 24U);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, STRIX_PAIR_TEST_NAME " moe test: %s\n", e.what());

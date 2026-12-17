@@ -570,7 +570,10 @@ __device__ __forceinline__ void core(const float* x, unsigned in, unsigned nr, C
     store.run([&](auto& s) __attribute__((always_inline)) {
         // Pair store (the mode has put_pair): tile t and tile t + TC / 2 hold two products of the same outputs (for
         // example gate and up); open() sees tile t, put_pair gets both sums of the same lane slot. Same WMMA chains.
-        if constexpr (PairStoreMode<std::remove_cvref_t<decltype(s)>>) {
+        if constexpr (requires { s.put_wave(acc, tile_first, row0, nr, lane); }) {
+            static_assert(WaveTiles == 4U && RowTiles == 4U);
+            s.put_wave(acc, cblock * TC + tile_first, row0, nr, lane);
+        } else if constexpr (PairStoreMode<std::remove_cvref_t<decltype(s)>>) {
             static_assert(TC == WaveTiles && TC % 2U == 0U && RowTiles == 1U, "a pair store needs both halves in the same wave");
 #pragma unroll
             for (unsigned t = 0; t < TC / 2U; ++t) {

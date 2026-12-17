@@ -114,7 +114,12 @@ struct StageA8Launch {
     std::span<std::int8_t> codes;
     std::span<float> steps;
 
+    // Optional device CSR sentinel. Rows beyond begins[*count] are scratch.
+    const std::uint32_t* begins{};
+    const std::uint32_t* count{};
+
     [[nodiscard]] bool valid() const noexcept {
+        if ((begins == nullptr) != (count == nullptr)) return false;
         if (!rows || rows > 65535U || !columns || columns % kGroup) return false;
         const auto n = std::uint64_t{rows} * columns;
         return n <= SIZE_MAX && x.size() == n && codes.size() == n && steps.size() == n / kGroup &&
@@ -139,6 +144,14 @@ struct PairList {
     bool pair_inputs{};
     // Optional distinct destination indices in [0, pairs), one per live pair.
     const std::uint32_t* output_slots{};
+    // Routing population before expert partitioning. Zero means all experts are local.
+    unsigned routing_experts{};
+    // Optional device count followed by M16 group indices, at most one per local expert.
+    const std::uint32_t* short_groups{};
+
+    [[nodiscard]] constexpr unsigned expected_pairs(unsigned local) const noexcept {
+        return routing_experts > local ? static_cast<unsigned>(std::uint64_t{pairs} * local / routing_experts) : pairs;
+    }
 };
 
 // Estimate multiplicity from the pair capacity, common to gate/up and down.
@@ -148,13 +161,15 @@ struct PairList {
 }
 
 inline constexpr unsigned kWmmaChunk = 32U;
+inline constexpr int kDotBias = 0x4b400000;
+inline constexpr float kDotBiasFloat = 12582912.0F;
 
 // Direct walks have one pair per group. For compacted walks the host
 // knows capacity only. Avoid reading back device counts to select a tile.
-[[nodiscard]] constexpr bool split_candidate(bool compacted, unsigned pairs, unsigned experts,
+[[nodiscard]] constexpr bool split_candidate(bool compacted, unsigned expected_pairs, unsigned experts,
                                              unsigned lanes, bool pipeline) noexcept {
     return compacted && !pipeline && experts != 0U && lanes >= 2U && lanes <= 16U &&
-           pairs > std::uint64_t{kWmmaChunk} * experts;
+           expected_pairs > std::uint64_t{kWmmaChunk} * experts;
 }
 
 // Bound the private prompt workspace independently of decode. A descriptor
@@ -243,16 +258,17 @@ struct CompactPairsLaunch {
     const std::uint32_t* ids{};
     unsigned assignments{}, top_k{};
     unsigned first{}, end{};
-    unsigned tile_rows{};  // 0 for one group per active expert, kWmmaChunk (32) for WMMA tiles
+    unsigned tile_rows{};  // 0 for one group per active expert, 32 or balanced 64 for WMMA tiles
     std::uint32_t* count{};
     std::uint32_t* experts{};
     std::uint32_t* begins{};
     std::uint32_t* rows{};
     std::uint32_t* slots{};
     std::uint32_t* inverse{};
+    std::uint32_t* short_groups{};  // 64-row plan only, 1 + (end - first) words
 
     [[nodiscard]] bool valid() const noexcept {
-        return ids && assignments && top_k && end > first && (end - first) <= 512U &&
+        return (!short_groups || tile_rows == 64U) && ids && assignments && top_k && end > first && (end - first) <= 512U &&
                count && experts && begins && rows;
     }
 };

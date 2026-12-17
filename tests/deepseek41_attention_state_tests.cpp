@@ -1,3 +1,4 @@
+#include "strix/deepseek41_handoff.hpp"
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/ds41_attention.hpp"
@@ -180,6 +181,61 @@ int main() {
         std::mt19937 rng(41);
         const fs::path dir = fs::temp_directory_path() / ("ds41-state-test-" + std::to_string(rng()));
         fs::create_directories(dir);
+        namespace ho = strix::deepseek41::handoff;
+        const auto model = dir / "model.bin";
+        std::ofstream(model, std::ios::binary) << "abc";
+        const auto asset = ho::identify(std::string(64, 'a'), model, "file");
+        expect(asset.model == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "model SHA-256");
+        const auto path = (dir / "handoff.state").string();
+        for (const auto replay : {0U, 256U, 512U}) {
+            const auto prefix = random_state(768U - replay, rng);
+            auto ids = prefix.tokens;
+            ids.resize(768, 42U);
+            ho::save(path, prefix, ids, replay, asset);
+            const auto back = ho::load(path, ids, replay, asset);
+            expect(back.digest() == prefix.digest() && back.position == ho::cut(ids, replay) &&
+                   ids.size() - back.position == replay, "real prefix handoff");
+            const auto refuses = [&](unsigned rows, const ho::Identity& id) {
+                try { (void)ho::load(path, ids, rows, id); }
+                catch (const std::invalid_argument&) { return true; }
+                return false;
+            };
+            auto wrong = asset;
+            wrong.asset.front() = 'b';
+            expect(refuses(replay, wrong), "wrong assets");
+            wrong = asset;
+            wrong.model.front() = 'd';
+            expect(refuses(replay, wrong), "wrong model");
+            wrong = asset;
+            ++wrong.window_theta;
+            expect(refuses(replay, wrong), "wrong RoPE base");
+            wrong = asset;
+            wrong.yarn.factor *= 2;
+            expect(refuses(replay, wrong), "wrong YaRN scaling");
+            wrong = asset;
+            wrong.engram = "zero";
+            expect(refuses(replay, wrong), "wrong Engram mode");
+            expect(refuses(replay + 1U, asset), "wrong cut");
+            ids.back() ^= 1U;
+            expect(refuses(replay, asset), "wrong prompt");
+        }
+        {
+            const auto odd = random_state(129U, rng);
+            ho::save(path, odd, odd.tokens, 0, asset);
+            const auto back = ho::load(path, odd.tokens, 0, asset);
+            bool seen = false;
+            for (std::size_t i = 0; i < odd.layers.size(); ++i) {
+                if (!odd.layers[i].carry_valid) continue;
+                seen = true;
+                expect(back.layers.at(i).carry_valid && back.layers[i].carry == odd.layers[i].carry,
+                       "odd handoff preserves ordered KV and score carry");
+            }
+            expect(seen && back.digest() == odd.digest(), "odd direct decode handoff");
+            bool rejected = false;
+            try { (void)ho::cut(odd.tokens, 2U); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            expect(rejected, "unaligned replay rejected before export");
+        }
         for (const std::uint32_t position : {1U, 127U, 1001U, 70000U}) {
             const auto s = random_state(position, rng);
             const auto file = dir / ("s" + std::to_string(position) + ".state");

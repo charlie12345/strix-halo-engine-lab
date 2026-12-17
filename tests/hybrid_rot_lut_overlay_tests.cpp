@@ -5,6 +5,7 @@
 #include "glm/load/glm_hybrid_rot_lut.hpp"
 #include "minimax/engine/mm_hybrid_rot_lut.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/ds41_prefill.hpp"
 #include "strix/weight/hybrid_rot_lut_overlay.hpp"
 #include "strix/weight/pack_source.hpp"
 #include "strix/weight/rot_lut_auto_plan.hpp"
@@ -188,6 +189,11 @@ void test_request() {
               r.exact_opt_in && r.tier == hy::Tier::fast,
           "every switch parsed");
     const hy::Request plain = hy::request_from(lookup({{hy::kPackEnv, "p"}}));
+    check(plain.trust_local_trailer &&
+              hy::request_from(lookup({{hy::kPackEnv, "p"}, {hy::kVerifyEnv, "0"}})).trust_local_trailer &&
+              !hy::request_from(lookup({{hy::kPackEnv, "p"}, {hy::kVerifyEnv, "1"}})).trust_local_trailer &&
+              throws_invalid([] { (void)hy::request_from(lookup({{hy::kPackEnv, "p"}, {hy::kVerifyEnv, "2"}})); }),
+          "local trailer by default, full verification on request");
     check(plain.roles == hy::kOverlayRoles && plain.wide == hy::WideRoute::off && !plain.exact_opt_in && !plain.checkpoint &&
               plain.tier == hy::Tier::exact,
           "defaults: all four roles, wide off, no opt-in, tier exact");
@@ -1312,6 +1318,10 @@ void test_ds41_routed(const std::string& dir, const wei::Digest256& checkpoint) 
               !ds::skip_prefill_weight(mask, false, "output.weight") &&
               ds::skip_prefill_weight(mask, true, "output.weight"), "prefill falls back only for unbound sites");
         const std::uint64_t ws_ep = ds::routed_workspace_bytes(16U, 6U, hidden, width, experts);
+        // Full external EP coverage, including the optional joint staging reservation.
+        static_assert(ds::routed_workspace_bytes(2048, 6, 5120, 2304, 192) +
+                      strix::ds41::prefill_external_layout(2048, 6, 5120).bytes +
+                      strix::ds41::prefill_joint_layout(2048, 6, 5120).bytes == 304936212U);
         const std::uint64_t l0_ep = ds::routed_layer_bytes(mplan.layer_widths(0U), hidden, width, experts, 0U, experts, 1U, 0U, false).total();
         const std::uint64_t l1_ep = ds::routed_layer_bytes(mplan.layer_widths(1U), hidden, width, experts, 0U, experts, 1U, 0U, false).total();
         check(ws_ep > 0U &&

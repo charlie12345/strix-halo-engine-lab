@@ -231,17 +231,12 @@ struct BatchForward::Impl {
     void patch_sample_rows(TokenSampler& sampler, std::span<const DeviceSampleRow> rows) {
         if (!sampler.history) return;
         const auto vocab = model.config.vocab_size;
-        auto shadow_state = rows.size() > 1 ? sampler.history->preview() : nullptr;
-        if (rows.size() > 1 && !shadow_state) return;  // already in the answer
-        for (std::size_t i = 0; i < rows.size(); ++i) {
-            if (i) {
-                // A later row is kept only if the previous pick matched its draft input.
-                const auto offset = rows[i].logits.address - reinterpret_cast<std::uintptr_t>(logits.p);
-                shadow_state->commit(sampling_inputs.at(offset / (sizeof(float) * vocab)));
-            }
-            patch_hip_logits_row(rows[i].logits, vocab, stream,
-                                 shadow_state ? shadow_state->patch() : sampler.history->patch());
-        }
+        patch_target_rows(sampler.history.get(), rows.size(), [&](std::size_t i) {
+            const auto offset = rows[i].logits.address - reinterpret_cast<std::uintptr_t>(logits.p);
+            return sampling_inputs.at(offset / (sizeof(float) * vocab));
+        }, [&](std::size_t i, const LogitPatch& patch) {
+            patch_hip_logits_row(rows[i].logits, vocab, stream, patch);
+        });
     }
     struct SegmentBinding {
         unsigned rows;
@@ -392,7 +387,7 @@ struct BatchForward::Impl {
     // (ds41-expert-tp2-i1152-v1, ds41_expert_tp.hpp); expert_first/end then cover all experts.
     bool expert_tp = false;
     ds41::VocabSlice head_slice{};
-    std::unique_ptr<ds41::EngramRowReader> engram_reader;
+    std::shared_ptr<ds41::EngramRowReader> engram_reader;
     engram::StepWorker engram_worker;
     std::vector<std::uint8_t> engram_bytes;
     // STRIX_DS41_ENGRAM_ASYNC=1: the NVMe reads run on a host thread, one batch per Engram layer straight into its

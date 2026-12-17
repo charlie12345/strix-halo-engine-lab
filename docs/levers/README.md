@@ -223,6 +223,7 @@ Removal candidates, not proven dead.
 |---|---|---|---|---|
 | `STRIX_ANYORDER` | flag | on | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_ATTN_FLASH_PF` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_ATTN_FLASH_SAME_KV` | flag | off | exact | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
 | `STRIX_ATTN_ROPE_TABLE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_ATTN_TAIL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_AUX_UNIT` | text | site | unclassified | `docs/engine/serving/aux-lane.md` |
@@ -555,13 +556,22 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_F16_TILED` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_F16_WIDE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_FAST_ATTN_Q16` | flag | on | unclassified | `docs/optimizations.json` |
+| `STRIX_DS41_FAST_DENSE_A8` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
 | `STRIX_DS41_FAST_DENSE_BATCH` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_FAST_DENSE_MIN_ROWS` | text | site | unclassified | `docs/optimizations.json` |
+| `STRIX_DS41_FAST_FULL_PEER_LEAD` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
+| `STRIX_DS41_FAST_HALF_BF16` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
+| `STRIX_DS41_FAST_HC_BF16` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
 | `STRIX_DS41_FAST_I4` | flag | off | unclassified | `docs/toggles.es.md` |
 | `STRIX_DS41_FAST_I4_SCOPE` | text | site | unclassified | `docs/toggles.es.md` |
 | `STRIX_DS41_FAST_MOE_DOWN_ROWS` | text | site | unclassified | `docs/models/deepseek-v4.1/README.es.md` |
 | `STRIX_DS41_FAST_MOE_ORDER` | flag | on | unclassified | `docs/measured-gains.es.md` |
+| `STRIX_DS41_FAST_PROJECTION_WMMA` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
+| `STRIX_DS41_FAST_ROUTER_WMMA` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
+| `STRIX_DS41_FAST_SHARED_A8` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
+| `STRIX_DS41_FAST_SINGLE_OB` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
 | `STRIX_DS41_FILE_TIER` | text | site | profile | `docs/models/deepseek-v4.1/rtx-standalone.md` |
+| `STRIX_DS41_FLASH_POST_HEAD` | flag | off | fast | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
 | `STRIX_DS41_FP16_CACHE` | text | site | unclassified | `docs/amd-approximate-prefill.md` |
 | `STRIX_DS41_FP16_CACHE_READONLY` | flag | off | unclassified | `docs/amd-approximate-prefill.md` |
 | `STRIX_DS41_FP16_TUNE` | text | site | unclassified | `docs/amd-approximate-prefill.md` |
@@ -575,6 +585,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_HOST_PROMOTE` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_DS41_IDX_CAND_FILTER` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_IDX_DIRECT` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
+| `STRIX_DS41_K2_PREFILL_ROWS` | number | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_LOOKUP` | flag | on | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_LOOKUP_LOG` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DS41_LOOKUP_MARGIN` | text | site | unclassified | **UNDOCUMENTED** |
@@ -605,7 +616,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_PREFILL_HC_COLLAPSE` | flag | on | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_PREFILL_HC_FUSE` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_PREFILL_INDEX_SEGMENTS` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
-| `STRIX_DS41_PREFILL_JOINT` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_PREFILL_JOINT` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_PREFILL_JOINT_LAYER` | flag | on | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DS41_PREFILL_JOINT_LAYER_ROWS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_JOINT_MAX_ROWS` | text | site | unclassified | **UNDOCUMENTED** |
@@ -626,7 +637,8 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_PREFILL_MOE_V2_SIGNS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_MOE_WINDOW_CAP` | number | site | unclassified | `docs/results.es.md` |
 | `STRIX_DS41_PREFILL_OVERLAP` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_DS41_PREFILL_OVERLAP_INPUT` | flag | off | exact | `docs/ds41-prefill-tuning.md` |
+| `STRIX_DS41_PREFILL_OVERLAP_ENGRAM` | flag | off | exact | **UNDOCUMENTED** |
+| `STRIX_DS41_PREFILL_OVERLAP_INPUT` | flag | site | exact | `docs/ds41-prefill-tuning.md` |
 | `STRIX_DS41_PREFILL_O_A8_FUSED` | flag | on | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_PREFILL_O_B_ONE` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_PREFILL_O_LOW_A8_FUSED` | text | site | unclassified | `docs/measured-gains.es.md` |
@@ -733,11 +745,11 @@ Removal candidates, not proven dead.
 | `STRIX_F16_IU4_X16_256` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_MATRIX_FORM` | choice | site | unclassified | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_COLFAST` | flag | on | exact | `docs/engine/shared-cores.md` |
-| `STRIX_F16_Q8A8_COLFAST_AUTO` | flag | off | exact | `docs/engine/shared-cores.md` |
-| `STRIX_F16_Q8A8_ROWS2` | flag | off | exact | `docs/engine/shared-cores.md` |
-| `STRIX_F16_Q8A8_ROWS4` | flag | on | exact | `docs/engine/shared-cores.md` |
-| `STRIX_F16_Q8A8_STAGE32` | integer | site | exact | `docs/engine/shared-cores.md` |
-| `STRIX_F16_Q8A8_STAGE_A` | flag | off | exact | `docs/engine/shared-cores.md` |
+| `STRIX_F16_Q8A8_COLFAST_AUTO` | flag | site | exact | `docs/engine/shared-cores.md` |
+| `STRIX_F16_Q8A8_ROWS2` | flag | off | exact | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
+| `STRIX_F16_Q8A8_ROWS4` | flag | on | exact | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
+| `STRIX_F16_Q8A8_STAGE32` | integer | site | exact | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
+| `STRIX_F16_Q8A8_STAGE_A` | flag | off | exact | `docs/engine/prefill/shared-hip-prefill-candidates.md` |
 | `STRIX_F16_Q8A8_STAGE_HOLD` | flag | on | exact | `docs/engine/shared-cores.md` |
 | `STRIX_F16_Q8A8_WAVES` | integer | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_F16_Q8A8_WPACK` | flag | on | unclassified | `docs/engine/shared-cores.es.md` |
@@ -1270,6 +1282,7 @@ Removal candidates, not proven dead.
 | `STRIX_HYBRID_ROT_LUT_ROLES` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
 | `STRIX_HYBRID_ROT_LUT_ROUTED` | text | site | turbo | `docs/engine/hybrid-rot-lut-overlay.md` |
 | `STRIX_HYBRID_ROT_LUT_TIER` | text | site | exact | `docs/engine/hybrid-rot-lut-overlay.md` |
+| `STRIX_HYBRID_ROT_LUT_VERIFY` | text | site | exact | `docs/engine/hybrid-rot-lut-overlay.md` |
 | `STRIX_HYBRID_ROT_LUT_WIDE` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
 | `STRIX_IDX_WMMA` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_IDX_WMMA_AUDIT` | text | site | unclassified | `docs/optimizations.md` |
@@ -2138,6 +2151,7 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_YARN_MTP` | text | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_RDMA_DEV` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_DIRECT` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_DIRECT_LARGE_WAIT_MS` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_DIRECT_MIN_BYTES` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_DIRECT_WAIT_US` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_GID_INDEX` | number | site | unclassified | `docs/engine/transport/communicator.md` |
@@ -2152,6 +2166,7 @@ Removal candidates, not proven dead.
 | `STRIX_RDMA_QP_TIMEOUT` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_SGID_IP` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_SLOT_MIB` | number | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_RDMA_SPIN_MAX_KIB` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_SPIN_US` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_WINDOW_MIB` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_RDMA_WINDOW_SLOTS` | number | site | unclassified | `docs/engine/transport/communicator.md` |

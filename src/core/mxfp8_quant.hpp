@@ -2,6 +2,7 @@
 
 #include "strix/weight/formats/scalar_float.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -32,6 +33,11 @@ STRIX_MXFP8_HD float normalize(float value, std::uint8_t scale) {
 
 STRIX_MXFP8_HD std::uint8_t encode(float value, std::uint8_t scale) {
     return weight::scalar_float::e4m3_encode(normalize(value, scale));
+}
+
+// Row layout: width E4M3 codes followed by one E8M0 scale per complete block.
+STRIX_MXFP8_HD float decode(const std::uint8_t* row, std::size_t width, std::size_t col) {
+    return weight::scalar_float::e4m3(row[col]) * weight::scalar_float::e8m0(row[width + col / kBlock]);
 }
 
 }  // namespace strix::core::mxfp8_quant

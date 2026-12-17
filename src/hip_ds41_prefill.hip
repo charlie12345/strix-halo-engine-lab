@@ -17,6 +17,7 @@
 #include "strix/lever_cache.hpp"
 
 #include "moe_core/route_block_scores.hpp"
+#include "moe_core/hip_router_f16_wmma.hpp"
 #include "moe_core/grouped_integer_decode.hpp"
 #include "moe_core/grouped_a8_f16.hpp"
 #include "moe_core/class_tree.hpp"
@@ -118,6 +119,15 @@ __device__ __forceinline__ Operands decode_form(const Raw<Format>& raw, const un
 // weights are staged in LDS 256 elements at a time and every lane keeps the 64 chains of its tile, so
 // each (row, expert) is formed by exactly the decode chain and tree.
 constexpr unsigned prouter_rows = 16U, prouter_experts = 16U, prouter_chunk = 256U, prouter_threads = 128U, prouter_group = 4U;
+// BatchForward packs only F32 values whose low half is zero. Widen before
+// the existing LDS store so every dot product retains its evaluation order.
+__device__ __forceinline__ float4 router_weight4(const RouterView& v, unsigned long long i) {
+    if (!v.weight_bf16) return *reinterpret_cast<const float4*>(v.weight + i);
+    const uint2 b = *reinterpret_cast<const uint2*>(v.weight_bf16 + i);
+    return {__uint_as_float(b.x << 16U), __uint_as_float(b.x & 0xffff0000U),
+            __uint_as_float(b.y << 16U), __uint_as_float(b.y & 0xffff0000U)};
+}
+
 __global__ __launch_bounds__(prouter_threads) void prefill_router_scores_kernel(RouterView view) {
     alignas(16) __shared__ float xs[prouter_rows][prouter_chunk];
     alignas(16) __shared__ float ws[prouter_experts][prouter_chunk];
@@ -146,7 +156,7 @@ __global__ __launch_bounds__(prouter_threads) void prefill_router_scores_kernel(
                     xv4[t] = row < view.rows && k < n ? *reinterpret_cast<const float4*>(view.x + static_cast<unsigned long long>(row) * view.hidden + c0 + k)
                                                       : float4{0.0F, 0.0F, 0.0F, 0.0F};
                     wv4[t] = expert < view.experts && k < n
-                                 ? *reinterpret_cast<const float4*>(view.weight + static_cast<unsigned long long>(expert) * view.hidden + c0 + k)
+                                 ? router_weight4(view, static_cast<unsigned long long>(expert) * view.hidden + c0 + k)
                                  : float4{0.0F, 0.0F, 0.0F, 0.0F};
                 }
 #pragma unroll
@@ -161,7 +171,10 @@ __global__ __launch_bounds__(prouter_threads) void prefill_router_scores_kernel(
                 const unsigned r = i / prouter_chunk, k = i % prouter_chunk;
                 const unsigned row = row0 + r, expert = expert0 + r;
                 xs[r][k] = row < view.rows && k < n ? view.x[static_cast<unsigned long long>(row) * view.hidden + c0 + k] : 0.0F;
-                ws[r][k] = expert < view.experts && k < n ? view.weight[static_cast<unsigned long long>(expert) * view.hidden + c0 + k] : 0.0F;
+                const auto index = static_cast<unsigned long long>(expert) * view.hidden + c0 + k;
+                ws[r][k] = expert < view.experts && k < n
+                    ? (view.weight_bf16 ? __uint_as_float(static_cast<unsigned>(view.weight_bf16[index]) << 16U) : view.weight[index])
+                    : 0.0F;
             }
         }
         __syncthreads();
@@ -225,7 +238,7 @@ __global__ __launch_bounds__(prouter2_threads) void prefill_router_scores_v2_ker
             xv4[t] = row < view.rows && k < n ? *reinterpret_cast<const float4*>(view.x + static_cast<unsigned long long>(row) * view.hidden + c0 + k)
                                               : float4{0.0F, 0.0F, 0.0F, 0.0F};
             wv4[t] = expert < view.experts && k < n
-                         ? *reinterpret_cast<const float4*>(view.weight + static_cast<unsigned long long>(expert) * view.hidden + c0 + k)
+                         ? router_weight4(view, static_cast<unsigned long long>(expert) * view.hidden + c0 + k)
                          : float4{0.0F, 0.0F, 0.0F, 0.0F};
         }
     };
@@ -626,8 +639,13 @@ PrefillExpertAssignmentsView prefill_expert_assignments_view(const PrefillExpert
     return v;
 }
 
-void enqueue_prefill_router(const RouterView& view, void* stream) {
-    if (!view.x || !view.weight || !view.bias || !view.scores || !view.ids || !view.weights || view.rows == 0U || view.hidden == 0U ||
+struct PrefillRouterScore {
+    __device__ float operator()(float z) const { return router_score(z); }
+};
+
+void enqueue_prefill_router(const RouterView& view, void* stream, RouterImage* image, unsigned* flags) {
+    if (!view.x || (!view.weight && !view.weight_bf16) || reinterpret_cast<std::uintptr_t>(view.weight_bf16) % 8U != 0U ||
+        !view.bias || !view.scores || !view.ids || !view.weights || view.rows == 0U || view.hidden == 0U ||
         view.hidden % 32U != 0U || view.experts == 0U || view.experts > 1024U || view.top_k == 0U || view.top_k > 16U ||
         view.top_k > view.experts || (view.image_rows && !view.bias_image))
         throw std::invalid_argument("ds41 prefill router view is inconsistent");
@@ -636,11 +654,33 @@ void enqueue_prefill_router(const RouterView& view, void* stream) {
     const bool wide = wide_cache.get();
     RouterView v = view;
     v.wide_stage = wide && view.wide_stage && view.hidden % 4U == 0U && reinterpret_cast<std::uintptr_t>(view.x) % 16U == 0U &&
-                   reinterpret_cast<std::uintptr_t>(view.weight) % 16U == 0U;
+                   (view.weight_bf16 ? reinterpret_cast<std::uintptr_t>(view.weight_bf16) % 8U == 0U
+                                     : reinterpret_cast<std::uintptr_t>(view.weight) % 16U == 0U);
     // STRIX_DS41_PREFILL_ROUTER_V2 (read per call; default on, =0 off): the v2 scores kernel, the same bits
     const char* v2_env = ::strix::levers::raw("STRIX_DS41_PREFILL_ROUTER_V2");
     const bool v2 = !(v2_env && v2_env[0] == '0') && v.wide_stage; // 16-byte staging admitted (alignment, hidden % 4)
-    if (v2) {
+    namespace router = strix::moe_core::router_f16_wmma;
+    if (image && flags && (v.weight || v.weight_bf16) && v.wide_stage && v.rows >= fast_profile::dense_min_rows() &&
+        router::supported(v.rows, v.hidden, v.experts)) {
+        check(hipMemsetAsync(flags, 0, v.rows * sizeof(unsigned), queue), "router flags");
+        const auto launch = [&](const auto* weight) {
+            const bool bf16 = v.weight_bf16 != nullptr;
+            if (image->source != weight || image->source_bf16 != bf16) {
+                check(hipMemsetAsync(image->overflow, 0, sizeof(unsigned), queue), "router overflow");
+                router::hip::convert_weights(weight, image->data, std::size_t{v.hidden} * v.experts, image->overflow, queue);
+                check(hipGetLastError(), "router image conversion");
+                image->source = weight;
+                image->source_bf16 = bf16;
+            }
+            router::hip::logits(v.x, image->data, weight, v.scores, v.rows, v.hidden, v.experts, flags, queue, image->overflow);
+        };
+        if (v.weight_bf16) launch(v.weight_bf16);
+        else launch(v.weight);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (moe_core::route_block_scores_kernel<RouterView, PrefillRouterScore>),
+                             dim3(v.rows), dim3(256), 0, queue, v);
+        check(hipGetLastError(), "prefill WMMA router launch");
+        return;
+    } else if (v2) {
         // experts fastest: the blocks of one row tile run together and share its activations in the L2
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_router_scores_v2_kernel, dim3((view.experts + prouter2_experts - 1U) / prouter2_experts,
                            (view.rows + prouter2_rows - 1U) / prouter2_rows), dim3(prouter2_threads), 0, queue, v);
@@ -916,12 +956,12 @@ PrefillMoe::PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, st
             throw std::invalid_argument("ds41 prefill: external-only scratch requires external slots");
         external_only_ = true;
         const auto layout = prefill_external_layout(chunk_rows, top_k, w_.hidden);
-        scratch_bytes_ = layout.bytes;
-        check(hipMalloc(&memory_, layout.bytes), "prefill external MoE slots");
+        scratch_bytes_ = w_.borrowed_raw ? layout.o_raw : layout.bytes;
+        check(hipMalloc(&memory_, scratch_bytes_), "prefill external MoE slots");
         auto* base = static_cast<unsigned char*>(memory_);
         routes_.order = reinterpret_cast<std::uint32_t*>(base + layout.o_order);
         routes_.low_counts = reinterpret_cast<std::uint32_t*>(base + layout.o_low);
-        raw_ = reinterpret_cast<float*>(base + layout.o_raw);
+        raw_ = w_.borrowed_raw ? w_.borrowed_raw : reinterpret_cast<float*>(base + layout.o_raw);
         return;
     }
     const std::uint64_t owned = end_ - first_;
@@ -954,12 +994,13 @@ PrefillMoe::~PrefillMoe() {
     if (joint_) (void)hipFree(joint_);
 }
 void PrefillMoe::set_weights(const PrefillMoeWeights& weights) {
-    if ((external_only_ && !weights.external_slots) || !weights.valid_source() || weights.hidden != w_.hidden || weights.inter != w_.inter ||
+    if ((external_only_ && (!weights.external_slots || bool(w_.borrowed_raw) != bool(weights.borrowed_raw))) || !weights.valid_source() || weights.hidden != w_.hidden || weights.inter != w_.inter ||
         (weights.down_width != 0U ? weights.down_width : weights.inter) != w_.down_width ||
         weights.gate_up_format != w_.gate_up_format || weights.down_format != w_.down_format)
         throw std::invalid_argument("ds41 prefill MoE: set_weights needs the same geometry and formats");
     const std::uint32_t down_width = w_.down_width;
     w_ = weights;
+    if (external_only_ && w_.borrowed_raw) raw_ = w_.borrowed_raw;
     w_.down_width = down_width;
 }
 
@@ -1125,7 +1166,8 @@ void PrefillMoe::reserve_joint() {
     if (!joint_) check(hipMalloc(&joint_, prefill_joint_layout(chunk_rows_, top_k_, w_.hidden).bytes), "prefill MoE joint scratch");
 }
 void PrefillMoe::enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillMoeInputs& own, std::uint32_t half, float* out_peer,
-                                    float* out_own, void* stream, void* peer_done, const SlotPass* slot_pass) {
+                                    float* out_own, void* stream, void* peer_done, const SlotPass* slot_pass,
+                                    const std::function<void()>* on_peer_ready) {
     const bool covers = half == 0U ? first_ == 0U && end_ == split_ : first_ == split_ && end_ == experts_;
     if (half > 1U || !covers || (peer.rows && (!peer.ids || !peer.weights || !peer.codes || !peer.deltas || !out_peer)) ||
         (own.rows && (!own.ids || !own.weights || !own.codes || !own.deltas || !out_own)))
@@ -1133,14 +1175,27 @@ void PrefillMoe::enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillM
     const auto queue = static_cast<hipStream_t>(stream);
     const std::uint64_t H = w_.hidden, G = H / (w_.external_slots ? 64U : 32U), K = top_k_;
     const auto [codes_at, deltas_at, ids_at, weights_at, total] = prefill_joint_layout(chunk_rows_, top_k_, w_.hidden);
-    reserve_joint();
-    auto* base = static_cast<unsigned char*>(joint_);
-    PrefillMoeInputs j;
-    j.codes = reinterpret_cast<const std::int8_t*>(base + codes_at);
-    j.deltas = reinterpret_cast<const float*>(base + deltas_at);
-    j.ids = reinterpret_cast<const std::uint32_t*>(base + ids_at);
-    j.weights = reinterpret_cast<const float*>(base + weights_at);
     const std::uint32_t np = peer.rows, rows_all = peer.rows + own.rows;
+    const bool direct = rows_all <= chunk_rows_ && (!np || !own.rows ||
+        (peer.codes + np * H == own.codes && peer.deltas + np * G == own.deltas &&
+         peer.ids + np * K == own.ids && peer.weights + np * K == own.weights));
+    PrefillMoeInputs j;
+    unsigned char* base = nullptr;
+    if (direct) {
+        j = np ? peer : own;
+    } else {
+        reserve_joint();
+        base = static_cast<unsigned char*>(joint_);
+        j.codes = reinterpret_cast<const std::int8_t*>(base + codes_at);
+        j.deltas = reinterpret_cast<const float*>(base + deltas_at);
+        j.ids = reinterpret_cast<const std::uint32_t*>(base + ids_at);
+        j.weights = reinterpret_cast<const float*>(base + weights_at);
+    }
+    const auto peer_ready = [&] {
+        if (peer_done) check(hipEventRecord(static_cast<hipEvent_t>(peer_done), queue), "peer done");
+        if (on_peer_ready) (*on_peer_ready)();
+    };
+    if (!np) peer_ready();
     // copies rows [from, from + n) of `src` to joint row `to`
     const auto copy = [&](const PrefillMoeInputs& src, std::uint32_t from, std::uint32_t n, std::uint32_t to) {
         if (n == 0U) return;
@@ -1152,8 +1207,10 @@ void PrefillMoe::enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillM
     for (std::uint32_t r0 = 0; r0 < rows_all; r0 += chunk_rows_) {
         const std::uint32_t n = std::min(chunk_rows_, rows_all - r0);
         const std::uint32_t kp = r0 < np ? std::min(n, np - r0) : 0U;  // the chunk's peer rows come first
-        copy(peer, r0, kp, 0U);
-        copy(own, r0 + kp - np, n - kp, kp);
+        if (!direct) {
+            copy(peer, r0, kp, 0U);
+            copy(own, r0 + kp - np, n - kp, kp);
+        }
         j.rows = n;
         if (slot_pass != nullptr) {
             (*slot_pass)(j, stream);
@@ -1161,11 +1218,10 @@ void PrefillMoe::enqueue_half_joint(const PrefillMoeInputs& peer, const PrefillM
         } else {
             experts_rows(j, 0U, n, stream);
         }
-        half_rows(j.weights, 0U, kp, half, out_peer + static_cast<std::uint64_t>(r0) * H, stream);
-        if (peer_done && kp > 0U && r0 + kp == np) check(hipEventRecord(static_cast<hipEvent_t>(peer_done), queue), "peer done");
-        half_rows(j.weights, kp, n - kp, half, out_own + static_cast<std::uint64_t>(r0 + kp - np) * H, stream);
+        if (kp) half_rows(j.weights, 0U, kp, half, out_peer + static_cast<std::uint64_t>(r0) * H, stream);
+        if (kp && r0 + kp == np) peer_ready();
+        if (n > kp) half_rows(j.weights, kp, n - kp, half, out_own + static_cast<std::uint64_t>(r0 + kp - np) * H, stream);
     }
-    if (peer_done && np == 0U) check(hipEventRecord(static_cast<hipEvent_t>(peer_done), queue), "peer done");
 }
 void PrefillMoe::enqueue_half(const PrefillMoeInputs& in, std::uint32_t chunk, std::uint32_t half, float* out, void* stream) {
     const bool covers = half == 0U ? first_ == 0U && end_ == split_ : first_ == split_ && end_ == experts_;

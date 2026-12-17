@@ -1,3 +1,4 @@
+#include "strix/ds41_fast_profile.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/ds41_checkpoint_revision.hpp"
@@ -714,6 +715,15 @@ void test_d1_request_profile() {
             };
             const auto hit = resolve(8128, measured);
             const bool expect_d1 = std::string_view(tier) != "exact";
+            const auto draft = strix::ds41::fast_profile::draft_arms().identity();
+            const auto* arms = hit.find("d1_draft_arms");
+            check((arms != nullptr) == (expect_d1 && !draft.empty()), "arm receipt only on active D1");
+            if (arms) {
+                auto plain = hit;
+                plain.entries.pop_back();
+                check(arms->value == draft && hit.json().find(draft) != std::string::npos &&
+                      plain.fingerprint() != hit.fingerprint(), "drafts distinguish rank vote and receipt");
+            }
             {
                 auto trial = args;
                 trial.push_back("--allow-pending");
@@ -808,6 +818,28 @@ void test_d1_request_profile() {
                           "short served prompts keep the incumbent prefill route pending a versioned D1 promotion");
                 }
                 const auto band = pd::whole_prompt_band(*startup.profile);
+                auto bounded = served;
+                bounded.max_rows = 4096;
+                const bool turbo = startup.profile->is_turbo();
+                const bool voted = resolve(11935, bounded).find("d1_prefill")->value == "1";
+                bounded.max_rows = 2048;
+                check((resolve(11935, bounded).find("d1_prefill")->value == "1") == voted &&
+                      pd::served_d1_piece(band, turbo, 0, 2048, 11935, 2048, false, false, false, 0) == turbo &&
+                      pd::served_d1_piece(band, turbo, 10240, 11935, 11935, 2048, true, false, false, 0) == turbo &&
+                      !pd::served_d1_piece(band, turbo, 0, 1024, 11935, 1024, false, false, false, 0),
+                      "TURBO pieces admit 2048 rows and inherit the full prompt vote through the tail");
+                bool admitted = false;
+                unsigned at = 0;
+                for (const auto end : {4096U, 8192U, 11935U}) {
+                    admitted = pd::served_d1_piece(band, turbo, at, end, 11935, 4096, admitted, false, false, 0) && voted;
+                    check(admitted == turbo, "only TURBO admits all capacity pieces including the 3743-row tail");
+                    at = end;
+                }
+                check(!pd::served_d1_piece(band, turbo, 4096, 8192, 11935, 4096, false, false, false, 0) &&
+                      !pd::served_d1_piece(band, turbo, 0, 4096, 11935, 4096, false, true, false, 0) &&
+                      !pd::served_d1_piece(band, turbo, 0, 4096, 11935, 4096, false, false, true, 0) &&
+                      !pd::served_d1_piece(band, turbo, 0, 4096, 11935, 4096, false, false, false, 1),
+                      "native continuations, images, disk and bounded ticks cannot start D1 pieces");
                 const auto piece = pd::served_piece_rows(2048U, 2048U, 1971U, band, 0U, false, false, false);
                 check(piece == 2048U && pd::served_full_prompt(0U, 1971U, 1971U, false, false),
                       "the 2048-row capacity fallback still serves the short prompt as a whole");
@@ -1580,7 +1612,14 @@ static void test_rot_lut_routes() {
             check(ids[plan.slots[i]] == plan.experts[group] && plan.slots[i] / 2 == plan.rows[i], "scatter to original slot");
     plan = original;
     plan.tile_rows = 32;
-    check(!bind_rot_lut_routes(plan, built), "tiled walk keeps compact launch");
+    check(!bind_rot_lut_routes(plan, built), "32-row walk keeps compact launch");
+    plan.tile_rows = 64;
+    check(!bind_rot_lut_routes(plan, built), "BM64 requires its cold list");
+    unsigned cold[4]{};
+    plan.short_groups = cold;
+    check(bind_rot_lut_routes(plan, built) && plan.count == scratch && plan.experts == scratch &&
+          plan.begins == scratch && plan.short_groups == cold && plan.rows == rows && plan.slots == slots,
+          "BM64 borrows payload with independent descriptors and cold list");
     plan = original;
     plan.first = built.first = 1;
     check(!bind_rot_lut_routes(plan, built), "global expert ids cannot index a local bank");

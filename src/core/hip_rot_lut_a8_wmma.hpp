@@ -11,9 +11,11 @@
 //   fmaf(float(dot), scale * step, acc[g % L]) in ascending step order, followed by the exact pairwise
 //   binary-tree reduction over lane buckets l = 0 .. L - 1. Every output bit is identical to gemv_a8 and
 //   walk_a8<Chunk=1/4>.
+#include "core/lds_barrier.hpp"
 #include "core/lowprec_hip/iu8_wmma.hpp"
 #include "core/rot_lut325_a8_device.hpp"
 
+#include "strix/core/rot_lut275.hpp"
 #include "strix/hip_rot_lut_policy.hpp"
 
 #include <type_traits>
@@ -82,6 +84,8 @@ __device__ __forceinline__ void accumulate_two_m16(const typename Format::Words&
         const iu8::Fragment a1{__builtin_bit_cast(int, av1.x), __builtin_bit_cast(int, av1.y),
                                __builtin_bit_cast(int, av1.z), __builtin_bit_cast(int, av1.w)};
         dot1 = iu8::signed_k16(a1, b, dot1);
+        // Retire both uses of B before decoding the next fragment.
+        asm volatile("" : "+v"(dot0), "+v"(dot1));
         STRIX_WMMA_SCHED_BARRIER();
     };
     k16_step(std::integral_constant<unsigned, 0U>{});
@@ -119,8 +123,9 @@ __device__ __forceinline__ void store_half(const dev::Pairs& pairs, float* out, 
 // Keep CSR descriptors unchanged. Short tiles reuse the same lane tree, looping
 // over a second tile only for hot experts. Two waves suffice for L=2 at M=16.
 template <class Ops, class Epilogue, bool Pipeline, unsigned LaneMode, unsigned TileM = kTileM,
-          unsigned Threads = (TileM == 16U && LaneMode == 2U ? 64U : kThreads), bool split = false>
-__global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
+          unsigned Threads = (TileM == 16U && LaneMode == 2U ? 64U : kThreads), bool split = false,
+          bool local_reduce = false, bool sparse_only = false>
+__global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w, const unsigned* short_groups = nullptr) {
     static_assert(LaneMode == 1U || LaneMode == 2U || LaneMode == 4U);
     static_assert(TileM == 32U || (TileM == 16U && LaneMode != 1U));
     // Two M16 consumers per K bucket. Keep the same K tree and CSR group,
@@ -131,12 +136,22 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
     constexpr unsigned M = Epilogue::kMatrices;
     constexpr unsigned kGroupWaves = LaneMode;
 
-    const unsigned group = blockIdx.y;
+    unsigned group = blockIdx.y;
+    if constexpr (sparse_only) {
+        if (short_groups) {
+            if (group >= short_groups[0]) return;
+            group = short_groups[group + 1U];
+        }
+    }
     unsigned first = group, count = 1U;
     if (w.pairs.count) {
         if (group >= *w.pairs.count) return;
         first = w.pairs.begins[group];
         count = w.pairs.begins[group + 1U] - first;
+    }
+    if constexpr (sparse_only) {
+        static_assert(TileM == 16U);
+        if (count > TileM) return;
     }
     const unsigned n0 = blockIdx.x * kTileN;
     if (n0 >= w.rows) return;
@@ -163,7 +178,9 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
     // Transpose the four K lanes in LDS. Each producer wave reads four
     // adjacent groups for each of four rows instead of one for 16 rows.
     // Both WMMA half-waves consume the same transposed fragment.
-    constexpr bool transpose = Pipeline && LaneMode == 4U;
+    // The two-matrix M32 stage cannot also fit two transposed
+    // panels at eight waves. Use the direct panel pipeline there.
+    constexpr bool transpose = Pipeline && LaneMode == 4U && !(TileM == 32U && M == 2U);
     const unsigned producer_n = transpose ? wave * 4U + lane_n / 4U : lane_n;
     const unsigned safe_row = n0 + producer_n < w.rows ? n0 + producer_n : 0U;
 
@@ -200,7 +217,12 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
     __shared__ typename Format::Words panels[transpose ? 2U : 1U][M][transpose ? 64U : 1U];
     // Tree stack only needed for LaneMode == 4 (lanes in {8, 16, 32}); size 1 placeholder otherwise.
     // The split launch admits at most four subtrees (two pending levels).
-    __shared__ float tree[LaneMode == 4U ? (split ? 2U : 3U) : 1U][M][LaneMode == 4U ? (TileM * kTileN) : 1U];
+    constexpr bool compact = LaneMode == 4U && !split && (TileM == 32U || (Pipeline && M == 2U));
+    constexpr bool wide = compact && TileM == 32U && M == 2U;
+    // One spare M32 plane fits below 16 KiB. Park the first matrix's
+    // pending four-subtree sum here to free sixteen registers.
+    __shared__ float pending[wide ? TileM * kTileN : 1U];
+    __shared__ float tree[LaneMode == 4U ? (split ? 2U : compact ? 1U : 3U) : 1U][M][LaneMode == 4U ? (TileM * kTileN) : 1U];
     __shared__ iu8::Fragment decoded[split ? M : 1U][split ? LaneMode : 1U][split ? 4U * kTileN : 1U];
     __shared__ unsigned short scales[split ? M : 1U][split ? LaneMode : 1U][split ? kTileN : 1U];
     __shared__ unsigned s_input[TileM];
@@ -213,6 +235,7 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
         }
         __syncthreads();
 
+        float upper[2][M][TileM / 16U][8]{};
         #pragma unroll 1
         for (unsigned sub = 0U; sub < subs; ++sub) {
             const unsigned l_base = LaneMode == 4U ? (sub * kWaves) : 0U;
@@ -277,7 +300,7 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                         if (stage_k16 == 0U) shared.stage.steps[wi][stage_row] = w.steps[at];
                     }
                 }
-                __syncthreads();
+                core::lds_barrier();
                 if constexpr (transpose) {
                     #pragma unroll
                     for (unsigned m = 0U; m < M; ++m)
@@ -319,7 +342,7 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                     }
                 }
                 if constexpr (private_plane) __builtin_amdgcn_wave_barrier();
-                else __syncthreads();
+                else core::lds_barrier();
             }
             // All waves must finish their private planes before reusing LDS.
             if constexpr (private_plane) __syncthreads();
@@ -330,6 +353,8 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                                          acc0[0], acc0[M - 1U]);
             } else if constexpr (LaneMode == 2U) {
                 const unsigned m_base = (wave >> 1U) * 16U;
+                unsigned store_half_lane = lane_h;
+                if constexpr (local_reduce) asm volatile("" : "+v"(store_half_lane));
                 const unsigned plane_off = m_base * kTileN + red_base;
                 if ((wave & 1U) == 1U) {
                     #pragma unroll
@@ -349,12 +374,18 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                         v0[e] = acc0[0][e] + rp0[2U * e * kTileN];
                         v1[e] = acc0[M - 1U][e] + rp1[2U * e * kTileN];
                     }
-                    store_half<Epilogue>(w.pairs, w.out, w.rows, first, base, count, m_base, lane_h, out_row, v0, v1);
+                    store_half<Epilogue>(w.pairs, w.out, w.rows, first, base, count, m_base, store_half_lane, out_row, v0, v1);
                 }
                 __syncthreads();
             } else {
+                // Keep unrolled reduction and store offsets out of the K loop.
+                unsigned reduce_lane = lane;
+                constexpr bool late = local_reduce || (!split && TileM == 32U);
+                if constexpr (late) asm volatile("" : "+v"(reduce_lane));
+                const unsigned reduce_base = late ? reduce_lane / 16U * kTileN + reduce_lane % 16U : red_base;
+                const unsigned store_lane = late ? reduce_lane / 16U : lane_h;
                 const auto publish = [&](unsigned half_off, float (&acc_h)[8]) {
-                    const unsigned plane_off = half_off + red_base;
+                    const unsigned plane_off = half_off + reduce_base;
                     if (wave > 0U) {
                         float* wp = shared.reduce[wave - 1U] + plane_off;
                         #pragma unroll
@@ -362,7 +393,7 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                     }
                 };
                 const auto reduce_half = [&](unsigned m, unsigned half_off, float (&acc_h)[8]) {
-                    const unsigned plane_off = half_off + red_base;
+                    const unsigned plane_off = half_off + reduce_base;
 
                     if (wave == 0U) {
                         const float* r0 = shared.reduce[0] + plane_off;
@@ -379,6 +410,18 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                                 if (sub == 3U) v = tree[1][m][plane_off + off] + v;
                                 if (sub + 1U == subs) acc_h[e] = v;
                                 else tree[sub & 1U][m][plane_off + off] = v;
+                            } else if constexpr (compact) {
+                                // Carry the two upper levels in registers. Only wave zero
+                                // folds the tree, with at most eight four-bucket subtrees.
+                                const unsigned h = half_off / (16U * kTileN);
+                                if (sub & 1U) v = tree[0][m][plane_off + off] + v;
+                                if ((sub & 3U) == 3U) v = upper[0][m][h][e] + v;
+                                auto& top = wide && m == 0U ? pending[plane_off + off] : upper[1][m][h][e];
+                                if (sub == 7U) v = top + v;
+                                if (sub + 1U == subs) acc_h[e] = v;
+                                else if (!(sub & 1U)) tree[0][m][plane_off + off] = v;
+                                else if ((sub & 3U) == 1U) upper[0][m][h][e] = v;
+                                else top = v;
                             } else if (subs > 1U) {
                                 unsigned bit = 0U;
                                 while ((sub & (1U << bit)) != 0U) {
@@ -410,9 +453,9 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
                     __syncthreads();
                 }
                 if (sub + 1U == subs && wave == 0U && live_row) {
-                    store_half<Epilogue>(w.pairs, w.out, w.rows, first, base, count, half_base, lane_h, out_row, acc0[0], acc0[M - 1U]);
+                    store_half<Epilogue>(w.pairs, w.out, w.rows, first, base, count, half_base, store_lane, out_row, acc0[0], acc0[M - 1U]);
                     if constexpr (TileM == 32U && !split)
-                        store_half<Epilogue>(w.pairs, w.out, w.rows, first, base, count, 16U, lane_h, out_row, acc1[0], acc1[M - 1U]);
+                        store_half<Epilogue>(w.pairs, w.out, w.rows, first, base, count, 16U, store_lane, out_row, acc1[0], acc1[M - 1U]);
                 }
             }
         }
@@ -420,6 +463,232 @@ __global__ __launch_bounds__(Threads, 4) void wmma_walk_a8(dev::WalkA8 w) {
 }
 
 #undef STRIX_WMMA_SCHED_BARRIER
+
+// Each consumer owns two adjacent K buckets per plane,
+// kept independent through the last step to preserve the integer walk's tree.
+template <class Ops, class Epilogue, unsigned Buckets>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8)))
+void wmma_walk_bm64(dev::WalkA8 w) {
+    using Format = typename Ops::Format;
+    constexpr unsigned M = Epilogue::kMatrices;
+    // Four consecutive buckets per plane form a complete subtree.
+    constexpr unsigned planes = Buckets == 16 ? 4 : 1;
+    constexpr unsigned L = Buckets / planes;
+    constexpr unsigned tiles_m = 3U;
+    constexpr unsigned waves = 8U / M;
+    constexpr unsigned N = waves * 32U / L;
+    constexpr unsigned pairs_per_n = L / 2U;
+    static_assert((M == 1 || M == 2) && (L == 4 || L == 2));
+    static_assert(planes == 1 || M == 2);
+    const unsigned group = blockIdx.y;
+    if (group >= *w.pairs.count) return;
+    const unsigned first = w.pairs.begins[group], count = w.pairs.begins[group + 1U] - first;
+    if (count <= 16U) return;  // the companion M16 grid owns these groups
+    const unsigned expert = w.pairs.experts[group];
+    const unsigned tid = threadIdx.x, lane = tid % 32U;
+    const unsigned n0 = blockIdx.x * N;
+    if (expert >= w.experts) {
+        for (unsigned i = tid; i < count * N; i += 256U)
+            w.out[std::size_t{w.pairs.destination(first + i / N)} * w.rows + n0 + i % N] = __int_as_float(0x7fc00000);
+        return;
+    }
+    const unsigned matrix = M == 2 ? tid / 128U : 0U;
+    // A fragment spans four banks. Spread each eight consecutive writers
+    // over eight fragment positions while keeping fixed-bucket reads permuted.
+    const auto weight_cell = [=](unsigned k, unsigned col) {
+        return matrix * L * N + k * N + (col ^ (k * (8U / L)));
+    };
+    const auto activation_row = [](unsigned row, unsigned slot, unsigned f) {
+        return row ^ ((slot & 1U) * 4U + f);
+    };
+    __shared__ union Scratch {
+        iu8::Fragment b[4][256];
+        float partial[4][4][8][32];
+    } scratch;
+    __shared__ float scales[256];
+    __shared__ iu8::Fragment a[L][4][16];
+    __shared__ float steps[L][16];
+    __shared__ unsigned inputs[tiles_m * 16U];
+
+    #pragma unroll 1
+    for (unsigned base = 0; base < count; base += tiles_m * 16U) {
+        const unsigned live_m16 = (count - base + 15U) / 16U;
+        if (tid < tiles_m * 16U) {
+            const unsigned p = first + base + (base + tid < count ? tid : 0U);
+            inputs[tid] = w.pairs.rows ? w.pairs.rows[p] : (w.pairs.pair_inputs ? p : 0U);
+        }
+        __syncthreads();
+
+        // For L16 each producer reads four buckets of a two-column panel.
+        float quarter[tiles_m][8]{}, left[8]{};
+        const auto matrix_tid = [](unsigned id) { return M == 2 ? id % 128U : id; };
+        const unsigned id = matrix_tid(tid);
+        const std::size_t panel = (std::size_t{expert} * w.panels + blockIdx.x * waves * planes +
+                                   id / (32U / planes)) * w.ksteps;
+        const auto* tiles = w.tiles[matrix] + panel * Format::kTileBytes;
+        const unsigned tile_lane = planes == 1 ? lane : (id / L % 2U) * Buckets + id % L;
+        #pragma unroll
+        for (unsigned plane = 0; plane < planes; ++plane) {
+            float sum[tiles_m][2][8]{};
+            const unsigned weight_lane = tile_lane + plane * L;
+            auto next = Format::load(tiles, weight_lane);
+            #pragma unroll 1
+            for (unsigned step = 0; step < w.ksteps; ++step) {
+                const auto words = next;
+                const unsigned row = tid / (4U * L), k_slot = tid / 4U % L;
+                iu8::Fragment code;
+                float scale = 0.F;
+                const auto fetch_a = [&](unsigned tile) {
+                    if (row >= 16U) return;
+                    const unsigned g = step * Buckets + plane * L + k_slot;
+                    const auto at = std::size_t{inputs[tile * 16U + row]} * w.groups + g;
+                    code = reinterpret_cast<const iu8::Fragment*>(w.codes + at * rl::kGroup)[tid % 4U];
+                    if (tid % 4U == 0U) scale = w.steps[at];
+                };
+                fetch_a(0U);
+                #pragma unroll
+                for (unsigned t = 0; t < tiles_m; ++t) {
+                    if (t && t >= live_m16) break;
+                    if (t == 0U) {
+                        const unsigned cell = weight_cell(tid % L, id / L);
+                        scales[cell] = Ops::widen(rl::half_bits(words.f)) * rl::kUnit;
+                        scratch.b[0][cell] = decode_b_fragment<Format, Ops, 0>(words);
+                        scratch.b[1][cell] = decode_b_fragment<Format, Ops, 1>(words);
+                        scratch.b[2][cell] = decode_b_fragment<Format, Ops, 2>(words);
+                        scratch.b[3][cell] = decode_b_fragment<Format, Ops, 3>(words);
+                    }
+                    if (row < 16U) {
+                        a[k_slot][tid % 4U][activation_row(row, k_slot, tid % 4U)] = code;
+                        if (tid % 4U == 0U) steps[k_slot][row] = scale;
+                    }
+                    core::lds_barrier();
+                    // Only LDS crosses lanes. Keep global prefetches in flight
+                    // across the reader barrier until their first use.
+                    if (t == 0U && step + 1U < w.ksteps)
+                        next = Format::load(tiles + std::size_t{step + 1U} * Format::kTileBytes, weight_lane);
+
+                    // Fetch the following live tile while this one is consumed.
+                    // The reader barrier still protects the single LDS image.
+                    if (t + 1U < tiles_m && t + 1U < live_m16) fetch_a(t + 1U);
+
+                    // Share one address barrier across both buckets. Hoisting
+                    // it past the tile loop spills the L16 walk on gfx1151.
+                    unsigned consumer = tid;
+                    asm volatile("" : "+v"(consumer));
+                    #pragma unroll
+                    for (unsigned j = 0; j < 2; ++j) {
+                        const unsigned col = matrix_tid(consumer) / (32U * pairs_per_n) * 16U + consumer % 16U;
+                        const unsigned k = consumer / 32U % pairs_per_n * 2U + j;
+                        const unsigned slot = k, b = weight_cell(k, col);
+                        // Unit float spacing throughout bias +/- 64*127*127.
+                        iu8::Accumulator dot;
+                        #pragma unroll
+                        for (unsigned e = 0; e < 8; ++e) dot[e] = rl::kDotBias;
+                        const auto read_a = [&](unsigned f) {
+                            return a[slot][f][activation_row(consumer % 16U, slot, f)];
+                        };
+                        auto av = read_a(0), bv = scratch.b[0][b];
+                        #pragma unroll
+                        for (unsigned f = 1; f < 4; ++f) {
+                            const auto an = read_a(f), bn = scratch.b[f][b];
+                            dot = iu8::signed_k16(av, bv, dot);
+                            av = an;
+                            bv = bn;
+                        }
+                        dot = iu8::signed_k16(av, bv, dot);
+                        auto& acc = sum[t][j];
+                        #pragma unroll
+                        for (unsigned e = 0; e < 8; ++e) {
+                            const float d = __int_as_float(dot[e]) - rl::kDotBiasFloat;
+                            const float s = scales[b] * steps[slot][2U * e + consumer / 16U % 2U];
+                            acc[e] = fmaf(d, s, acc[e]);
+                        }
+                        // Consume each completed group before reusing the activation plane.
+                        asm volatile("" : : "v"(acc[0]), "v"(acc[1]), "v"(acc[2]),
+                                     "v"(acc[3]), "v"(acc[4]), "v"(acc[5]),
+                                     "v"(acc[6]), "v"(acc[7]));
+                    }
+                    // Drain all readers before recycling the single A tile.
+                    core::lds_barrier();
+                }
+            }
+            // Materialize mailbox addresses only after the K loop. Keeping
+            // them live across the three accumulator tiles causes spills.
+            unsigned out_tid = tid;
+            asm volatile("" : "+v"(out_tid));
+            const unsigned out_wave = out_tid / 32U, out_lane = out_tid % 32U;
+            const unsigned col = matrix_tid(out_tid) / 32U / pairs_per_n * 16U + out_lane % 16U;
+            // Recycle the 16 KiB B image as four mailboxes, one per odd wave.
+            #pragma unroll
+            for (unsigned t = 0; t < tiles_m; ++t)
+                #pragma unroll
+                for (unsigned e = 0; e < 8; ++e) sum[t][0][e] += sum[t][1][e];
+            #pragma unroll
+            for (unsigned stride = 1; stride < pairs_per_n; stride *= 2U) {
+                if (out_wave % (2U * stride) == stride) {
+                    #pragma unroll
+                    for (unsigned t = 0; t < tiles_m; ++t)
+                        #pragma unroll
+                        for (unsigned e = 0; e < 8; ++e)
+                            scratch.partial[out_wave / (2U * stride)][t][e][out_lane] = sum[t][0][e];
+                }
+                __syncthreads();
+                if (out_wave % (2U * stride) == 0U) {
+                    #pragma unroll
+                    for (unsigned t = 0; t < tiles_m; ++t)
+                        #pragma unroll
+                        for (unsigned e = 0; e < 8; ++e)
+                            sum[t][0][e] += scratch.partial[out_wave / (2U * stride)][t][e][out_lane];
+                }
+                __syncthreads();
+            }
+            if constexpr (planes == 4) {
+                __shared__ float halves[4][16][32];
+                // Each leader saves the first half for two tiles in LDS
+                // and the third in registers. Join quarters before halves
+                // to preserve the M16 reduction order.
+                #pragma unroll
+                for (unsigned t = 0; t < tiles_m; ++t)
+                    #pragma unroll
+                    for (unsigned e = 0; e < 8; ++e) {
+                        if (out_wave % 2U) continue;
+                        auto& v = sum[t][0][e];
+                        auto& half = t == 2 ? left[e] : halves[out_wave / 2][8 * t + e][out_lane];
+                        if (plane % 2U == 0U) quarter[t][e] = v;
+                        else if (plane == 1U) half = quarter[t][e] + v;
+                        else v = half + (quarter[t][e] + v);
+                    }
+                if (plane != 3U) continue;
+            }
+            // The up leaders publish their reduced FP32 values in the now
+            // idle mailboxes. Gate leaders alone evaluate the shared epilogue.
+            if constexpr (M == 2) {
+                if (out_wave >= waves && out_wave % pairs_per_n == 0U) {
+                    #pragma unroll
+                    for (unsigned t = 0; t < tiles_m; ++t)
+                        #pragma unroll
+                        for (unsigned e = 0; e < 8; ++e)
+                            scratch.partial[out_wave - waves][t][e][out_lane] = sum[t][0][e];
+                }
+                __syncthreads();
+            }
+            if ((M == 1 || out_wave < waves) && out_wave % pairs_per_n == 0U) {
+                #pragma unroll
+                for (unsigned t = 0; t < tiles_m; ++t) {
+                    if (t >= live_m16) break;
+                    if constexpr (M == 2) {
+                        #pragma unroll
+                        for (unsigned e = 0; e < 8; ++e)
+                            sum[t][1][e] = scratch.partial[out_wave][t][e][out_lane];
+                    }
+                    store_half<Epilogue>(w.pairs, w.out, w.rows, first, base, count, 16U * t,
+                                         out_lane / 16U, n0 + col, sum[t][0], sum[t][M - 1U]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
 
 template <class Ops, class Runtime, class Epilogue>
 typename Runtime::Error launch_wmma_walk_a8(const rl::BasicWalkA8Launch<typename Ops::Format::Shape>& a,
@@ -436,11 +705,52 @@ typename Runtime::Error launch_wmma_walk_a8(const rl::BasicWalkA8Launch<typename
     const typename Runtime::Grid grid((s.rows + kTileN - 1U) / kTileN, a.pairs.groups);
     const int mode = wmma_tile_mode();
     static const bool pipeline = envcfg::flag("STRIX_ROT_LUT_WMMA_PIPELINE", false, EnvFlagMatch::exact);
+    using Shape = typename Ops::Format::Shape;
+    const unsigned expected = a.pairs.expected_pairs(s.experts);
+    if constexpr (std::is_same_v<Shape, rl::Shape> || std::is_same_v<Shape, core::rot_lut275::Shape>) {
+        constexpr unsigned span = 256U / Epilogue::kMatrices;
+        const bool cooperative = Epilogue::kMatrices == 1 ? bm64_mode(mode) : mode == kBm64GateUpMode;
+        if (cooperative && a.pairs.count) {
+            const auto launch = [&]<unsigned L>() {
+                const typename Runtime::Grid bm_grid(s.rows / (span / (L == 16U ? 4U : L)), a.pairs.groups);
+                wmma_walk_bm64<Ops, Epilogue, L><<<bm_grid, 256U, 0, stream>>>(w);
+                const auto status = Runtime::last_error();
+                if (status != Runtime::success) return status;
+                // One short group per cold expert. Untiled callers retain the
+                // full histogram fallback without a host count readback.
+                const unsigned bound = a.pairs.short_groups && s.experts < a.pairs.groups ? s.experts : a.pairs.groups;
+                const typename Runtime::Grid companion((s.rows + kTileN - 1U) / kTileN, bound);
+                constexpr unsigned lanes = L == 2U ? 2U : 4U;
+                constexpr unsigned threads = lanes * 32U;
+                const auto sparse = [&]<bool Pipeline>() {
+                    wmma_walk_a8<Ops, Epilogue, Pipeline, lanes, 16U, threads, false,
+                                 Epilogue::kMatrices == 2, true><<<companion, threads, 0, stream>>>(w, a.pairs.short_groups);
+                    return Runtime::last_error();
+                };
+                return pipeline ? sparse.template operator()<true>() : sparse.template operator()<false>();
+            };
+            if constexpr (Epilogue::kMatrices == 2) {
+                if (s.lanes() == 16U && s.rows % 32U == 0U) return launch.template operator()<16U>();
+            }
+            if (s.lanes() == 4U && s.rows % (span / 4U) == 0U) return launch.template operator()<4U>();
+            if (s.lanes() == 2U && s.rows % (span / 2U) == 0U) return launch.template operator()<2U>();
+        }
+    }
     const bool split_tiles = mode == 3 || (mode == 4 && rl::split_candidate(
-        a.pairs.count != nullptr, a.pairs.pairs, s.experts, s.lanes(), pipeline));
-    const bool short_tiles = mode == 1 || (mode == 2 && rl::prefer_m16(a.pairs.pairs, s.experts)) ||
+        a.pairs.count != nullptr, expected, s.experts, s.lanes(), pipeline));
+    const bool short_tiles = mode == 1 || bm64_mode(mode) || (mode == 2 && rl::prefer_m16(expected, s.experts)) ||
                              (mode == 4 && !split_tiles);
     const auto dispatch = [&]<bool Pipeline>() {
+        if constexpr (Epilogue::kMatrices == 2 &&
+                      (std::is_same_v<Shape, rl::Shape> || std::is_same_v<Shape, core::rot_lut275::Shape>)) {
+            if (bm64_mode(mode) && s.lanes() >= 2U) {
+                if (s.lanes() >= 4U)
+                    wmma_walk_a8<Ops, Epilogue, Pipeline, 4U, 16U, kThreads, false, true><<<grid, kThreads, 0, stream>>>(w);
+                else
+                    wmma_walk_a8<Ops, Epilogue, Pipeline, 2U, 16U, 64U, false, true><<<grid, 64U, 0, stream>>>(w);
+                return;
+            }
+        }
         if (short_tiles && s.lanes() >= 4U)
             wmma_walk_a8<Ops, Epilogue, Pipeline, 4U, 16U><<<grid, kThreads, 0, stream>>>(w);
         else if (short_tiles && s.lanes() == 2U)

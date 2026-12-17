@@ -593,8 +593,7 @@ int build(const Args& a, const Job& job) {
                      a.cuda_device, a.cuda_fast ? ", fast GPU FP64 factor + FP32 FFMA" : ", bit-exact FP64");
     if (a.hip)
         std::fprintf(stderr, "hip coder enabled (device %d): rot-lut325 / rot-lut275 plain matrices use HIP; others stay on CPU\n", a.hip_device);
-    // The calibrated pair coder's device session, opened at the first calibrated pair matrix; it keeps the last factor
-    // resident, so the matrices that share an input factor upload it once.
+    // Keep the last factor resident across matrices sharing an input.
     std::unique_ptr<rl::cuda_pack::PairCalibDevice> calib_device;
     static const std::vector<std::string> no_statistics;
     const auto& moment_files = job.statistics ? a.moments : no_statistics;
@@ -612,6 +611,15 @@ int build(const Args& a, const Job& job) {
         } else if (const auto status = wei::rot_lut_payload_bytes(rl::storage_of(line.bits), source.rows, source.columns, bytes); !status)
             throw std::runtime_error(line.tensor + ": " + status.detail);
         if (!line.input.empty() && moment_files.empty()) throw std::runtime_error(line.tensor + ": input " + line.input + " needs --moments");
+    }
+    // Check the fast kernel image before paying for the checkpoint digest.
+    if (a.cuda_fast && std::any_of(plan.begin(), plan.end(), [](const auto& line) {
+            return rl::pair_width(line.bits) && !line.input.empty();
+        })) {
+        rl::cuda_pack::PairCalibOptions options;
+        options.device = a.cuda_device;
+        options.fast = true;
+        calib_device = std::make_unique<rl::cuda_pack::PairCalibDevice>(options);
     }
     std::fprintf(stderr, "hashing the checkpoint (SHA-256)\n");
     const auto hash_started = Clock::now();
@@ -736,12 +744,6 @@ int build(const Args& a, const Job& job) {
             out.effective_rows = input->effective_rows();
             const std::string key = factor_key(line, source.columns, recipe.damp, recipe.act_order);
             if (pair && a.cuda_fast) {
-                if (!calib_device) {
-                    rl::cuda_pack::PairCalibOptions options;
-                    options.device = a.cuda_device;
-                    options.fast = true;
-                    calib_device = std::make_unique<rl::cuda_pack::PairCalibDevice>(options);
-                }
                 std::uint64_t token = 0U;
                 if (cache) {
                     const auto slot = cache->inputs.find(key);
@@ -890,8 +892,25 @@ int build(const Args& a, const Job& job) {
                             ++cache.inputs[factor_key(line, input->width, a.recipe.damp, a.recipe.act_order)].uses;
                 std::erase_if(cache.inputs, [](const auto& entry) { return entry.second.uses < 2U; });
             }
-            for (auto& line : plan)
-                if (!line.done && !line.input.empty() && statistics.set.find(line.input)) code(line, &statistics, &cache);
+            // Keep every routed expert of a layer touched by this moments file contiguous in plan order so
+            // uncalibrated tail experts do not break affine per-layer expert layouts (ds41_tier_site.cu).
+            std::set<std::string> touched_expert_banks;
+            for (const auto& line : plan) {
+                if (line.done || line.input.empty() || line.role != "routed-expert") continue;
+                if (!statistics.set.find(line.input)) continue;
+                const auto pos = line.tensor.find(".experts.");
+                if (pos != std::string::npos) touched_expert_banks.insert(line.tensor.substr(0U, pos + 9U));
+            }
+            for (auto& line : plan) {
+                if (line.done) continue;
+                if (!line.input.empty() && statistics.set.find(line.input)) {
+                    code(line, &statistics, &cache);
+                } else if (line.input.empty() && line.role == "routed-expert" && !touched_expert_banks.empty()) {
+                    const auto pos = line.tensor.find(".experts.");
+                    if (pos != std::string::npos && touched_expert_banks.contains(line.tensor.substr(0U, pos + 9U)))
+                        code(line, nullptr, nullptr);
+                }
+            }
         }
         if (job.mix) {
             std::size_t matched = 0;

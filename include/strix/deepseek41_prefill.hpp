@@ -39,6 +39,7 @@ class Communicator;
 }
 
 namespace strix::weight::hybrid_rot_lut { class Overlay; }
+namespace strix::ds41 { class EngramRowReader; }
 namespace strix::ds41::hip_routed_rot_lut { class State; }
 namespace strix::ds41::k2 { class Experts; }
 namespace strix::hip_rot_lut { struct MatrixView; }
@@ -139,6 +140,9 @@ struct PrefillOptions {
     // rows of the drafter's seed (0: none): the last draft_rows rows of a run; the cone also covers them, and the run
     // keeps their inputs of the last three layers (both ranks hold every seed row; draft_seed())
     std::uint32_t draft_rows = 0;
+    // Enqueue all member seed reads before the next run_group, on this
+    // borrowed stream when set. Standalone callers default to a device join.
+    void* group_seed_consumer_stream = nullptr;
     bool routing_loads = false;          // record the routed experts' entry counts per layer (load-balance study)
     // world 2 with row_split: a run of fewer rows takes the tensor-parallel attention form instead (same bits; short
     // prompts: fewer exchanges per layer). Default 9: runs of one window (<= 8 rows) take the TP form (pair: 8 rows 115
@@ -161,6 +165,10 @@ struct PrefillOptions {
     // owned; the others are loaded as usual. Serving keeps one copy of the weights per node this way. The owner must
     // outlive the prefill.
     weight::BorrowedShards shared_weights;
+    // Only losslessly converted tensors from the same batch owner. Same lifetime as shared_weights.
+    std::map<std::string, const std::uint16_t*> shared_router_bf16;
+    std::map<std::string, const std::uint8_t*> shared_engram_f8;
+    std::shared_ptr<ds41::EngramRowReader> shared_engram_reader;
     // Same lifetime as shared_weights. Sizing can supply the layer mask without a device owner.
     std::vector<bool> hybrid_layers;
     // Keep the admitted pack with the mask. Reopening it would hash the whole pack again.
@@ -418,7 +426,9 @@ public:
     // Both ranks resolve on the complete prompt. Only an admitted D1 prefix may skip cached rows.
     // A failed vote restarts from position zero on the previous route.
     PrefillResult run_full_prompt(std::span<const std::uint32_t> tokens, ::strix::serve::PrefillSnapshotPolicy snapshots = {},
-                                  PrefillPrefix prefix = {});
+                                  PrefillPrefix prefix = {}, std::uint32_t first_rows = 0);
+    // Continue a paired TURBO vote on the same cold text sequence, with no cache publication.
+    PrefillResult extend_d1_piece(std::span<const std::uint32_t> tokens, std::uint32_t start);
     // The next piece of the same sequence: tokens at positions [rows so far, + tokens.size()), reading the attention
     // state (rings, compressed KV and index keys, ratio-2 carries) and the Engram history the earlier runs left. The rows
     // so far must be a multiple of window_rows. Every row and the final state equal those of one run of the whole prompt.
